@@ -572,7 +572,21 @@ mod tests {
         // "Crash": nothing finishes the rotation.
         drop(store);
 
-        let mut store = Store::open(&cfg).await.unwrap();
+        // A dropped store closes its connections on sqlx's worker threads, so on a fast Linux
+        // runner the file can still be locked for a moment; a real restart is a new process.
+        let mut store = {
+            let mut tries = 0;
+            loop {
+                match Store::open(&cfg).await {
+                    Ok(store) => break store,
+                    Err(_) if tries < 100 => {
+                        tries += 1;
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    Err(err) => panic!("reopen failed after retries: {err}"),
+                }
+            }
+        };
         assert!(
             store.writer.rotation_pending(),
             "the interrupted rotation is remembered"
