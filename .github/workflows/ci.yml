@@ -5,6 +5,25 @@ on:
     branches: [main, "feat/**", "fix/**"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      games:
+        description: "stress: concurrent games for the games scenario (runner scale: 600)"
+        default: "600"
+      duration_s:
+        description: "stress: seconds of play in the games scenario"
+        default: "240"
+      crash_games:
+        description: "stress: concurrent games in the crash and restart scenario"
+        default: "200"
+      storm_sockets:
+        description: "stress: idle sockets added to the reconnect storm"
+        default: "900"
+      idle_sockets:
+        description: "stress: sockets in the idle scenario"
+        default: "3000"
+      loss_window_ms:
+        description: "stress: moves acked within this many ms before a kill may be lost"
+        default: "25"
   schedule:
     - cron: "17 3 * * *" # nightly long runs
 
@@ -47,7 +66,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Raise file descriptor limit (socket tests)
         run: ulimit -n 65536
-      - run: cargo test --locked -p arena-core -p arena-store -p arena-server
+      - run: cargo test --locked -p arena-core -p arena-store -p arena-server -p arena-bot
 
   long:
     name: long simulation (nightly or manual)
@@ -64,3 +83,126 @@ jobs:
         run: cargo test --locked --release -p arena-server --test sim -- --ignored long_run --nocapture
       - name: core move benchmark (indicative, shared runner)
         run: cargo test --locked --release -p arena-server --test bench_move -- --ignored --nocapture
+
+  stress:
+    name: stress (arena-bot at runner scale)
+    needs: test
+    runs-on: ubuntu-latest
+    # The schedule runs the bigger nightly sizes; every other trigger the runner scale
+    # (4 vCPU, 16 GB: about 600 games and 1,500 sockets). The full 5,000-game soak is run by the
+    # owner on the VPS (docs/RUNBOOK.md "Load test").
+    timeout-minutes: ${{ github.event_name == 'schedule' && 75 || 40 }}
+    env:
+      GAMES: ${{ github.event_name == 'schedule' && '1500' || inputs.games || '600' }}
+      DURATION_S: ${{ github.event_name == 'schedule' && '480' || inputs.duration_s || '240' }}
+      CRASH_GAMES: ${{ github.event_name == 'schedule' && '400' || inputs.crash_games || '200' }}
+      STORM_SOCKETS: ${{ github.event_name == 'schedule' && '1500' || inputs.storm_sockets || '900' }}
+      IDLE_SOCKETS: ${{ github.event_name == 'schedule' && '6000' || inputs.idle_sockets || '3000' }}
+      LOSS_WINDOW_MS: ${{ inputs.loss_window_ms || '25' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build the server and the bot (release)
+        run: cargo build --locked --release -p arena-server -p arena-bot
+      # Each scenario starts its own `arena` process on a generated configuration (certificate,
+      # keys and database in a work directory that is never uploaded), runs, verifies the archive,
+      # the feed, the ratings and the metrics against the bot's ledger, and exits non-zero on any
+      # violation. The steps run even when an earlier one failed, so one run shows every result.
+      - name: S2 games
+        id: games
+        if: ${{ !cancelled() }}
+        timeout-minutes: 15
+        run: |
+          ulimit -n 65536
+          mkdir -p artifacts ledgers
+          ./target/release/arena-bot run games --server-bin target/release/arena \
+            --work-dir work/games --games "$GAMES" --duration-s "$DURATION_S" --drain-s 180 \
+            --max-plies 60 --reconnect-prob 0.005 --loss-window-ms "$LOSS_WINDOW_MS" \
+            --report artifacts/games.json --ledger ledgers/games.jsonl
+      - name: S4 crash and restart (SIGKILL)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 12
+        run: |
+          ulimit -n 65536
+          mkdir -p artifacts ledgers
+          ./target/release/arena-bot run crash --server-bin target/release/arena \
+            --work-dir work/crash --games "$CRASH_GAMES" --duration-s 0 --crash-after-s 60-120 \
+            --post-crash-s 60 --drain-s 180 --max-plies 60 --loss-window-ms "$LOSS_WINDOW_MS" \
+            --report artifacts/crash.json --ledger ledgers/crash.jsonl
+      - name: S4 graceful restart (SIGTERM)
+        if: ${{ !cancelled() }}
+        timeout-minutes: 12
+        run: |
+          ulimit -n 65536
+          mkdir -p artifacts ledgers
+          ./target/release/arena-bot run crash --graceful --server-bin target/release/arena \
+            --work-dir work/graceful --games "$CRASH_GAMES" --duration-s 0 --crash-after-s 45-90 \
+            --post-crash-s 45 --drain-s 180 --max-plies 60 \
+            --report artifacts/graceful.json --ledger ledgers/graceful.jsonl
+      - name: S6 slow readers
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: |
+          ulimit -n 65536
+          mkdir -p artifacts ledgers
+          ./target/release/arena-bot run slow --server-bin target/release/arena \
+            --work-dir work/slow --games 200 --duration-s 150 --drain-s 120 --max-plies 60 \
+            --slow-fraction 0.05 --stall-s 50 \
+            --report artifacts/slow.json --ledger ledgers/slow.jsonl
+      - name: S7 reconnect storm
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        run: |
+          ulimit -n 65536
+          mkdir -p artifacts ledgers
+          ./target/release/arena-bot run storm --server-bin target/release/arena \
+            --work-dir work/storm --games 300 --sockets "$STORM_SOCKETS" --duration-s 100 \
+            --storm-after-s 30 --storm-window-s 10 --storm-deadline-s 120 --drain-s 120 \
+            --max-plies 60 --report artifacts/storm.json --ledger ledgers/storm.jsonl
+      - name: S1 idle sockets
+        if: ${{ !cancelled() }}
+        timeout-minutes: 8
+        run: |
+          ulimit -n 65536
+          mkdir -p artifacts
+          ./target/release/arena-bot run idle --server-bin target/release/arena \
+            --work-dir work/idle --sockets "$IDLE_SOCKETS" --ramp-per-s 300 --duration-s 60 \
+            --report artifacts/idle.json
+      - name: Summary and redacted server logs
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir -p artifacts
+          for dir in work/*/; do
+            name=$(basename "$dir")
+            [ -f "$dir/server.log" ] || continue
+            # The server never logs tickets, keys or tokens; strip anything that looks like one
+            # anyway and fail if a trace is left.
+            sed -E 's/v4\.public\.[A-Za-z0-9_.-]+/[ticket]/g; s/r1\.[0-9a-f]{16,}/[resume]/g; s/Bearer [^ "]+/Bearer [key]/g' \
+              "$dir/server.log" > "artifacts/$name-server.log"
+            if grep -Eq 'v4\.public\.|r1\.[0-9a-f]{16}' "artifacts/$name-server.log"; then
+              echo "::error::a secret-looking string is left in $name-server.log"
+              rm "artifacts/$name-server.log"
+              exit 1
+            fi
+          done
+          rm -rf work
+          { echo '## arena-bot stress'; echo '```'; ./target/release/arena-bot report artifacts/*.json || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload reports and server logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stress-reports
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Upload ledgers (failure only)
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stress-ledgers
+          path: ledgers/
+          if-no-files-found: ignore
+          retention-days: 7

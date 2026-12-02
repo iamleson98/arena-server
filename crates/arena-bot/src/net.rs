@@ -1,0 +1,181 @@
+//! The wire: TLS WebSocket connections to the server and a small HTTP client for the admin
+//! listener.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use arena_server::auth::{TicketSigner, TicketSpec};
+use arena_server::conn::unix_ms;
+use futures_util::StreamExt;
+use rustls::client::Resumption;
+use rustls::crypto::aws_lc_rs;
+use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::{ClientConfig, RootCertStore};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpSocket, TcpStream};
+use tokio::time::timeout;
+use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::{WebSocketStream, client_async_with_config};
+
+use crate::frames::{self, Frame, Hello};
+use crate::ledger::bot_name;
+
+pub type Ws = WebSocketStream<TlsStream<TcpStream>>;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Everything needed to reach one server and sign in to it.
+#[derive(Clone)]
+pub struct Target {
+    pub ws: SocketAddr,
+    pub admin: SocketAddr,
+    pub api_key: String,
+    pub tls: TlsConnector,
+    pub signer: Arc<TicketSigner>,
+}
+
+pub fn tls_connector(cert: &CertificateDer<'static>, resume: bool) -> Result<TlsConnector, String> {
+    let mut roots = RootCertStore::empty();
+    roots.add(cert.clone()).map_err(|e| e.to_string())?;
+    let mut config = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    if !resume {
+        config.resumption = Resumption::disabled();
+    }
+    Ok(TlsConnector::from(Arc::new(config)))
+}
+
+impl Target {
+    /// A signed ticket for `user`, valid for 30 s.
+    pub fn ticket(&self, user: u64) -> String {
+        self.signer
+            .sign(&TicketSpec::new(user, &bot_name(user), unix_ms()))
+    }
+
+    /// The auth frame with a fresh ticket.
+    pub fn auth_ticket(&self, user: u64) -> String {
+        frames::auth_ticket(&self.ticket(user))
+    }
+}
+
+/// TCP connect, TLS handshake and WebSocket upgrade. `rcvbuf` shrinks the socket's receive
+/// buffer (slow readers: the server's queue only fills when the kernel's cannot absorb it).
+pub async fn open(target: &Target, rcvbuf: Option<u32>) -> Result<Ws, String> {
+    let attempt = async {
+        let socket = TcpSocket::new_v4().map_err(|e| e.to_string())?;
+        if let Some(bytes) = rcvbuf {
+            socket
+                .set_recv_buffer_size(bytes)
+                .map_err(|e| e.to_string())?;
+        }
+        let tcp = socket.connect(target.ws).await.map_err(|e| e.to_string())?;
+        tcp.set_nodelay(true).map_err(|e| e.to_string())?;
+        let tls = target
+            .tls
+            .connect(
+                ServerName::try_from("localhost").map_err(|e| e.to_string())?,
+                tcp,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let request = format!("wss://localhost:{}/ws", target.ws.port())
+            .into_client_request()
+            .map_err(|e| e.to_string())?;
+        let config = WebSocketConfig::default()
+            .read_buffer_size(4 * 1024)
+            .write_buffer_size(0);
+        let (ws, _) = client_async_with_config(request, tls, Some(config))
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok::<Ws, String>(ws)
+    };
+    timeout(CONNECT_TIMEOUT, attempt)
+        .await
+        .map_err(|_| "connect timed out".to_owned())?
+}
+
+#[derive(Debug)]
+pub enum LoginError {
+    /// The server closed the socket, with this code when it sent one.
+    Closed(Option<u16>),
+    Io(String),
+    Timeout,
+}
+
+/// Sends the auth frame and waits for `hello`.
+pub async fn login(ws: &mut Ws, auth_frame: String) -> Result<Hello, LoginError> {
+    use futures_util::SinkExt;
+    ws.send(Message::text(auth_frame))
+        .await
+        .map_err(|e| LoginError::Io(e.to_string()))?;
+    let wait = async {
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Text(text))) => {
+                    if let Ok(Frame::Hello(hello)) = serde_json::from_str::<Frame>(&text) {
+                        return Ok(hello);
+                    }
+                }
+                Some(Ok(Message::Close(frame))) => {
+                    return Err(LoginError::Closed(frame.map(|f| u16::from(f.code))));
+                }
+                Some(Ok(_)) => {}
+                Some(Err(e)) => return Err(LoginError::Io(e.to_string())),
+                None => return Err(LoginError::Closed(None)),
+            }
+        }
+    };
+    timeout(LOGIN_TIMEOUT, wait)
+        .await
+        .map_err(|_| LoginError::Timeout)?
+}
+
+/// One HTTP/1.1 request on a fresh connection: the status and the body.
+pub async fn http(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    key: Option<&str>,
+) -> Result<(u16, String), String> {
+    let exchange = async {
+        let mut stream = TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
+        let auth = key
+            .map(|k| format!("Authorization: Bearer {k}\r\n"))
+            .unwrap_or_default();
+        let request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: arena\r\n{auth}Content-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut raw = Vec::new();
+        stream
+            .read_to_end(&mut raw)
+            .await
+            .map_err(|e| e.to_string())?;
+        let text = String::from_utf8(raw).map_err(|e| e.to_string())?;
+        let (head, body) = text
+            .split_once("\r\n\r\n")
+            .ok_or_else(|| "incomplete HTTP response".to_owned())?;
+        let status = head
+            .split(' ')
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| "unreadable HTTP status".to_owned())?;
+        Ok::<_, String>((status, body.to_owned()))
+    };
+    timeout(Duration::from_secs(20), exchange)
+        .await
+        .map_err(|_| "HTTP request timed out".to_owned())?
+}

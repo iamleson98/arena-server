@@ -70,6 +70,21 @@ dependencies = [
 [[package]]
 name = "arena-bot"
 version = "0.1.0"
+dependencies = [
+ "arena-core",
+ "arena-server",
+ "axum",
+ "clap",
+ "futures-util",
+ "rcgen",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite 0.29.0",
+]
 
 [[package]]
 name = "arena-core"
@@ -97,6 +112,7 @@ dependencies = [
  "proptest",
  "rand 0.10.4",
  "rcgen",
+ "rustix",
  "rustls",
  "serde",
  "serde_json",

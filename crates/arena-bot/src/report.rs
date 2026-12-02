@@ -1,0 +1,293 @@
+//! The JSON report of a run and its short text form. The numbers are measurements of one run on
+//! one box; `docs/CAPACITY.md` records them (with box, date and command) only when a human or
+//! the CI artifact vouches for them.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::hist::Percentiles;
+use crate::verify::VerifyReport;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Sample {
+    pub t_s: f64,
+    pub rss_kb: Option<u64>,
+    pub cpu_ticks: Option<u64>,
+    pub sockets: Option<f64>,
+    pub games_live: Option<f64>,
+    pub journal_age_ms: Option<f64>,
+    pub wal_bytes: Option<u64>,
+    pub moves_total: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ServerStats {
+    pub rss_start_kb: Option<u64>,
+    pub rss_peak_kb: Option<u64>,
+    pub rss_end_kb: Option<u64>,
+    pub cpu_seconds: Option<f64>,
+    pub wal_peak_bytes: Option<u64>,
+    pub journal_age_max_ms: Option<f64>,
+    pub sockets_peak: Option<f64>,
+    pub games_live_peak: Option<f64>,
+    pub moves_total: Option<f64>,
+    /// Upper bounds of the histogram bucket holding the quantile.
+    pub commit_p50_ms: Option<f64>,
+    pub commit_p99_ms: Option<f64>,
+    pub samples: Vec<Sample>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SocketStats {
+    pub peak_open: i64,
+    pub connects: u64,
+    pub connect_failures: u64,
+    pub login_rejects: u64,
+    pub reconnects: u64,
+    pub closes: BTreeMap<String, u64>,
+    pub connect_ms: Percentiles,
+    pub handshakes_per_s: f64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PlayStats {
+    pub games_created: u64,
+    pub games_ended_seen: u64,
+    pub moves_sent: u64,
+    pub moves_acked: u64,
+    pub moves_per_s: f64,
+    pub move_rtt: Percentiles,
+    pub server_errs: BTreeMap<String, u64>,
+    pub parse_errors: u64,
+    pub mirror_errors: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct IdleStats {
+    pub sockets: u64,
+    pub connected: u64,
+    pub ramp_s: f64,
+    pub rss_per_socket_kb: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct CrashStats {
+    pub kill_unix_ms: u64,
+    pub sockets_open_at_kill: u64,
+    pub restart_to_ready_ms: u64,
+    pub reconnected: u64,
+    pub reconnect_ms: Percentiles,
+    pub live_at_kill_outcomes: BTreeMap<String, u64>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SlowStats {
+    pub stalled: u64,
+    pub closed_4408: u64,
+    pub closed_other: u64,
+    pub not_closed: u64,
+    pub healthy_closed_4408: u64,
+    /// The stalled sockets that send nothing at all: only the idle sweep can close them.
+    pub silent_stalled: u64,
+    pub silent_closed_4408: u64,
+    pub silent_closed_other: u64,
+    pub silent_not_closed: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct StormStats {
+    pub sockets: u64,
+    pub window_s: f64,
+    pub reconnected: u64,
+    pub reconnect_ms: Percentiles,
+    pub connect_failures: u64,
+    pub login_rejects: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Host {
+    pub os: String,
+    pub arch: String,
+    pub cpus: usize,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RunReport {
+    pub scenario: String,
+    pub command: String,
+    pub seed: u64,
+    pub started_unix_ms: u64,
+    pub wall_s: f64,
+    pub host: Host,
+    pub sockets: SocketStats,
+    pub play: PlayStats,
+    pub server: ServerStats,
+    pub idle: Option<IdleStats>,
+    pub crash: Option<CrashStats>,
+    pub slow: Option<SlowStats>,
+    pub storm: Option<StormStats>,
+    /// Scenario level failures (not verifier violations): sockets that did not connect, slow
+    /// readers that were never closed, clients that never came back.
+    pub failures: Vec<String>,
+    pub verify: VerifyReport,
+    pub ok: bool,
+}
+
+fn opt<T: std::fmt::Display>(value: Option<T>, unit: &str) -> String {
+    value.map_or_else(|| "n/a".to_owned(), |v| format!("{v}{unit}"))
+}
+
+impl RunReport {
+    /// A short text summary; violations are listed in full (up to 30).
+    pub fn text(&self) -> String {
+        let mut out = String::new();
+        let line = |out: &mut String, s: String| {
+            out.push_str(&s);
+            out.push('\n');
+        };
+        line(
+            &mut out,
+            format!(
+                "{} {}: {:.0} s, {} cpus {}",
+                self.scenario,
+                if self.ok { "PASS" } else { "FAIL" },
+                self.wall_s,
+                self.host.cpus,
+                self.host.os
+            ),
+        );
+        line(
+            &mut out,
+            format!(
+                "sockets: peak {}, connects {}, failures {}, reconnects {}, handshakes/s {:.0}, connect p99 {:.1} ms",
+                self.sockets.peak_open,
+                self.sockets.connects,
+                self.sockets.connect_failures,
+                self.sockets.reconnects,
+                self.sockets.handshakes_per_s,
+                self.sockets.connect_ms.p99_ms
+            ),
+        );
+        if self.play.games_created > 0 {
+            line(
+                &mut out,
+                format!(
+                    "games: {} created, {} archived ({:?}); moves {} sent, {} acked, {:.0}/s",
+                    self.play.games_created,
+                    self.verify.archived,
+                    self.verify.by_status,
+                    self.play.moves_sent,
+                    self.play.moves_acked,
+                    self.play.moves_per_s
+                ),
+            );
+            let r = &self.play.move_rtt;
+            line(
+                &mut out,
+                format!(
+                    "move round trip ms: p50 {:.1} p95 {:.1} p99 {:.1} max {:.1} ({} samples)",
+                    r.p50_ms, r.p95_ms, r.p99_ms, r.max_ms, r.count
+                ),
+            );
+        }
+        let s = &self.server;
+        line(
+            &mut out,
+            format!(
+                "server: rss {} -> peak {} -> {}, cpu {}, wal peak {}, journal_age max {}, commit p50 {} p99 {}",
+                opt(s.rss_start_kb, " KB"),
+                opt(s.rss_peak_kb, " KB"),
+                opt(s.rss_end_kb, " KB"),
+                opt(s.cpu_seconds.map(|c| format!("{c:.1} s")), ""),
+                opt(s.wal_peak_bytes, " B"),
+                opt(s.journal_age_max_ms, " ms"),
+                opt(s.commit_p50_ms, " ms"),
+                opt(s.commit_p99_ms, " ms"),
+            ),
+        );
+        if let Some(idle) = &self.idle {
+            line(
+                &mut out,
+                format!(
+                    "idle: {}/{} sockets in {:.1} s, server rss per socket {}",
+                    idle.connected,
+                    idle.sockets,
+                    idle.ramp_s,
+                    opt(idle.rss_per_socket_kb.map(|k| format!("{k:.1}")), " KB")
+                ),
+            );
+        }
+        if let Some(c) = &self.crash {
+            line(
+                &mut out,
+                format!(
+                    "crash: ready {} ms after the kill, {} of {} sockets back (p99 {:.0} ms), live at kill ended as {:?}",
+                    c.restart_to_ready_ms,
+                    c.reconnected,
+                    c.sockets_open_at_kill,
+                    c.reconnect_ms.p99_ms,
+                    c.live_at_kill_outcomes
+                ),
+            );
+        }
+        if let Some(c) = &self.slow {
+            line(
+                &mut out,
+                format!(
+                    "slow: {} stalled, {} closed 4408, {} closed otherwise, {} never closed, {} healthy sockets closed 4408; silent ones: {} stalled, {} closed 4408, {} never closed",
+                    c.stalled,
+                    c.closed_4408,
+                    c.closed_other,
+                    c.not_closed,
+                    c.healthy_closed_4408,
+                    c.silent_stalled,
+                    c.silent_closed_4408,
+                    c.silent_not_closed
+                ),
+            );
+        }
+        if let Some(c) = &self.storm {
+            line(
+                &mut out,
+                format!(
+                    "storm: {} of {} sockets back within {:.0} s window (p50 {:.0} p95 {:.0} max {:.0} ms), {} connect failures, {} login rejects",
+                    c.reconnected,
+                    c.sockets,
+                    c.window_s,
+                    c.reconnect_ms.p50_ms,
+                    c.reconnect_ms.p95_ms,
+                    c.reconnect_ms.max_ms,
+                    c.connect_failures,
+                    c.login_rejects
+                ),
+            );
+        }
+        for failure in &self.failures {
+            line(&mut out, format!("FAILURE: {failure}"));
+        }
+        let v = &self.verify;
+        line(
+            &mut out,
+            format!(
+                "verify: {} games checked, {} violations {:?}",
+                v.games_checked, v.violation_total, v.by_kind
+            ),
+        );
+        for violation in v.violations.iter().take(30) {
+            line(&mut out, format!("  {violation}"));
+        }
+        out
+    }
+}
+
+/// Keeps at most `max` evenly spread samples.
+pub fn decimate(samples: Vec<Sample>, max: usize) -> Vec<Sample> {
+    if samples.len() <= max || max == 0 {
+        return samples;
+    }
+    let stride = samples.len() as f64 / max as f64;
+    (0..max)
+        .map(|i| samples[(i as f64 * stride) as usize].clone())
+        .collect()
+}
