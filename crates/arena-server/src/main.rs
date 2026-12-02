@@ -1,11 +1,12 @@
-//! The `arena` binary: loads the configuration, starts the shards and the WebSocket listener
-//! and runs until SIGTERM or SIGINT. SIGHUP re-reads the certificate, the key files and the
-//! keyring, all or nothing. `arena --check` validates the configuration and key files and exits.
+//! The `arena` binary: loads the configuration, opens the store, recovers every live game,
+//! starts the shards and the WebSocket listener and runs until SIGTERM or SIGINT. SIGHUP
+//! re-reads the certificate, the key files and the keyring, all or nothing. `arena --check`
+//! validates the configuration and key files and exits.
 //!
-//! The journal consumer is still the in-memory test double (`journal_double`): games are not
-//! persisted until the store of slices 4 and 7 replaces it. The binary therefore **refuses to
-//! start** unless `--dev-memory-journal` (or `dev.memory_journal = true`) says that losing every
-//! game at a restart is intended.
+//! Games are persisted in SQLite (`store.path`). The in-memory journal double exists for
+//! development only: it is used **only** with `--dev-memory-journal` (or
+//! `dev.memory_journal = true`), logs an error saying that nothing is persisted, and is never a
+//! fallback. A core task that dies makes the process exit non-zero (`arena_server::supervisor`).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -15,12 +16,11 @@ use std::time::Duration;
 use arena_server::admin;
 use arena_server::auth::Auth;
 use arena_server::config::Config;
-use arena_server::conn::unix_ms;
+use arena_server::conn::{NoLiveGames, unix_ms};
 use arena_server::fdlimit::{self, FdCheck};
-use arena_server::journal_double::CommitDouble;
 use arena_server::registry::NoticeHandler;
 use arena_server::reload::reload_keys;
-use arena_server::server::Server;
+use arena_server::startup::{JournalMode, StartParams, recover_and_start, start_memory};
 use arena_server::tls::TlsState;
 use tikv_jemallocator::Jemalloc;
 use tokio::net::{TcpListener, TcpSocket};
@@ -134,22 +134,20 @@ fn reload(args: &Args, auth: &Auth, tls: &TlsState) -> Result<(), BoxError> {
 async fn serve(config: Config, args: Args) -> Result<(), BoxError> {
     let boot_ms = unix_ms();
     let (auth, tls) = load_keys(&config, boot_ms)?;
+    let mode = JournalMode::select(&config, args.dev_memory_journal);
+    if mode == JournalMode::Store {
+        config.validate_store_path()?;
+    }
     if args.check {
         println!("configuration and key files are valid");
         return Ok(());
     }
-    if !config.allows_memory_journal(args.dev_memory_journal) {
-        return Err(
-            "refusing to start: the persistent store is not wired in yet, so games \
-                    would live in memory only and a restart would lose every one of them. \
-                    For development run with --dev-memory-journal (or dev.memory_journal = true)"
-                .into(),
+    if mode == JournalMode::Memory {
+        tracing::error!(
+            "DEVELOPMENT MODE: the journal is an in-memory test double. Nothing is persisted and \
+             a restart loses every game. Do not run this in production"
         );
     }
-    tracing::error!(
-        "DEVELOPMENT MODE: the journal is an in-memory test double. Nothing is persisted and a \
-         restart loses every game. Do not run this in production"
-    );
     match fdlimit::check(config.limits.max_sockets, fdlimit::soft_nofile()) {
         FdCheck::Enough => {}
         FdCheck::Unknown => {
@@ -170,17 +168,23 @@ async fn serve(config: Config, args: Args) -> Result<(), BoxError> {
     let listener = listen(config.listen.ws_addr, config.listen.backlog)?;
     let admin_listener = TcpListener::bind(config.listen.admin_addr).await?;
     let notices: NoticeHandler = Arc::new(|notice| tracing::debug!(?notice, "shard notice"));
-    let server = Server::start(
-        &config,
-        Arc::clone(&auth),
-        Arc::clone(&tls),
+    let params = StartParams {
+        auth: Arc::clone(&auth),
+        tls: Arc::clone(&tls),
         listener,
         notices,
-    )?;
-    let double = CommitDouble::spawn(server.journals(), Duration::from_millis(5));
+        live: Arc::new(NoLiveGames),
+    };
+    let mut running = match mode {
+        JournalMode::Store => recover_and_start(&config, params).await?,
+        JournalMode::Memory => start_memory(&config, params)?,
+    };
 
+    // The admin listener answers once recovery is complete: until then a probe gets no
+    // answer, which is "not ready".
     let (admin_stop, mut admin_stopped) = watch::channel(false);
-    let admin_app = admin::router(Arc::clone(&server.ctx.admission));
+    let admin_app = admin::router(Arc::clone(&running.server.ctx.admission))
+        .merge(admin::metrics_router(running.metrics_renderer()));
     let admin_task = tokio::spawn(async move {
         axum::serve(admin_listener, admin_app)
             .with_graceful_shutdown(async move {
@@ -189,9 +193,10 @@ async fn serve(config: Config, args: Args) -> Result<(), BoxError> {
             .await
     });
     tracing::info!(
-        ws = %server.local_addr(),
+        ws = %running.server.local_addr(),
         admin = %config.listen.admin_addr,
         shards = config.shards.count,
+        store = %config.store.path.display(),
         "listening"
     );
 
@@ -206,15 +211,30 @@ async fn serve(config: Config, args: Args) -> Result<(), BoxError> {
             },
             _ = term.recv() => break,
             _ = int.recv() => break,
+            exit = running.core_failure() => {
+                tracing::error!(
+                    task = %exit.task,
+                    panicked = exit.panicked,
+                    "a core task ended: the server is not ready, flushing and exiting so that \
+                     systemd restarts it and recovery runs"
+                );
+                running.emergency_stop(EMERGENCY_FLUSH).await;
+                return Err(format!("core task {} ended", exit.task).into());
+            }
         }
     }
 
     tracing::info!("shutting down");
-    let journals = server.shutdown().await;
-    // The shards have stopped; their last snapshots are in the buffers.
-    arena_server::journal_double::commit_all(&journals);
-    double.stop().await;
+    let report = running.shutdown().await;
     let _ = admin_stop.send(true);
     let _ = admin_task.await;
+    if report.lost_records > 0 || report.error.is_some() {
+        tracing::error!(?report, "shutdown could not flush everything");
+        return Err("shutdown flush failed".into());
+    }
+    tracing::info!(checkpointed = report.checkpointed, "stopped");
     Ok(())
 }
+
+/// Longest the failure path waits for its best-effort journal flush.
+const EMERGENCY_FLUSH: Duration = Duration::from_secs(5);

@@ -1,0 +1,46 @@
+# /etc/arena/arena.toml   (docs/RUNBOOK.md; every key: docs/ARCHITECTURE.md section 8.2)
+# Paths only, never secrets. Every key can be overridden as ARENA__SECTION__KEY=value.
+
+[listen]
+ws_addr = "0.0.0.0:443"        # direct, DNS-only record; TLS is in the process
+admin_addr = "127.0.0.1:9090"  # /healthz /readyz /metrics: keep it on loopback
+
+[tls]
+cert_file = "/etc/arena/tls/fullchain.pem"   # SIGHUP re-reads both files
+key_file = "/etc/arena/tls/privkey.pem"
+
+[auth]
+resume_key_file = "/etc/arena/resume.key"    # openssl rand -hex 32; SIGHUP re-reads it
+allowed_origins = ["https://play.example.org"]
+
+# The portal's ticket-signing public key (Ed25519, 64 hex). Several during a rotation.
+[[auth.keys]]
+kid = "portal-1"
+public_key = "0000000000000000000000000000000000000000000000000000000000000000"
+
+[limits]
+max_sockets = 12000            # the open-file limit must be at least twice this plus 512
+
+[shards]
+count = 32
+
+[store]
+path = "/var/lib/arena/arena.db"   # one instance per file (<path>.lock); directory is 0700
+rotation_period_ms = 20000         # journal rotation (D-17b)
+checkpoint_truncate_above_mb = 64  # TRUNCATE the WAL beyond this (D-19)
+game_id_key = 1592205591           # any number; keep it for the life of the database
+
+[journal]
+tick_ms = 10                 # the writer takes the shard buffers at least this often
+shed_games_age_ms = 250      # journal_age above this: new seeks and challenges get `err busy`
+shed_sockets_age_ms = 2000   # above this: sockets of users without a live game get 4503
+not_ready_after_ms = 30000   # a store failing this long makes /readyz 503 (games continue)
+reopen_after_failures = 5    # failed batches in a row before the connection is rebuilt
+
+[backup]
+dir = "/var/lib/arena/backups"   # copies are 0600 in a 0700 directory; unset: no backups
+interval_s = 3600
+keep = 24                        # newest copies kept; copy them off the box (scripts/backup.sh)
+
+[log]
+level = "info"

@@ -40,6 +40,9 @@ pub struct Config {
     pub auth: AuthConfig,
     pub limits: Limits,
     pub shards: Shards,
+    pub store: StoreSection,
+    pub journal: JournalSection,
+    pub backup: BackupSection,
     pub log: Log,
     pub dev: Dev,
 }
@@ -180,6 +183,75 @@ pub struct Shards {
     pub max_spectators: usize,
 }
 
+/// The SQLite store (`docs/ARCHITECTURE.md` §6). `path` is required unless the in-memory journal
+/// is asked for.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StoreSection {
+    /// The database file. Its directory is created (0700) when missing; `<path>.lock`, `-wal` and
+    /// `-shm` live beside it. The service user must be able to write the directory.
+    pub path: PathBuf,
+    /// Read pool size (REST reads, recovery, backups).
+    pub readers: u32,
+    /// Journal rotation period (D-17b).
+    pub rotation_period_ms: u64,
+    /// SQLite busy timeout of the writer; keep it below `journal.shed_games_age_ms`.
+    pub writer_busy_timeout_ms: u64,
+    /// Extra attempts of a batch after SQLITE_BUSY, inside the writer.
+    pub busy_retries: u32,
+    /// Sleep before busy retry n is this times n.
+    pub busy_backoff_ms: u64,
+    /// How often the WAL size is sampled.
+    pub checkpoint_sample_ms: u64,
+    /// PASSIVE checkpoint interval.
+    pub checkpoint_passive_ms: u64,
+    /// TRUNCATE instead of PASSIVE once the WAL is larger than this many MiB (D-19).
+    pub checkpoint_truncate_above_mb: u64,
+    /// Busy timeout of a TRUNCATE: the longest it can stall the writer (D-23).
+    pub checkpoint_truncate_busy_ms: u64,
+    /// Key of the game id permutation (`GameIdGen`). Any value; keep it for the life of the
+    /// database so ids stay unpredictable in the same way. Changing it is safe (ids stay unique).
+    pub game_id_key: u32,
+}
+
+/// The journal driver (`crate::driver`): batching, shedding, error policy.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct JournalSection {
+    /// The writer takes every shard buffer at least this often.
+    pub tick_ms: u64,
+    /// `journal_age` above this sheds new games (seeks and challenges get `err busy`).
+    pub shed_games_age_ms: u64,
+    /// `journal_age` above this refuses new sockets of users without a live game (4503).
+    pub shed_sockets_age_ms: u64,
+    /// A store that fails continuously for this long makes `/readyz` 503 (games keep running).
+    pub not_ready_after_ms: u64,
+    /// Consecutive failed batches before the writer connection is rebuilt (`Writer::reopen`).
+    pub reopen_after_failures: u32,
+    /// First retry delay after a failed batch; doubles up to `backoff_cap_ms`.
+    pub backoff_initial_ms: u64,
+    pub backoff_cap_ms: u64,
+    /// Longest the shutdown flush keeps trying to write the last batch.
+    pub final_flush_timeout_ms: u64,
+    /// A rotation pass spreads its snapshots over about this long (never more than a fraction of
+    /// `store.rotation_period_ms`).
+    pub rotation_spread_ms: u64,
+    /// Pause between snapshot steps of a rotation pass.
+    pub rotation_step_ms: u64,
+}
+
+/// Periodic online backups into a directory on this box; copying them off the box is a cron
+/// job of the owner (`docs/RUNBOOK.md`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BackupSection {
+    /// Backup directory (created 0700). Unset: no backups.
+    pub dir: Option<PathBuf>,
+    pub interval_s: u64,
+    /// Newest backups kept.
+    pub keep: u32,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Log {
@@ -191,9 +263,9 @@ pub struct Log {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Dev {
-    /// Run with the in-memory journal double: nothing is persisted and a restart loses every
-    /// game. The binary refuses to start without this (or `--dev-memory-journal`) until the
-    /// store is wired in. Never set it in production.
+    /// Run with the in-memory journal double instead of the store: nothing is persisted and a
+    /// restart loses every game. Also `--dev-memory-journal`; without either the binary uses the
+    /// store. Never set it in production.
     pub memory_journal: bool,
 }
 
@@ -277,6 +349,51 @@ impl Default for Shards {
     }
 }
 
+impl Default for StoreSection {
+    fn default() -> Self {
+        Self {
+            path: PathBuf::new(),
+            readers: 4,
+            rotation_period_ms: 20_000,
+            writer_busy_timeout_ms: 250,
+            busy_retries: 5,
+            busy_backoff_ms: 10,
+            checkpoint_sample_ms: 100,
+            checkpoint_passive_ms: 1_000,
+            checkpoint_truncate_above_mb: 64,
+            checkpoint_truncate_busy_ms: 20,
+            game_id_key: 0x5eed_1d17,
+        }
+    }
+}
+
+impl Default for JournalSection {
+    fn default() -> Self {
+        Self {
+            tick_ms: 10,
+            shed_games_age_ms: 250,
+            shed_sockets_age_ms: 2_000,
+            not_ready_after_ms: 30_000,
+            reopen_after_failures: 5,
+            backoff_initial_ms: 20,
+            backoff_cap_ms: 1_000,
+            final_flush_timeout_ms: 10_000,
+            rotation_spread_ms: 5_000,
+            rotation_step_ms: 100,
+        }
+    }
+}
+
+impl Default for BackupSection {
+    fn default() -> Self {
+        Self {
+            dir: None,
+            interval_s: 3_600,
+            keep: 24,
+        }
+    }
+}
+
 impl Default for Log {
     fn default() -> Self {
         Self {
@@ -336,8 +453,36 @@ impl Config {
         Ok(config)
     }
 
-    /// May the binary run with the in-memory journal double? Only when asked for, by the command
-    /// line (`cli_flag`) or `dev.memory_journal`.
+    /// The `arena-store` configuration of `[store]`.
+    pub fn store_config(&self) -> arena_store::StoreConfig {
+        let s = &self.store;
+        let mut cfg = arena_store::StoreConfig::new(s.path.clone());
+        cfg.readers = s.readers;
+        cfg.rotation_period = Duration::from_millis(s.rotation_period_ms);
+        cfg.writer_busy_timeout = Duration::from_millis(s.writer_busy_timeout_ms);
+        cfg.busy_retries = s.busy_retries;
+        cfg.busy_backoff = Duration::from_millis(s.busy_backoff_ms);
+        cfg.checkpoint = arena_store::CheckpointConfig {
+            sample_every: Duration::from_millis(s.checkpoint_sample_ms),
+            passive_every: Duration::from_millis(s.checkpoint_passive_ms),
+            truncate_above_bytes: s.checkpoint_truncate_above_mb.saturating_mul(1 << 20),
+            truncate_busy_timeout: Duration::from_millis(s.checkpoint_truncate_busy_ms),
+        };
+        cfg
+    }
+
+    /// `store.path` must be set when the store is used (everything but the in-memory journal).
+    pub fn validate_store_path(&self) -> Result<(), ConfigError> {
+        if self.store.path.as_os_str().is_empty() {
+            return Err(ConfigError::Invalid(
+                "store.path must be set (the database file)".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Use the in-memory journal double instead of the store? Only when asked for, by the
+    /// command line (`cli_flag`) or `dev.memory_journal`.
     pub fn allows_memory_journal(&self, cli_flag: bool) -> bool {
         cli_flag || self.dev.memory_journal
     }
@@ -346,7 +491,9 @@ impl Config {
     pub fn validate(&self) -> Result<(), ConfigError> {
         let l = &self.limits;
         let a = &self.auth;
-        let checks: [(bool, &str); 24] = [
+        let j = &self.journal;
+        let s = &self.store;
+        let checks: &[(bool, &str)] = &[
             (
                 (1..=1024).contains(&self.shards.count),
                 "shards.count must be 1..=1024",
@@ -432,6 +579,49 @@ impl Config {
             (
                 a.allowed_origins.iter().all(|o| !o.is_empty()),
                 "auth.allowed_origins must not contain empty strings",
+            ),
+            (
+                (1..=64).contains(&s.readers),
+                "store.readers must be 1..=64",
+            ),
+            (
+                s.rotation_period_ms >= 1_000,
+                "store.rotation_period_ms must be at least 1000",
+            ),
+            (
+                s.checkpoint_sample_ms >= 1
+                    && s.checkpoint_passive_ms >= s.checkpoint_sample_ms
+                    && s.checkpoint_truncate_busy_ms >= 1
+                    && s.checkpoint_truncate_above_mb >= 1,
+                "store checkpoint intervals and limits must be at least 1, and checkpoint_passive_ms at least checkpoint_sample_ms",
+            ),
+            (
+                j.tick_ms >= 1 && j.tick_ms <= 1_000,
+                "journal.tick_ms must be 1..=1000",
+            ),
+            (
+                j.shed_games_age_ms >= 1 && j.shed_sockets_age_ms > j.shed_games_age_ms,
+                "journal.shed_sockets_age_ms must exceed journal.shed_games_age_ms, which must be at least 1",
+            ),
+            (
+                j.backoff_initial_ms >= 1 && j.backoff_cap_ms >= j.backoff_initial_ms,
+                "journal.backoff_cap_ms must be at least journal.backoff_initial_ms, which must be at least 1",
+            ),
+            (
+                j.reopen_after_failures >= 1
+                    && j.not_ready_after_ms >= 1
+                    && j.final_flush_timeout_ms >= 1,
+                "journal.reopen_after_failures, not_ready_after_ms and final_flush_timeout_ms must be at least 1",
+            ),
+            (
+                j.rotation_spread_ms >= 1
+                    && j.rotation_step_ms >= 1
+                    && j.rotation_spread_ms <= s.rotation_period_ms / 2,
+                "journal.rotation_spread_ms must be 1..=half of store.rotation_period_ms, and rotation_step_ms at least 1",
+            ),
+            (
+                self.backup.interval_s >= 1 && self.backup.keep >= 1,
+                "backup.interval_s and backup.keep must be at least 1",
             ),
             (
                 matches!(
@@ -625,6 +815,50 @@ mod tests {
             Config::load(None, scalar_parent),
             Err(ConfigError::Env(..))
         ));
+    }
+
+    #[test]
+    fn the_example_config_of_the_deploy_directory_is_valid() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/arena.toml");
+        let c = Config::load(Some(&path), []).unwrap();
+        assert_eq!(c.store.path, Path::new("/var/lib/arena/arena.db"));
+        assert_eq!(c.listen.ws_addr.port(), 443);
+        assert!(c.validate_store_path().is_ok());
+        assert_eq!(c.backup.keep, 24);
+    }
+
+    #[test]
+    fn store_and_journal_defaults_match_the_architecture() {
+        let c = Config::load(None, []).unwrap();
+        assert_eq!(c.store.rotation_period_ms, 20_000, "D-17b");
+        assert_eq!(c.store.checkpoint_truncate_above_mb, 64, "D-19");
+        assert_eq!(c.store.checkpoint_truncate_busy_ms, 20, "D-23");
+        assert_eq!((c.journal.tick_ms, c.journal.shed_games_age_ms), (10, 250));
+        assert_eq!(c.journal.shed_sockets_age_ms, 2_000);
+        assert_eq!(c.journal.not_ready_after_ms, 30_000);
+        assert_eq!(c.journal.reopen_after_failures, 5);
+        assert!(c.validate_store_path().is_err(), "the path has no default");
+        let sc = c.store_config();
+        assert_eq!(sc.rotation_period.as_secs(), 20);
+        assert_eq!(sc.checkpoint.truncate_above_bytes, 64 << 20);
+        assert!(c.backup.dir.is_none());
+    }
+
+    #[test]
+    fn journal_thresholds_must_be_ordered() {
+        for (key, value) in [
+            ("ARENA__JOURNAL__SHED_SOCKETS_AGE_MS", "100"),
+            ("ARENA__JOURNAL__BACKOFF_CAP_MS", "1"),
+            ("ARENA__JOURNAL__ROTATION_SPREAD_MS", "15000"),
+            ("ARENA__STORE__ROTATION_PERIOD_MS", "500"),
+            ("ARENA__BACKUP__KEEP", "0"),
+        ] {
+            let err = Config::load(None, env(&[(key, value)])).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::Invalid(_)),
+                "{key}={value}: {err}"
+            );
+        }
     }
 
     #[test]

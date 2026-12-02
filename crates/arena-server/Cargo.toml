@@ -16,6 +16,7 @@ path = "src/main.rs"
 [dependencies]
 arc-swap.workspace = true
 arena-core = { path = "../arena-core" }
+arena-store = { path = "../arena-store" }
 axum = { workspace = true, features = ["http1", "tokio", "ws"] }
 bytes.workspace = true
 futures-util = { workspace = true, features = ["sink", "std"] }
@@ -39,5 +40,7 @@ tracing-subscriber = { workspace = true, features = ["fmt", "json", "std"] }
 
 [dev-dependencies]
 proptest.workspace = true
+sqlx.workspace = true
+tempfile.workspace = true
 rcgen = { workspace = true, features = ["crypto", "aws_lc_rs", "pem"] }
 tokio-tungstenite = { workspace = true, features = ["handshake"] }

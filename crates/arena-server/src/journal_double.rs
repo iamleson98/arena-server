@@ -1,12 +1,12 @@
 //! **TEST DOUBLE.** A journal consumer that commits at once and persists nothing.
 //!
 //! The shards append journal records to their swap buffers and release gated frames (`start`,
-//! `end`) only when the writer reports them committed. Until the SQLite writer of `arena-store`
-//! is wired in (slices 4 and 7), this task stands in for it: it takes every shard's buffer every
-//! few milliseconds and publishes the mark as committed, so frames flow. A crash loses every
-//! game, and rating updates in `Ended` are discarded. Never run it in production: the binary
-//! refuses to start with it unless `--dev-memory-journal` (or `dev.memory_journal = true`) asks
-//! for it, and then logs an error saying so.
+//! `end`) only when the writer reports them committed. The production consumer is the SQLite
+//! journal driver (`crate::driver`); this double stands in for it in tests and in development:
+//! it takes every shard's buffer every few milliseconds and publishes the mark as committed, so
+//! frames flow. A crash loses every game, and rating updates in `Ended` are discarded. The
+//! binary uses it **only** with `--dev-memory-journal` (or `dev.memory_journal = true`) and
+//! then logs an error saying so; it is never a fallback.
 
 use std::sync::Arc;
 use std::time::Duration;

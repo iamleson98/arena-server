@@ -12,6 +12,7 @@ use std::future::Future;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
+use std::time::Instant as StdInstant;
 
 use arena_core::codec::JournalRec;
 use bytes::Bytes;
@@ -24,6 +25,9 @@ use super::types::{ConnRef, Effects, Ended, Input, Metrics, Notice, SnapshotProg
 
 /// Inputs stepped per loop iteration (`recv_many` batch).
 pub const BATCH: usize = 256;
+
+/// A buffer holding this many records wakes the writer before its 10 ms tick (D-17).
+pub const FLUSH_RECORDS: usize = 2048;
 
 /// Monotonic time in centiseconds, injected so tests can drive the runner.
 pub trait MonoClock: Send + 'static {
@@ -127,6 +131,9 @@ pub struct JournalBatch {
     /// Records this shard has handed to the writer so far, this batch included. Pass it to
     /// [`JournalBuf::commit`] once the batch is durable.
     pub mark: u64,
+    /// When the oldest record of the batch was appended (`None` for an empty batch): the writer
+    /// derives `journal_age` from it while the batch is not yet durable.
+    pub oldest: Option<StdInstant>,
 }
 
 #[derive(Default)]
@@ -134,6 +141,8 @@ struct JournalState {
     records: Vec<JournalRec>,
     ended: Vec<Ended>,
     taken: u64,
+    /// When the oldest record now in `records` or `ended` was appended.
+    oldest: Option<StdInstant>,
 }
 
 /// The shard's swap buffer towards the writer. The shard appends once per loop iteration; the
@@ -143,6 +152,8 @@ pub struct JournalBuf {
     state: Mutex<JournalState>,
     committed: AtomicU64,
     changed: Notify,
+    /// Woken when the buffer reaches [`FLUSH_RECORDS`] (one `Notify` shared by every shard).
+    flush_wake: OnceLock<Arc<Notify>>,
 }
 
 impl JournalBuf {
@@ -156,8 +167,14 @@ impl JournalBuf {
             return;
         }
         let mut state = self.lock();
+        state.oldest.get_or_insert_with(StdInstant::now);
         state.records.append(records);
         state.ended.append(ended);
+        if state.records.len() >= FLUSH_RECORDS
+            && let Some(wake) = self.flush_wake.get()
+        {
+            wake.notify_one();
+        }
     }
 
     /// Takes everything appended so far.
@@ -170,12 +187,31 @@ impl JournalBuf {
             records,
             ended,
             mark: state.taken,
+            oldest: state.oldest.take(),
         }
     }
 
-    /// Records appended but not yet taken (the shedding input `journal_age` is derived from).
+    /// Records appended but not yet taken.
     pub fn pending(&self) -> usize {
         self.lock().records.len()
+    }
+
+    /// Records (and `Ended` entries) appended but not yet taken, and when the oldest of them
+    /// was appended: the input of `journal_age`.
+    pub fn pending_since(&self) -> (usize, Option<StdInstant>) {
+        let state = self.lock();
+        (state.records.len() + state.ended.len(), state.oldest)
+    }
+
+    /// Records handed to the writer so far (the mark of the last [`JournalBuf::take`]).
+    pub fn taken(&self) -> u64 {
+        self.lock().taken
+    }
+
+    /// Wakes `wake` when this buffer reaches [`FLUSH_RECORDS`]. Set once; later calls are
+    /// ignored.
+    pub fn set_flush_wake(&self, wake: Arc<Notify>) {
+        let _ = self.flush_wake.set(wake);
     }
 
     /// The writer committed every record up to `mark`; releases gated frames.

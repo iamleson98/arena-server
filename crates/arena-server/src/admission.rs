@@ -101,6 +101,8 @@ pub struct Admission {
     handshakes: Arc<Semaphore>,
     draining: AtomicBool,
     shedding: AtomicBool,
+    shed_games: AtomicBool,
+    unready: AtomicBool,
 }
 
 /// What a connection holds while it lives: its slot in the global and per-address counts, and
@@ -150,6 +152,8 @@ impl Admission {
             handshakes: Arc::new(Semaphore::new(limits.handshake_concurrency)),
             draining: AtomicBool::new(false),
             shedding: AtomicBool::new(false),
+            shed_games: AtomicBool::new(false),
+            unready: AtomicBool::new(false),
         })
     }
 
@@ -301,7 +305,8 @@ impl Admission {
         self.draining.load(Ordering::Relaxed)
     }
 
-    /// The writer is behind (`journal_age` over its threshold): new sockets get 4503.
+    /// The writer is behind (`journal_age` over 2 s) or failing: new sockets of users without a
+    /// live game get 4503.
     pub fn set_shedding(&self, on: bool) {
         self.shedding.store(on, Ordering::Relaxed);
     }
@@ -310,9 +315,33 @@ impl Admission {
         self.shedding.load(Ordering::Relaxed)
     }
 
-    /// Ready for new sockets: not draining and not shedding (`/readyz`).
+    /// The writer is behind (`journal_age` over 250 ms) or failing: the lobby answers new seeks
+    /// and challenges with `err busy` (slice 7b reads [`Admission::is_shedding_games`]). Games
+    /// in progress and their sockets are not affected.
+    pub fn set_shed_games(&self, on: bool) {
+        self.shed_games.store(on, Ordering::Relaxed);
+    }
+
+    pub fn is_shedding_games(&self) -> bool {
+        self.shed_games.load(Ordering::Relaxed)
+    }
+
+    /// The process cannot serve as it should although it runs: still starting, or the store has
+    /// been failing for longer than the grace (`journal.not_ready_after_ms`), or a core task
+    /// died. `/readyz` is 503 meanwhile; running games continue.
+    pub fn set_unready(&self, on: bool) {
+        self.unready.store(on, Ordering::Relaxed);
+    }
+
+    pub fn is_unready(&self) -> bool {
+        self.unready.load(Ordering::Relaxed)
+    }
+
+    /// `/readyz`: not draining and not [`unready`](Admission::set_unready). Shedding alone does
+    /// not make the server unready: a probe-driven restart would only hurt the games in
+    /// progress (D-32).
     pub fn is_ready(&self) -> bool {
-        !self.is_draining() && !self.is_shedding()
+        !self.is_draining() && !self.is_unready()
     }
 
     /// Tracked per-network buckets.
@@ -541,8 +570,12 @@ mod tests {
         let a = Admission::new(&limits());
         assert!(a.is_ready());
         a.set_shedding(true);
+        a.set_shed_games(true);
+        assert!(a.is_ready(), "shedding alone is not unreadiness (D-32)");
+        assert!(a.is_shedding() && a.is_shedding_games());
+        a.set_unready(true);
         assert!(!a.is_ready());
-        a.set_shedding(false);
+        a.set_unready(false);
         a.set_draining(true);
         assert!(!a.is_ready());
         assert_eq!(a.admit(v4(1, 1, 1, 1)).err(), Some(Refusal::Draining));

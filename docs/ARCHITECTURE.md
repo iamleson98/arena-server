@@ -209,10 +209,81 @@ and chat are `Option<Box<..>>`, allocated on first use.
 - Restart rule: each clock returns to its value after the last journaled move; the game stays
   paused until the side to move reconnects or 30 s pass; abandon timers reset.
 - Shedding by `journal_age` (age of the oldest uncommitted record): > 250 ms new seeks and
-  challenges get `err busy`; > 2 s `/readyz` is 503 and new sockets get 4503. An acked move is
-  never dropped by shedding; the crash window is <= 25 ms p99. Alarm if buffers exceed 256 MB.
-  The first-move timer starts at game creation, before `start` is released, so writer lag eats
-  into it; shedding bounds that.
+  challenges get `err busy`; > 2 s new sockets of users without a live game get 4503 (users with
+  one stay admitted). `/readyz` is **not** driven by shedding (D-32): it is 503 while starting or
+  draining, and when the store has failed continuously for 30 s. An acked move is never dropped
+  by shedding; the crash window is <= 25 ms p99 while the store is healthy (see 6.1 for an
+  outage). Alarm if buffers exceed 256 MB. The first-move timer starts at game creation, before
+  `start` is released, so writer lag eats into it; shedding bounds that.
+
+### 6.1 Driver, start-up, shutdown, supervision (slice 7a, as built)
+
+Code: `driver.rs` (loop, error policy, shedder), `rotate.rs` (rotation passes), `startup.rs`
+(`recover_and_start`, `Running::shutdown`), `supervisor.rs`, `backup.rs`, `store_metrics.rs`,
+`expose.rs`. Runbook: `docs/RUNBOOK.md`.
+
+- **One task owns the `Writer`.** Every `journal.tick_ms` (10 ms) or when a shard buffer holds
+  2048 records (`JournalBuf::set_flush_wake`) it takes every shard's buffer in shard order, maps
+  `Ended` to `EndedGame`, calls `write_batch` (one transaction) and then `commit(mark)` per shard
+  in order. The writer's calls are never inside `select!` or a timeout. A failed batch stays in
+  the driver and is retried before anything newer is taken; it is never dropped.
+- **Errors by `StoreError::class()`.** *Retriable*: exponential back-off (20 ms doubling to 1 s),
+  shedding on at once (`Admission::set_shed_games` and `set_shedding`), `Writer::reopen()` after
+  every 5th failure in a row, `/readyz` 503 after 30 s of continuous failure
+  (`Admission::set_unready`), everything cleared by the next commit. Running games continue in
+  memory, and a move acked during an outage is durable only after the store is back: a crash in
+  that window loses it, and the outage length bounds the loss. *Poison*: `write_batch`
+  quarantines such items itself (`CommitInfo.quarantined`: log, `quarantined_total`); an `Err`
+  of this class would be written item by item. The shard still releases the game's `end` frame
+  (D-31). *Fatal*: the driver task ends with the error, the supervisor fails the process.
+- **`journal_age`** = age of the oldest record not yet durable, including the batch being
+  written or retried (`JournalBuf::pending_since`, the driver's in-flight stamp). A separate
+  task evaluates it every 20 ms, so shedding reacts while the driver is inside a slow write:
+  on above 250 ms / 2 s, off below half. Admission flags: `is_shedding_games()` (lobby: `err
+  busy`), `is_shedding()` (sockets), `is_unready()` (`/readyz`). Exported as
+  `arena_store_journal_age_ms`.
+- **Rotation** (`Rotation`, over arena-store's `Rotator`): a pass starts when the period is
+  due and every shard's `recoveries_pending() == 0`. `begin` flips the table (or restarts a
+  pending rotation without flipping), then `Input::Snapshot { begin: true }` goes to every shard
+  with `try_send` (the driver never waits on a shard queue), then steps every 100 ms with a limit
+  of live games / (spread / step) (live = created + recovered - ended of that shard, at least 16),
+  so a pass spreads over about 5 s. A shard answering `deferred` gets the begin again. The
+  rotation is finished (`finish_rotation`, `DELETE FROM journal_old`) only when **every** shard
+  reports `rotation_confirmed()` for a pass that began after this attempt's `begin_rotation`
+  (its pass number is above the one it had before the begin was sent) and the writer's committed
+  mark has reached that shard's `seq_mark`. A failed pass (`failed`) is restarted with `begin`
+  after 1 s. `arena_rotation_pending_seconds` is the alarm; above two periods a log error is
+  written each period. A rotation step that fails in the writer is a store error like any other.
+- **Start order** (`startup::recover_and_start`): lock and open the store (`Store::open`:
+  `Locked` if another instance runs) and `Reader::recover()`; `GameIdGen::resume(key, max id)`;
+  start the shards **without a listener** (`Server::start_shards`); per shard
+  `ExpectRecoveries { count }` then every `Recover` (the players are named by user id, the rating
+  is the stored one, `1500` without a row); wait until every outcome notice arrived and
+  `recoveries_pending() == 0`; repair `needs_archive` (`write_batch(&[], ..)`, retried 10 times);
+  start the driver (the recovery's snapshots and the aborted games' `Ended` go through the normal
+  path) and wait until every shard buffer is committed; only then enable rotation, spawn the
+  checkpointer and the backup timer, start the accept loop (`Server::serve`) and clear
+  `unready`. The admin listener answers after that: until then a probe gets no answer.
+  Recovered players reconnect through the normal ticket or resume path; a game paused by the
+  restart rule resumes when the side to move returns or after 30 s.
+- **Shutdown** (`Running::shutdown`, SIGTERM): `Server::shutdown` (draining, `reconnect`,
+  shards snapshot and stop) while the driver keeps writing, then the driver's final flush
+  (retried up to `journal.final_flush_timeout_ms`), then a TRUNCATE checkpoint over a fresh
+  connection, then exit 0 (non-zero when records were lost). SIGHUP re-reads the key files as
+  before.
+- **Supervision**: the shard runners, sweepers, accept loop, driver, shedder and backup timer
+  hold a `CoreGuard`; one that ends outside an orderly shutdown (or unwinds) reaches
+  `Running::core_failure()`. The binary logs it, marks the server unready, makes one best-effort
+  flush (`emergency_stop`, 5 s) and exits non-zero: systemd restarts it and recovery runs. The
+  checkpointer lives in `arena-store` and cannot hold a guard: a watchdog treats a checkpoint
+  count that does not move for 10 s (10 passive periods) as its death.
+- **Backups**: `backup.dir` set: every `backup.interval_s` the server writes
+  `arena-YYYYMMDD-HHMMSS.db` with `VACUUM INTO` while TRUNCATE is paused, under a `.partial`
+  name and renamed when complete, and keeps the newest `backup.keep`. A second process cannot do
+  it: the server holds the database lock (D-33).
+- **Metrics**: `GET /metrics` on the admin listener (Prometheus text, `expose.rs`): the socket
+  layer, the shards summed, admission state, and `arena_store_*`, `arena_rotation_*`,
+  `arena_wal_*`, `arena_checkpoints_total`, `arena_backup*`.
 
 ## 7. Lobby and pairing (D-08)
 
@@ -279,19 +350,20 @@ after capacity is measured.
   (150 ms per 1000 sockets, 0.5 to 15 s), `Input::Drain` to the shards, 2 s grace, close the rest
   with 1012, wait for every `ConnGone`, `Input::Shutdown` to the shards; the caller then flushes
   the journal buffers it gets back.
-- **Contract for the next slices.** The lobby sends `Input::CreateGame` to
+- **Contract for slice 7b (lobby, REST).** `startup::Running` is what the binary holds: `server`
+  (`shard_for`, `ctx`), `id_gen: Arc<Mutex<GameIdGen>>` (resumed past every stored id; the lobby
+  is its only caller), `reader: Option<Arc<Reader>>` (REST reads; `None` only with the
+  in-memory journal), `store_metrics`. The lobby sends `Input::CreateGame` to
   `Server::shard_for(game_id)` with `PlayerInit::conn = Registry::newest_conn(user)` and reads
-  `Created`/`Recovered`/refusals from the `NoticeHandler` given to `Server::start` (`Bound` is the
-  connection layer's own). The store replaces `journal_double` by taking `ShardHandle::shared.journal`
-  (`take`, write, `commit(mark)`; `Ended` rides with the batch). At start it sends each shard
-  `Input::ExpectRecoveries { count }`, then its `Input::Recover`s, and runs no rotation pass until
-  `Shared::recoveries_pending()` is zero; a pass answered `deferred` is repeated later. A game
-  the shard could not recover arrives as an `Ended` (aborted) with an `End` record: the writer
-  archives it like any other. The lobby also implements `conn::LiveGames` and passes it to
-  `Server::start_with`. The admin route calls `ConnCtx::revoke_user` / `clear_revocation`.
-  Metrics read `Metrics::visit`. Not wired yet: `Input::ConnBack` (a soft away state),
-  `journal_age` shedding, REST. Until the store is wired the binary needs `--dev-memory-journal`
-  (or `dev.memory_journal = true`) and logs an error at start.
+  `Created`/`Recovered`/refusals from the `NoticeHandler` in `StartParams::notices`; it also
+  receives a `Recovered` for every game rebuilt at start (before the listener opens), which is how
+  it learns the live games, and it implements `conn::LiveGames` (`StartParams::live`). It refuses
+  new seeks and challenges with `err busy` while `Admission::is_shedding_games()`. The admin
+  route calls `ConnCtx::revoke_user` / `clear_revocation`; add routes with
+  `admin::router(..).merge(..)`. Not wired yet: `Input::ConnBack` (a soft away state), REST,
+  the lobby. The in-memory journal exists only behind `--dev-memory-journal` (or
+  `dev.memory_journal = true`): `startup::JournalMode::select` picks the store otherwise, and the
+  double is never a fallback.
 
 ### 8.2 Config surface (TOML file, `arena --config PATH`, env `ARENA_CONFIG`)
 
@@ -327,7 +399,20 @@ validates the file and the key files and exits. Durations are in milliseconds (`
 | `limits.registry_shards`, `retry_after_s`, `shutdown_grace_ms` | 64, 30, 2000 | registry shards, 4503 retry hint, drain grace |
 | `shards.count`, `queue`, `max_games`, `max_spectators` | 32, 8192, 100000, 200 | game shards and their caps |
 | `log.level` | `info` | JSON logs on stdout |
-| `dev.memory_journal` | `false` | run with the in-memory journal double (nothing persisted); also `--dev-memory-journal`; the binary refuses to start without one of them until the store is wired |
+| `store.path` | required | database file (`<path>.lock`, `-wal`, `-shm` beside it; directory created 0700) |
+| `store.readers`, `rotation_period_ms` | 4, 20000 | read pool size, journal rotation period (D-17b; at least 1000) |
+| `store.writer_busy_timeout_ms`, `busy_retries`, `busy_backoff_ms` | 250, 5, 10 | the writer's BUSY handling (keep the timeout below `journal.shed_games_age_ms`) |
+| `store.checkpoint_sample_ms`, `checkpoint_passive_ms`, `checkpoint_truncate_above_mb`, `checkpoint_truncate_busy_ms` | 100, 1000, 64, 20 | WAL sampling, PASSIVE interval, TRUNCATE beyond this size (D-19), TRUNCATE busy timeout (D-23) |
+| `store.game_id_key` | `0x5eed1d17` | key of the game id permutation; any value |
+| `journal.tick_ms` | 10 | the driver takes the shard buffers at least this often (also at 2048 records) |
+| `journal.shed_games_age_ms`, `shed_sockets_age_ms` | 250, 2000 | `journal_age` above which new games / new sockets (users without a live game) are shed |
+| `journal.not_ready_after_ms` | 30000 | continuous store failure after which `/readyz` is 503 |
+| `journal.reopen_after_failures` | 5 | failed batches in a row before `Writer::reopen()` |
+| `journal.backoff_initial_ms`, `backoff_cap_ms` | 20, 1000 | retry delay after a failed batch (doubles up to the cap) |
+| `journal.final_flush_timeout_ms` | 10000 | longest the shutdown flush keeps retrying |
+| `journal.rotation_spread_ms`, `rotation_step_ms` | 5000, 100 | a rotation pass spreads its snapshots over about this long, in steps (spread at most half the period) |
+| `backup.dir`, `interval_s`, `keep` | unset, 3600, 24 | online backups into `dir` (unset: none), newest `keep` stay |
+| `dev.memory_journal` | `false` | run with the in-memory journal double (nothing persisted); also `--dev-memory-journal`; without either the binary uses the store |
 
 ### 8.3 Open items (known, not fixed)
 
@@ -357,6 +442,19 @@ oversight.
    `unsafe` or a crate; the systemd unit sets `LimitNOFILE`.
 9. **`LiveGames` is a no-op until the lobby exists**, so shedding admits nobody yet.
 10. **PROXY protocol v2 is not implemented** (D-29).
+11. **Recovered players are named by user id.** Names are not journaled; a recovered game's `full`
+    shows the id as the player name until the lobby supplies names (slice 7b can resend them),
+    and the rating shown is the stored one (1500 without a row).
+12. **The admin listener answers only after recovery**, so `/readyz` has no "starting" answer:
+    a probe sees a refused or hanging connection until the server is ready.
+13. **The final TRUNCATE uses a new checkpoint connection** because `arena-store` has no one-shot
+    truncate and `Writer` has no `close`; wanted there: `Checkpointer::truncate_now` and
+    `Writer::close`.
+14. **The checkpointer is supervised by counters**, not by its task handle (private in
+    `arena-store`); a dead task is noticed after 10 s.
+15. **Moves acked during a store outage are memory-only** until the store is back (6.1).
+16. **A fatal store error restarts the process**, and the restart finds the same error: the
+    unit's start limit (5 in 5 minutes) leaves it failed for the operator.
 
 ## 9. Operations
 
@@ -365,9 +463,10 @@ Metrics (Prometheus, localhost): sockets (open, handshaking, closed by reason), 
 WAL bytes, checkpoint time, games live/finished, flags, lag compensation applied, queue-full
 closes, ticket rejects by reason, allocator resident/active. systemd: `LimitNOFILE=262144`
 (the binary checks the limit at start and refuses a `max_sockets` it cannot serve),
-`MemoryMax=10G`, `TimeoutStopSec=30`. Kernel: somaxconn and backlog 8192, `tcp_rmem`/`tcp_wmem`
+`MemoryMax=10G`, `TimeoutStopSec=45`. Kernel: somaxconn and backlog 8192, `tcp_rmem`/`tcp_wmem`
 `4096 16384 1048576`, NOTRACK on the WS port, `nr_open`. Graceful stop: stop accepting, readyz
-false, send `reconnect`, stop shards, flush writer, checkpoint TRUNCATE. Config: TOML plus env.
+false, send `reconnect`, stop shards, flush writer, checkpoint TRUNCATE (6.1). `deploy/` holds
+the unit, sysctl, nftables and example config; `docs/RUNBOOK.md` the procedures. Config: TOML plus env.
 Allocator: jemalloc. A panic in a shard is caught per game: that game is aborted and journaled,
 the panic counted (no `panic=abort`).
 
