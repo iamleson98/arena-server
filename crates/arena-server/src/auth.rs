@@ -205,7 +205,7 @@ impl fmt::Debug for Resume {
 
 // ---- encodings --------------------------------------------------------------------------
 
-fn hex_encode(bytes: &[u8]) -> String {
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
@@ -224,7 +224,7 @@ fn hex_nibble(c: u8) -> Option<u8> {
 }
 
 /// Strict lowercase hex; `None` for odd length or any other character.
-fn hex_decode(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn hex_decode(text: &str) -> Option<Vec<u8>> {
     let (pairs, rest) = text.as_bytes().as_chunks::<2>();
     if !rest.is_empty() {
         return None;

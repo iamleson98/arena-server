@@ -10,7 +10,7 @@
 //! field naming a user is never read. Frames from the shards arrive through the socket's bounded
 //! queue, written to the wire here; the shard never waits for this task.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arena_core::ids::GameId;
@@ -26,6 +26,7 @@ use crate::auth::{Auth, Reject, RevocationsFull, Session};
 use crate::bucket::TokenBucket;
 use crate::close::CloseReason;
 use crate::config::Limits;
+use crate::lobby::{LobbyHandle, LobbyMsg, Req, Who};
 use crate::metrics::{self, Metrics};
 use crate::registry::{ConnShared, Registration, Registry, ShardSet};
 use crate::shard::{ConnRef, GameHandle, Input, MoveIn, MoveSpec, mono_now_cs, shard_of};
@@ -54,6 +55,12 @@ pub fn unix_ms() -> u64 {
 /// and must not block.
 pub trait LiveGames: Send + Sync + 'static {
     fn has_live_game(&self, user: u64) -> bool;
+
+    /// The user's live game, told to the client in `hello` so it can `sub` to a game whose
+    /// `start` it missed.
+    fn live_game(&self, _user: u64) -> Option<u64> {
+        None
+    }
 }
 
 /// The default [`LiveGames`] until a lobby exists: nobody has a live game, so shedding admits
@@ -77,6 +84,9 @@ pub struct ConnCtx {
     pub metrics: Arc<Metrics>,
     pub admission: Arc<Admission>,
     pub live: Arc<dyn LiveGames>,
+    /// The lobby's queue, set once the lobby task exists (`startup`). Without it (tests of the
+    /// socket layer alone) lobby frames are ignored.
+    pub lobby: OnceLock<LobbyHandle>,
 }
 
 impl ConnCtx {
@@ -170,12 +180,23 @@ enum Routed {
     Gone([u8; 8]),
     /// A `sub` beyond [`MAX_SUBS`]: `err capacity` for that game id.
     TooManySubs([u8; 8]),
+    /// A seek, challenge or accept for the lobby task.
+    Lobby(LobbyRequest),
     /// Send `input` to `shard`; forget the cached handle of `forget` first.
     Shard {
         shard: usize,
         input: Input,
         forget: Option<u64>,
     },
+}
+
+/// A lobby frame, before the socket adds who sent it.
+#[derive(Debug)]
+enum LobbyRequest {
+    Seek(Req),
+    SeekCancel,
+    Challenge { to: Option<u64>, req: Req },
+    Accept([u8; 16]),
 }
 
 /// The facts about a socket that frame routing needs. `user` is the verified identity; `subs`
@@ -264,6 +285,21 @@ fn route(frame: ClientFrame, ctx: &RouteCtx, handle: impl Fn(u64) -> Option<Game
         ClientFrame::Resync { game, v } => {
             with_handle(game, &|h| Input::Resync { conn, game: h, v })
         }
+        ClientFrame::Seek { t, i, rated, col } => {
+            Routed::Lobby(LobbyRequest::Seek(Req { t, i, rated, col }))
+        }
+        ClientFrame::SeekCancel => Routed::Lobby(LobbyRequest::SeekCancel),
+        ClientFrame::Challenge {
+            to,
+            t,
+            i,
+            rated,
+            col,
+        } => Routed::Lobby(LobbyRequest::Challenge {
+            to,
+            req: Req { t, i, rated, col },
+        }),
+        ClientFrame::ChallengeAccept { token } => Routed::Lobby(LobbyRequest::Accept(token)),
     }
 }
 
@@ -519,6 +555,12 @@ impl Live<'_> {
                 ts_ms: now,
                 heartbeat_ms: self.ctx.limits.heartbeat_ms,
                 idle_ms: self.ctx.limits.idle_timeout_ms,
+                game: self
+                    .ctx
+                    .live
+                    .live_game(identity.user)
+                    .and_then(GameId::new)
+                    .map(GameId::encode),
             },
         );
         self.flush_buf(ws).await
@@ -600,6 +642,7 @@ impl Live<'_> {
             Routed::Nothing => Ok(()),
             Routed::Heartbeat => self.on_ping(ws).await,
             Routed::Gone(gid) => self.err_gone(ws, &gid).await,
+            Routed::Lobby(request) => self.hand_to_lobby(ws, request).await,
             Routed::TooManySubs(gid) => {
                 metrics::inc(&self.ctx.metrics.subs_refused_total);
                 wire::write_err(&mut self.buf, Some(&gid), ErrCode::Capacity);
@@ -622,6 +665,36 @@ impl Live<'_> {
                 self.input(shard, input).await
             }
         }
+    }
+
+    /// Hands a lobby request to the lobby task without waiting. A full queue is `err busy`;
+    /// without a lobby the frame is ignored like any unknown type.
+    async fn hand_to_lobby(
+        &mut self,
+        ws: &mut WebSocket,
+        request: LobbyRequest,
+    ) -> Result<(), CloseReason> {
+        let Some(lobby) = self.ctx.lobby.get() else {
+            return Ok(());
+        };
+        let identity = &self.session.identity;
+        let who = Who {
+            conn: self.conn,
+            user: identity.user,
+            name: Arc::clone(&identity.name),
+            hint: identity.rating_hint,
+        };
+        let msg = match request {
+            LobbyRequest::Seek(req) => LobbyMsg::Seek { who, req },
+            LobbyRequest::SeekCancel => LobbyMsg::SeekCancel { who },
+            LobbyRequest::Challenge { to, req } => LobbyMsg::Challenge { who, to, req },
+            LobbyRequest::Accept(token) => LobbyMsg::Accept { who, token },
+        };
+        if lobby.submit(msg) {
+            return Ok(());
+        }
+        wire::write_err(&mut self.buf, None, ErrCode::Busy);
+        self.flush_buf(ws).await
     }
 
     fn shard_count(&self) -> u32 {
@@ -996,6 +1069,43 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn lobby_frames_route_to_the_lobby_with_the_sockets_own_identity() {
+        use arena_core::pairing::ColorPref;
+        let seek = ClientFrame::Seek {
+            t: 300,
+            i: 3,
+            rated: true,
+            col: ColorPref::Black,
+        };
+        let Routed::Lobby(LobbyRequest::Seek(req)) = route(seek, &ctx(), |_| None) else {
+            panic!("a seek goes to the lobby");
+        };
+        assert_eq!(
+            (req.t, req.i, req.rated, req.col),
+            (300, 3, true, ColorPref::Black)
+        );
+        assert!(matches!(
+            route(ClientFrame::SeekCancel, &ctx(), |_| None),
+            Routed::Lobby(LobbyRequest::SeekCancel)
+        ));
+        let challenge = ClientFrame::Challenge {
+            to: Some(5),
+            t: 60,
+            i: 0,
+            rated: false,
+            col: ColorPref::Random,
+        };
+        assert!(matches!(
+            route(challenge, &ctx(), |_| None),
+            Routed::Lobby(LobbyRequest::Challenge { to: Some(5), .. })
+        ));
+        assert!(matches!(
+            route(ClientFrame::ChallengeAccept { token: [7; 16] }, &ctx(), |_| None),
+            Routed::Lobby(LobbyRequest::Accept(t)) if t == [7; 16]
+        ));
+    }
+
     /// A connection context with no shards, for tests of the parts that need no socket.
     fn test_ctx() -> ConnCtx {
         let (_, public) = crate::auth::TicketSigner::generate("k").unwrap();
@@ -1015,6 +1125,7 @@ mod tests {
             metrics: Arc::new(Metrics::default()),
             admission: Admission::new(&config.limits),
             live: Arc::new(NoLiveGames),
+            lobby: OnceLock::new(),
         }
     }
 

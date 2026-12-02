@@ -23,7 +23,7 @@
 //! * **Supervision**: every long-lived task holds a [`CoreGuard`](crate::supervisor::CoreGuard).
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use tokio::net::TcpListener;
@@ -151,6 +151,7 @@ impl Server {
             metrics,
             admission,
             live,
+            lobby: OnceLock::new(),
         });
         let (stop, stopped) = watch::channel(false);
         let tasks = sweepers(&ctx, &stopped, supervisor);

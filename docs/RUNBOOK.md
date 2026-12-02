@@ -30,6 +30,8 @@ read the first start's log, and record what you changed here.
      root:arena.
    - the certificate chain and key in `/etc/arena/tls/` (0640 root:arena), from your ACME client.
    - the portal's ticket public key (hex) goes into `[[auth.keys]]` in `arena.toml`.
+   - `/etc/arena/api.key` for the portal's REST calls (`openssl rand -hex 32`, 0640 root:arena;
+     section 10).
 6. **Config.** `install -m 0640 -g arena deploy/arena.toml /etc/arena/arena.toml`, then edit
    (host names, origins, key). Every key: ARCHITECTURE 8.2; any key can be set from the
    environment as `ARENA__SECTION__KEY` (a drop-in `Environment=` line).
@@ -184,8 +186,35 @@ fix the permissions.
 
 ## 9. Revoking a user
 
-The deny list lives in memory (`ConnCtx::revoke_user`, D-26): it refuses the user's tickets and
-resume tokens with 4403 and closes their live sockets. The **admin route that calls it arrives
-with slice 7b**; this section is completed then (call, expected answer, how to lift it, and that a
-restart forgets bans so the portal must also stop issuing tickets). Until then the only measure is
-the portal not issuing tickets (a ticket lives 60 s, a resume token 15 min, a session at most 4 h).
+The deny list lives in memory (`ConnCtx::revoke_user`, D-26). It refuses the user's tickets and
+resume tokens with 4403 and closes their live sockets with 4403 (the client must not reconnect).
+Call the REST API of the admin listener (needs `api.key_file`; `docs/PROTOCOL.md` section 6):
+
+```
+KEY=$(cat /etc/arena/api.key)
+# ban for 24 hours (until_ms is Unix ms, in the future)
+curl -fsS -X POST http://127.0.0.1:9090/api/v1/revoke \
+  -H "Authorization: Bearer $KEY" \
+  -d "{\"user\":\"12345\",\"until_ms\":$(( ($(date +%s) + 86400) * 1000 ))}"
+# {"user":"12345","until_ms":...,"closed":1}      closed = sockets told to close
+# lift it
+curl -fsS -X DELETE http://127.0.0.1:9090/api/v1/revoke/12345 -H "Authorization: Bearer $KEY"
+# {"user":"12345","cleared":true}
+```
+
+A game the user is in keeps running (the clock decides it; they may resign through the portal's
+own channel or lose on time). **A restart forgets every ban**: repeat the call after it, and make the portal stop issuing tickets for the user (a ticket lives 60 s, a
+resume token 15 min, a session at most 4 h; the ban covers all three). The deny list holds
+`auth.revocation_cap` (10,000) users; a full list answers `503 full`. A short ban (a minute)
+followed by `DELETE` is the "kick".
+
+## 10. The REST API key
+
+`api.key_file` names a file with at least 32 visible characters: `openssl rand -hex 32 >
+/etc/arena/api.key; chmod 0640; chown root:arena`. Unset, `/api/v1` is not served at all
+(`/healthz`, `/readyz` and `/metrics` stay). The key is read at start and checked by `arena
+--check`; rotating it takes a restart (give the portal the new key first, it is the same
+string in both places). The admin listener is plain HTTP and `/metrics` has no key: keep
+`listen.admin_addr` on loopback and, if the portal is on another box, put a TLS proxy of your own in
+front of `/api/v1/` only. Watch `arena_lobby_*` (`seeks`, `challenges`, `refused_total{code}`,
+`queue_full_total`, `create_failed_total`) for the lobby.

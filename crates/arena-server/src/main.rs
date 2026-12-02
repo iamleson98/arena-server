@@ -16,10 +16,11 @@ use std::time::Duration;
 use arena_server::admin;
 use arena_server::auth::Auth;
 use arena_server::config::Config;
-use arena_server::conn::{NoLiveGames, unix_ms};
+use arena_server::conn::unix_ms;
 use arena_server::fdlimit::{self, FdCheck};
 use arena_server::registry::NoticeHandler;
 use arena_server::reload::reload_keys;
+use arena_server::rest::ApiKey;
 use arena_server::startup::{JournalMode, StartParams, recover_and_start, start_memory};
 use arena_server::tls::TlsState;
 use tikv_jemallocator::Jemalloc;
@@ -113,14 +114,19 @@ fn run() -> Result<(), BoxError> {
         .block_on(serve(config, args))
 }
 
-fn load_keys(config: &Config, boot_ms: u64) -> Result<(Auth, TlsState), BoxError> {
+type Keys = (Auth, TlsState, Option<ApiKey>);
+
+/// Every secret and certificate the process reads at start (`arena --check` validates them).
+/// The API key is read once: rotating it takes a restart.
+fn load_keys(config: &Config, boot_ms: u64) -> Result<Keys, BoxError> {
     let auth = Auth::from_config(&config.auth, boot_ms)?;
     let tls = TlsState::from_files(
         &config.tls.cert_file,
         &config.tls.key_file,
         config.tls.session_tickets,
     )?;
-    Ok((auth, tls))
+    let api = ApiKey::from_config(&config.api)?;
+    Ok((auth, tls, api))
 }
 
 /// SIGHUP: certificate, key, keyring and resume key files again. Everything is validated first
@@ -133,7 +139,7 @@ fn reload(args: &Args, auth: &Auth, tls: &TlsState) -> Result<(), BoxError> {
 
 async fn serve(config: Config, args: Args) -> Result<(), BoxError> {
     let boot_ms = unix_ms();
-    let (auth, tls) = load_keys(&config, boot_ms)?;
+    let (auth, tls, api_key) = load_keys(&config, boot_ms)?;
     let mode = JournalMode::select(&config, args.dev_memory_journal);
     if mode == JournalMode::Store {
         config.validate_store_path()?;
@@ -173,7 +179,6 @@ async fn serve(config: Config, args: Args) -> Result<(), BoxError> {
         tls: Arc::clone(&tls),
         listener,
         notices,
-        live: Arc::new(NoLiveGames),
     };
     let mut running = match mode {
         JournalMode::Store => recover_and_start(&config, params).await?,
@@ -183,8 +188,10 @@ async fn serve(config: Config, args: Args) -> Result<(), BoxError> {
     // The admin listener answers once recovery is complete: until then a probe gets no
     // answer, which is "not ready".
     let (admin_stop, mut admin_stopped) = watch::channel(false);
-    let admin_app = admin::router(Arc::clone(&running.server.ctx.admission))
-        .merge(admin::metrics_router(running.metrics_renderer()));
+    if api_key.is_none() {
+        tracing::info!("api.key_file is not set: /api/v1 is not served");
+    }
+    let admin_app = admin::app(&running, &config, api_key);
     let admin_task = tokio::spawn(async move {
         axum::serve(admin_listener, admin_app)
             .with_graceful_shutdown(async move {

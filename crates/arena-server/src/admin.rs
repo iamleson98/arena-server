@@ -1,6 +1,6 @@
-//! The admin listener: plain HTTP on a loopback address with the health endpoints and the
-//! metrics exposition. REST and admin actions of slice 7b add their routes to [`router`]
-//! (`Router::merge`).
+//! The admin listener: plain HTTP on a loopback address with the health endpoints, the metrics
+//! exposition and, when `api.key_file` is set, the portal's REST API (`crate::rest`).
+//! [`app`] assembles them.
 
 use std::sync::Arc;
 
@@ -10,6 +10,9 @@ use axum::http::{StatusCode, header};
 use axum::routing::get;
 
 use crate::admission::Admission;
+use crate::config::Config;
+use crate::rest::{self, ApiKey, RestDeps};
+use crate::startup::Running;
 
 /// `GET /healthz` is 200 while the process runs; `GET /readyz` is 200 once the server has
 /// recovered and started and 503 while draining or unready (the store has been failing past
@@ -19,6 +22,25 @@ pub fn router(admission: Arc<Admission>) -> Router {
         .route("/healthz", get(|| async { "ok" }))
         .route("/readyz", get(readyz))
         .with_state(admission)
+}
+
+/// Everything the admin listener serves: health, metrics, and `/api/v1` when there is an API
+/// key and a store (the in-memory journal has no REST API).
+pub fn app(running: &Running, config: &Config, key: Option<ApiKey>) -> Router {
+    let base = router(Arc::clone(&running.server.ctx.admission))
+        .merge(metrics_router(running.metrics_renderer()));
+    match (key, running.reader.clone()) {
+        (Some(key), Some(reader)) => base.merge(rest::router(RestDeps {
+            ctx: Arc::clone(&running.server.ctx),
+            reader,
+            live: Arc::clone(&running.live),
+            lobby: Arc::clone(&running.lobby_stats),
+            key,
+            cfg: config.api.clone(),
+            readers: config.store.readers,
+        })),
+        _ => base,
+    }
 }
 
 async fn readyz(State(admission): State<Arc<Admission>>) -> (StatusCode, &'static str) {

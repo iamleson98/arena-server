@@ -3,8 +3,8 @@
 Rust is the source of truth: `crates/arena-server/src/wire.rs` (frames),
 `crates/arena-server/src/shard/types.rs` (windows, caps), `src/auth.rs` (tickets) and `src/conn.rs`
 (socket). Sections 1 to 4 are the messages of a game; section 5 is the socket lifecycle (upgrade,
-authentication, heartbeat, close codes). Lobby, seeks, chat, rating deltas and REST come with later
-slices.
+authentication, heartbeat, close codes); section 6 is the REST API of the portal and section 7 the
+lobby (seeks, quick pairing, friend challenges). Chat is not in v1.
 
 ## 1. Conventions
 
@@ -36,18 +36,25 @@ slices.
 | `move` | `{"g","u":"e2e4","l"?:<lag_cs>,"v"?:<seen_v>}` | `l` is the client's lag claim in centiseconds, capped by the server at `min(claim, RTT, 100)`. `v`, if present, must not predate the last **move** event of the game (offers and other events do not make a move stale), else `err stale` plus a `full`. |
 | `resign`, `abort`, `draw-offer`, `draw-accept`, `draw-decline`, `claim-draw`, `flag`, `claim-abandon` | `{"g"}` | See section 4. |
 | `resync` | `{"g","v"}` | Always answered with `full`. |
+| `seek` | `{"t","i","rated"?,"col"?}` | Wait in the quick-pairing pool of that time control (section 7). `t` initial seconds, `i` increment seconds (integers), `rated` default `false`, `col` `"w"`, `"b"` or `"r"` (default). Answered `seek-ok`, or `err`. |
+| `seek-cancel` | none | Leave every pool. Always answered `seek-end` (`why: "cancel"`). |
+| `challenge` | `{"to"?:"<user>","t","i","rated"?,"col"?}` | A friend link (section 7). `to` is a canonical decimal user id: only that user may accept. Answered `challenge-created`, or `err`. |
+| `challenge-accept` | `{"token":"<32 lowercase hex>"}` | Take a link. Both players get `start`, or the acceptor gets `err`. |
 
 ## 3. Server to client
 
 | `t` | `d` | Notes |
 |---|---|---|
-| `start` | `{"g","col":"w"\|"b"}` | A game was created for you. Sent only after the game's `Create` journal record is committed (so a restart never forgets a game the player was told about). |
+| `start` | `{"g","col":"w"\|"b"}` | A game was created for you (by the lobby: a pairing or a challenge). Sent only after the game's `Create` journal record is committed (so a restart never forgets a game the player was told about), to the player's newest socket; a player without a socket gets no `start` but the game exists: the next `hello` names it. |
+| `seek-ok` | `{"id"}` | The seek is in its pool (a repeated `seek` of the same pool keeps its place and answers the same `id`). `id` is the seek's source id (per process; it ends up in the game's header as `src`). |
+| `seek-end` | `{"why":"cancel"\|"expired"}` | The seek left its pools without a game: you cancelled, or it waited `lobby.seek_ttl_ms` (120 s). Not sent when a game started (`start` is). |
+| `challenge-created` | `{"id","token","exp"}` | `token` is 32 lowercase hex digits and **secret**: it is the link. `exp` is Unix ms. `id` is the source id of the game it will make. |
 | `full` | `{"g","v","rated","w":P,"b":P,"moves":"e2e4 e7e5","c":{"w","b","init","inc","run":"w"\|"b"\|null,"ts"},"st","res","off":"w"\|"b"\|null,"spec":<n>}` | `P = {"u":name,"r":rating,"on":bool}`. `c.w` and `c.b` are exact at `ts`; when `run` is set that side counts down from `ts`. `st` is `started` or the end status, `res` the PGN result token. |
 | `move` | `{"g","v","u","s","c":{"w","b"},"ts"}` | Broadcast to players and spectators; it is also the mover's ack. `c` is the stored clock **after** the move (compensation and increment applied). |
 | `clock` | `{"g","c":{"w","b"},"run","ts"}` | A correction, not a ticker: sent when a recovered game's clock resumes. |
 | `offer` | `{"g","v","k":"draw","by":"w"\|"b","on":bool}` | `on:false` clears the offer of `by` (declined, or the opponent moved). |
 | `presence` | `{"g","w":bool,"b":bool,"claim"?:<secs>}` | `claim` is present while exactly one side is away in a started game: seconds until the present side may `claim-abandon` (`0` = now). |
-| `end` | `{"g","v","st","res","c":{"w","b"}}` | `st`: `mate`, `resign`, `stalemate`, `draw`, `repetition`, `fifty`, `insufficient`, `timeout`, `outoftime`, `aborted`, `noStart`, `abandon`. `res`: `1-0`, `0-1`, `1/2-1/2`, `*`. Rating changes follow in a later message (TBD, the writer computes them). |
+| `end` | `{"g","v","st","res","c":{"w","b"}}` | `st`: `mate`, `resign`, `stalemate`, `draw`, `repetition`, `fifty`, `insufficient`, `timeout`, `outoftime`, `aborted`, `noStart`, `abandon`. `res`: `1-0`, `0-1`, `1/2-1/2`, `*`. Rating changes are not pushed in v1: the writer computes them in the archive transaction and the portal reads them from `GET /api/v1/games/{id}` (`rating`). |
 | `reconnect` | `{"after_ms"}` | The server is draining: reconnect after the delay. |
 | `err` | `{"g"?,"c":"<code>","m":"<text>"}` | `c` is stable and localised by the client; `m` is English debugging text. |
 
@@ -57,8 +64,9 @@ Error codes: `gone` (unknown, finished-and-evicted or reused game handle), `notp
 `noclaim`, `cooldown` (offered again within 20 plies of an offer that was declined),
 `notflagged`, `claimearly`, `present` (opponent is connected), `away` (the socket was marked
 away; resubscribe), `displaced` (another socket of the user took over: this one now only
-watches), `busy` (draining), `capacity` (a game's spectator cap, or the socket's 16
-subscriptions).
+watches), `busy` (the server drains or sheds load, or a lobby cap or queue is full; retry later),
+`capacity` (a game's spectator cap, or the socket's 16 subscriptions). Lobby codes (section 7):
+`already-playing`, `bad-time-control`, `rate-limited`, `no-such-challenge`.
 
 Size: the largest frame the server sends is a `full` of an 18,000-ply game, about 90 KB (the
 move list is capped at that many plies). The connection layer's outbound write cap must be at
@@ -124,7 +132,9 @@ Source: `crates/arena-server/src/{conn,auth,serve,admission,registry}.rs`.
    socket comes only from the verified ticket or resume token and is the only identity ever
    passed to a game (the `sub` frame has no user field).
 4. **`hello`**, the first server frame after a good auth frame:
-   `{"t":"hello","d":{"v":1,"u":"<user id>","name":"<name>","resume":"r1...","exp":<unix ms>,"ts":<unix ms>,"hb":10000,"idle":30000}}`.
+   `{"t":"hello","d":{"v":1,"u":"<user id>","name":"<name>","resume":"r1...","exp":<unix ms>,"ts":<unix ms>,"hb":10000,"idle":30000,"g":"<game id>"}}`.
+   `g` is present when the user holds a live game: a client that lost its `start` (a reconnect, a
+   restart, a pairing while it had no socket) subscribes to it.
    `ts` is the server wall clock in ms (to estimate the client's offset), `hb` the heartbeat
    interval and `idle` the silence after which the server closes, both in ms, `resume` the resume
    token and `exp` its expiry. The client then sends `sub` for the game it wants (`full` answers);
@@ -207,3 +217,90 @@ storm window), or when the server holds its maximum of sockets or TLS handshakes
   receives: it closes the socket and reconnects after `N` (game shards may repeat the frame to
   players of live games with the maximum delay; later ones are ignored).
 
+
+## 6. REST API (admin listener, `crates/arena-server/src/rest.rs`)
+
+For the portal. It is served by the admin listener (`listen.admin_addr`, plain HTTP, loopback by
+default) next to `/healthz`, `/readyz` and `/metrics`, and only when `api.key_file` is set (and a
+store is in use: there is no REST API with the development in-memory journal). Put a
+TLS-terminating proxy of your own in front of `/api/v1/` if the portal is on another box, and do
+not expose `/metrics` through it.
+
+- **Auth.** `Authorization: Bearer <key>`, the key being the content of `api.key_file` (at least
+  32 characters, `openssl rand -hex 32`). The comparison is constant time; a wrong or missing key
+  is `401` (and counts against a separate budget of 10 failures per second, then `429`).
+  Authenticated requests are limited to `api.rate_per_s` (50, burst 100): `429 rate-limited`.
+  The key is read at start; rotating it takes a restart.
+- **Errors.** `{"code":"<stable>","message":"<English>"}` with the status: `400` (`bad-id`,
+  `bad-user`, `bad-limit`, `bad-cursor`, `bad-query`, `bad-perf`, `bad-body`, `bad-until`), `401
+  unauthorized`, `404 not-found`, `413` (body over 1 KiB), `429 rate-limited`, `503 busy` (too many
+  reads in flight, or the store busy) or `full` (deny list full), `500 internal`.
+- **Bounded reads.** At most `api.read_concurrency` (default `store.readers`) reads run at once; a
+  request waits one second for a slot, then `503 busy`.
+- **Validation.** User ids are canonical decimal strings in `1..=9007199254740991`; game ids are
+  8 base62 characters; query strings accept only the listed keys (each once) and values of
+  letters, digits and `. _ : -`; `limit` is `1..=200` (default 50).
+- **Only committed games.** The API reads committed rows only. A game id is never served before
+  its result is archived (a game in progress is `404`), and the `start` frame of a game is itself
+  gated on the `Create` record's commit. A game that was quarantined (D-31: its record can never
+  be stored) is **absent** from the archive, the feed and the PGN; its result is not available
+  through the API, only in the log and `arena_store_quarantined_total`.
+
+| Method and path | Answer |
+|---|---|
+| `GET /api/v1/games/{id}` | The archived game: `{"id","w","b","init","inc","rated","perf","perf_name","src","start_ms","end_ms","st","res","plies","seq","rating":{"state","w","b"},"moves":"f2f3 e7e5 ...","clk":[cs,...]}`. `w`, `b` are user ids (strings); `init`, `inc`, `clk` are centiseconds; `st` and `res` as in `end`; `rating.state` is `applied` (then `w` and `b` are `{"before","rd","delta"}`), `unrated` or `failed`. |
+| `GET /api/v1/games/{id}.pgn` | The game as PGN with `[%clk]` comments (`application/x-chess-pgn`). Players are named by user id. |
+| `GET /api/v1/users/{user}/games?after=&limit=` | `{"games":[<summary>],"next":"<cursor>"}` newest first; the summary is the game object without `moves` and `clk`. `next` (`<end_ms>.<game id>`) is present when the page is full; pass it as `after`. |
+| `GET /api/v1/users/{user}/rating/{perf}` | `{"user","perf","perf_name","rating","rd","provisional","games","last_ms"}`; `perf` is a name (`ultrabullet`, `bullet`, `blitz`, `rapid`, `classical`) or its code (1 to 5). `404` for a user without a rating row in that perf. |
+| `GET /api/v1/feed?after_seq=&limit=` | `{"games":[<summary>],"next_seq":n}`: games in the order their archive transaction committed (`seq`), after `after_seq` (default 0). Continue with `next_seq` (the last `seq`, or `after_seq` when the page is empty). Not game ids: they are ordered by creation and a long game would be missed. |
+| `GET /api/v1/live` | Counts only: `{"games","sockets","seeks","pools","challenges","shedding","ready"}`. |
+| `POST /api/v1/revoke` | Body `{"user":"<id>","until_ms":<unix ms in the future>}`. Denies the user's tickets and resume tokens (4403) until then and closes their live sockets with 4403: `{"user","until_ms","closed"}`. |
+| `DELETE /api/v1/revoke/{user}` | Lifts it: `{"user","cleared"}`. |
+
+The deny list is in memory (D-26): a restart forgets it. The portal must also stop issuing
+tickets for the user (`docs/RUNBOOK.md` section 9).
+
+## 7. Lobby: seeks, quick pairing, friend challenges (`crates/arena-server/src/lobby/`)
+
+One lobby task creates every game (D-08). Sockets send their requests through a bounded queue; a
+full queue answers `err busy`. Everything the lobby holds is in memory: **a restart forgets
+seeks and challenge links**, but never games (the live-game index is rebuilt from the journal
+before the listener opens, so a recovered player is still "playing").
+
+- **Time controls.** Initial `15 s..=3 h`, increment `0..=180 s`, else `err bad-time-control`.
+  The rating category is chosen by `t + 40 * i`: under 30 s `ultrabullet` (1), under 180 s
+  `bullet` (2), under 480 s `blitz` (3), under 1500 s `rapid` (4), else `classical` (5).
+- **One live game per user.** A user in a game gets `err already-playing` for `seek`,
+  `challenge` and `challenge-accept` (and for accepting a link whose creator is playing). A new
+  game cancels the user's seeks. The user is free again as soon as the result is decided (before
+  the `end` frame is released).
+- **Limits.** 10 seeks, challenges and accepts per user per minute (`lobby.rate_per_min`; over:
+  `err rate-limited`, the rate of malformed or refused requests counts too, `seek-cancel` is
+  free); at most 4 seeks per user (one per pool; a repeat of the same pool is idempotent) and
+  3 open challenges; total caps 50,000 seeks and 10,000 challenges (`err busy`). While the server
+  sheds new games (`journal_age` over 250 ms, or a failing store) or drains, requests are refused
+  `err busy` and the pools wait.
+- **Quick pairing.** Pools per `(initial, increment, rated)`. A wave every 2 s
+  (`lobby.wave_ms`), or at once when a pool holds 20 seeks. Each wave pairs with
+  `arena_core::pairing`: the rating window is +-50 widening linearly to +-500 over 30 s; the
+  last opponent is avoided until one side has waited 60 s; two seekers who both ask for the same
+  colour never pair. A seek that finds nobody leaves after `lobby.seek_ttl_ms` (120 s, `seek-end`
+  `expired`). The paired users' other seeks are cancelled. Lobby pairing works on ids: a paired
+  user without an open socket still gets the game (and learns it from `hello.g`).
+- **Same-network rule not applied.** The rule "no rated pairing of the same IP /24 (/64) or
+  device" needs addresses, which the socket layer knows and the lobby does not; the hashes are
+  passed as 0 in v1. Open item: the socket layer should hand the lobby a network hash.
+- **Ratings** used for pairing and shown in `full` come from a cache of `Reader::rating` (10 s,
+  250 ms read timeout); a user without a rating row is seeded from the ticket's `rh` (D-09) as
+  provisional. The stored rating wins for a known user. A result written just now may not be in
+  the cache yet: the first pairing right after a game can use the old number (display and window
+  only; the archive transaction always uses the stored rating).
+- **Friend challenges.** `challenge` creates a link: 128 random bits as 32 hex digits
+  (`token`, secret), valid 30 min (`lobby.challenge_ttl_ms`), accepted once. Expiry is swept by
+  the wave tick; an expired link is refused at once even before the sweep. The creator cannot
+  take their own link. With `to` only that user can accept; a `to` equal to the creator is
+  ignored. `col` is the creator's colour (`r` = coin flip). The portal delivers the link; the
+  server does not notify `to`. Rated challenges are allowed.
+- **Not in v1.** No lobby listing or diff subscription. A portal that wants to show open seeks
+  uses `GET /api/v1/live` (counts only). No rematch, no arena tournaments, no `kick` route (revoke
+  for a short time and lift it).

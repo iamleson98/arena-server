@@ -12,11 +12,13 @@
 
 use arena_core::game::Color;
 use arena_core::ids::GameId;
+use arena_core::pairing::ColorPref;
 use bytes::{BufMut, BytesMut};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use thiserror::Error;
 
+use crate::auth::MAX_USER_ID;
 use crate::shard::{Action, UciBuf};
 
 /// Largest inbound frame in bytes; larger frames are refused before parsing.
@@ -37,8 +39,10 @@ pub enum WireError {
     Malformed,
 }
 
-/// A validated client frame about one game, or the heartbeat. Messages of other layers (lobby,
-/// chat, seeks) and unknown types are [`ClientFrame::Ignored`] here.
+/// A validated client frame about one game, a lobby request, or the heartbeat. Messages of other
+/// layers (chat) and unknown types are [`ClientFrame::Ignored`] here. The numbers of a lobby
+/// request are only syntax checked: whether a time control is allowed is the lobby's decision
+/// (`err bad-time-control`), not a malformed frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientFrame {
     /// `sub` with `k = "game"`: becomes `Input::Subscribe`.
@@ -63,6 +67,27 @@ pub enum ClientFrame {
     Resync {
         game: GameId,
         v: u32,
+    },
+    /// `seek`: wait in the quick-pairing pool of `(t, i, rated)`.
+    Seek {
+        t: u32,
+        i: u32,
+        rated: bool,
+        col: ColorPref,
+    },
+    /// `seek-cancel`: leave every pool.
+    SeekCancel,
+    /// `challenge`: a friend link, optionally for one user only.
+    Challenge {
+        to: Option<u64>,
+        t: u32,
+        i: u32,
+        rated: bool,
+        col: ColorPref,
+    },
+    /// `challenge-accept`: the 128-bit token of a link.
+    ChallengeAccept {
+        token: [u8; 16],
     },
     /// `p`: the heartbeat, answered with `n`.
     Ping,
@@ -102,6 +127,30 @@ struct TopicD<'a> {
     id: Option<&'a str>,
 }
 
+#[derive(Deserialize)]
+struct SeekD<'a> {
+    t: u32,
+    i: u32,
+    #[serde(default)]
+    rated: bool,
+    col: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+struct ChallengeD<'a> {
+    to: Option<&'a str>,
+    t: u32,
+    i: u32,
+    #[serde(default)]
+    rated: bool,
+    col: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+struct TokenD<'a> {
+    token: &'a str,
+}
+
 fn body<'a, T: Deserialize<'a>>(d: Option<&'a RawValue>) -> Result<T, WireError> {
     let raw = d.ok_or(WireError::Malformed)?;
     serde_json::from_str(raw.get()).map_err(|_| WireError::Malformed)
@@ -109,6 +158,50 @@ fn body<'a, T: Deserialize<'a>>(d: Option<&'a RawValue>) -> Result<T, WireError>
 
 fn game_id(text: &str) -> Result<GameId, WireError> {
     GameId::parse(text).map_err(|_| WireError::Malformed)
+}
+
+/// `w`, `b` or `r` (random, also the default when the field is absent).
+fn color_pref(text: Option<&str>) -> Result<ColorPref, WireError> {
+    match text {
+        None | Some("r") => Ok(ColorPref::Random),
+        Some("w") => Ok(ColorPref::White),
+        Some("b") => Ok(ColorPref::Black),
+        Some(_) => Err(WireError::Malformed),
+    }
+}
+
+/// A user id as the portal writes it: a canonical decimal string in `1..=MAX_USER_ID`.
+pub fn parse_user_id(text: &str) -> Option<u64> {
+    let canonical = !text.is_empty()
+        && text.len() <= 16
+        && !text.starts_with('0')
+        && text.bytes().all(|b| b.is_ascii_digit());
+    canonical
+        .then(|| text.parse::<u64>().ok())
+        .flatten()
+        .filter(|id| (1..=MAX_USER_ID).contains(id))
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    }
+}
+
+/// 32 lowercase hex digits as 16 bytes.
+pub fn parse_token(text: &str) -> Option<[u8; 16]> {
+    let bytes = text.as_bytes();
+    if bytes.len() != 32 {
+        return None;
+    }
+    let (pairs, _) = bytes.as_chunks::<2>();
+    let mut out = [0u8; 16];
+    for (slot, [high, low]) in out.iter_mut().zip(pairs) {
+        *slot = hex_nibble(*high)? << 4 | hex_nibble(*low)?;
+    }
+    Some(out)
 }
 
 fn act(d: Option<&RawValue>, action: Action) -> Result<ClientFrame, WireError> {
@@ -162,6 +255,35 @@ pub fn parse_client(text: &str) -> Result<ClientFrame, WireError> {
         "claim-draw" => act(env.d, Action::ClaimDraw),
         "flag" => act(env.d, Action::Flag),
         "claim-abandon" => act(env.d, Action::ClaimAbandon),
+        "seek" => {
+            let d: SeekD = body(env.d)?;
+            Ok(ClientFrame::Seek {
+                t: d.t,
+                i: d.i,
+                rated: d.rated,
+                col: color_pref(d.col)?,
+            })
+        }
+        "seek-cancel" => Ok(ClientFrame::SeekCancel),
+        "challenge" => {
+            let d: ChallengeD = body(env.d)?;
+            Ok(ClientFrame::Challenge {
+                to: d
+                    .to
+                    .map(|to| parse_user_id(to).ok_or(WireError::Malformed))
+                    .transpose()?,
+                t: d.t,
+                i: d.i,
+                rated: d.rated,
+                col: color_pref(d.col)?,
+            })
+        }
+        "challenge-accept" => {
+            let d: TokenD = body(env.d)?;
+            Ok(ClientFrame::ChallengeAccept {
+                token: parse_token(d.token).ok_or(WireError::Malformed)?,
+            })
+        }
         "p" => Ok(ClientFrame::Ping),
         _ => Ok(ClientFrame::Ignored),
     }
@@ -196,10 +318,18 @@ pub enum ErrCode {
     Away,
     /// Another socket of the same user took over as the player; this one now only watches.
     Displaced,
-    /// The server is draining.
+    /// The server is draining or shedding load, or a lobby cap is reached.
     Busy,
     /// A cap (games or spectators) is reached.
     Capacity,
+    /// The user (or the other side of a challenge) is in a live game.
+    AlreadyPlaying,
+    /// The time control is outside the allowed range.
+    BadTimeControl,
+    /// More than the allowed seeks and challenges in a minute.
+    RateLimited,
+    /// The challenge token is unknown, expired, used, or not for this user.
+    NoSuchChallenge,
 }
 
 impl ErrCode {
@@ -226,6 +356,10 @@ impl ErrCode {
             ErrCode::Displaced => "displaced",
             ErrCode::Busy => "busy",
             ErrCode::Capacity => "capacity",
+            ErrCode::AlreadyPlaying => "already-playing",
+            ErrCode::BadTimeControl => "bad-time-control",
+            ErrCode::RateLimited => "rate-limited",
+            ErrCode::NoSuchChallenge => "no-such-challenge",
         }
     }
 
@@ -250,8 +384,12 @@ impl ErrCode {
             ErrCode::OpponentPresent => "the opponent is present",
             ErrCode::Away => "socket is marked away",
             ErrCode::Displaced => "another socket took over; you are watching",
-            ErrCode::Busy => "server is draining",
+            ErrCode::Busy => "server is draining, shedding load or full",
             ErrCode::Capacity => "capacity reached",
+            ErrCode::AlreadyPlaying => "a live game is in progress",
+            ErrCode::BadTimeControl => "time control not allowed",
+            ErrCode::RateLimited => "too many seeks or challenges",
+            ErrCode::NoSuchChallenge => "no such challenge",
         }
     }
 }
@@ -319,19 +457,32 @@ fn put_gid(buf: &mut BytesMut, gid: &[u8; 8]) {
     buf.put_u8(b'"');
 }
 
-/// Writes a packed move as UCI (`e2e4`, `e7e8q`) without allocating. Packed moves in a game are
-/// canonical and valid; an out-of-range promotion code writes no promotion letter.
-fn put_uci(buf: &mut BytesMut, packed: u16) {
+/// A packed move as UCI bytes (`e2e4`, `e7e8q`) and their count (4 or 5). Packed moves in a game
+/// are canonical and valid; an out-of-range promotion code has no promotion letter.
+fn uci_bytes(packed: u16) -> ([u8; 5], usize) {
     let square = |bits: u16| [b'a' + (bits & 7) as u8, b'1' + ((bits >> 3) & 7) as u8];
-    buf.put_slice(&square(packed));
-    buf.put_slice(&square(packed >> 6));
+    let (from, to) = (square(packed), square(packed >> 6));
+    let mut out = [from[0], from[1], to[0], to[1], 0];
     match (packed >> 12) & 7 {
-        1 => buf.put_u8(b'n'),
-        2 => buf.put_u8(b'b'),
-        3 => buf.put_u8(b'r'),
-        4 => buf.put_u8(b'q'),
-        _ => {}
+        1 => out[4] = b'n',
+        2 => out[4] = b'b',
+        3 => out[4] = b'r',
+        4 => out[4] = b'q',
+        _ => return (out, 4),
     }
+    (out, 5)
+}
+
+/// Writes a packed move as UCI without allocating.
+fn put_uci(buf: &mut BytesMut, packed: u16) {
+    let (bytes, len) = uci_bytes(packed);
+    buf.put_slice(&bytes[..len]);
+}
+
+/// A packed move as UCI text, for the REST API.
+pub fn uci_text(packed: u16) -> String {
+    let (bytes, len) = uci_bytes(packed);
+    String::from_utf8_lossy(&bytes[..len]).into_owned()
 }
 
 fn open(buf: &mut BytesMut, t: &str) {
@@ -471,6 +622,35 @@ pub fn write_start(buf: &mut BytesMut, gid: &[u8; 8], col: Color) {
     close(buf);
 }
 
+/// `seek-ok`: the seek is in its pool (or already was); `id` is its source id, the one the
+/// game's header carries.
+pub fn write_seek_ok(buf: &mut BytesMut, id: u64) {
+    open(buf, "seek-ok");
+    buf.put_slice(b"\"id\":");
+    put_u64(buf, id);
+    close(buf);
+}
+
+/// `seek-end`: the seek left its pools without a game (`cancel`, or `expired`).
+pub fn write_seek_end(buf: &mut BytesMut, why: &str) {
+    open(buf, "seek-end");
+    buf.put_slice(b"\"why\":");
+    put_json_str(buf, why);
+    close(buf);
+}
+
+/// `challenge-created`: the link token (32 hex digits, secret) and its expiry in Unix ms.
+pub fn write_challenge_created(buf: &mut BytesMut, id: u64, token_hex: &str, exp_ms: u64) {
+    open(buf, "challenge-created");
+    buf.put_slice(b"\"id\":");
+    put_u64(buf, id);
+    buf.put_slice(b",\"token\":");
+    put_json_str(buf, token_hex);
+    buf.put_slice(b",\"exp\":");
+    put_u64(buf, exp_ms);
+    close(buf);
+}
+
 /// `err`: a refused command; `gid` is the game when known.
 pub fn write_err(buf: &mut BytesMut, gid: Option<&[u8; 8]>, code: ErrCode) {
     open(buf, "err");
@@ -505,6 +685,8 @@ pub struct HelloView<'a> {
     /// Heartbeat interval the client should use, and the silence after which the server closes.
     pub heartbeat_ms: u64,
     pub idle_ms: u64,
+    /// The user's live game, if any: a client that lost its `start` can `sub` to it.
+    pub game: Option<[u8; 8]>,
 }
 
 /// `hello`: the first server frame after a good auth frame.
@@ -526,6 +708,10 @@ pub fn write_hello(buf: &mut BytesMut, h: &HelloView<'_>) {
     put_u64(buf, h.heartbeat_ms);
     buf.put_slice(b",\"idle\":");
     put_u64(buf, h.idle_ms);
+    if let Some(gid) = &h.game {
+        buf.put_u8(b',');
+        put_gid(buf, gid);
+    }
     close(buf);
 }
 
@@ -784,6 +970,126 @@ mod tests {
         assert_eq!(parse_client(&escaped), Err(WireError::Malformed));
     }
 
+    const TOKEN: &str = "00112233445566778899aabbccddeeff";
+
+    #[test]
+    fn lobby_frames_are_validated() {
+        let frame = |t: &str, d: &str| parse_client(&format!(r#"{{"t":"{t}","d":{d}}}"#));
+        assert_eq!(
+            frame("seek", r#"{"t":300,"i":2,"rated":true,"col":"w"}"#),
+            Ok(ClientFrame::Seek {
+                t: 300,
+                i: 2,
+                rated: true,
+                col: ColorPref::White
+            })
+        );
+        // `rated` and `col` default to casual and random.
+        assert_eq!(
+            frame("seek", r#"{"t":60,"i":0}"#),
+            Ok(ClientFrame::Seek {
+                t: 60,
+                i: 0,
+                rated: false,
+                col: ColorPref::Random
+            })
+        );
+        assert_eq!(
+            parse_client(r#"{"t":"seek-cancel"}"#),
+            Ok(ClientFrame::SeekCancel)
+        );
+        assert_eq!(
+            frame("challenge", r#"{"to":"123","t":180,"i":0,"col":"b"}"#),
+            Ok(ClientFrame::Challenge {
+                to: Some(123),
+                t: 180,
+                i: 0,
+                rated: false,
+                col: ColorPref::Black
+            })
+        );
+        assert_eq!(
+            frame("challenge-accept", &format!(r#"{{"token":"{TOKEN}"}}"#)),
+            Ok(ClientFrame::ChallengeAccept {
+                token: [
+                    0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc,
+                    0xdd, 0xee, 0xff
+                ]
+            })
+        );
+        // Syntax errors close the socket; numbers out of the lobby's range are the lobby's call.
+        for (t, d) in [
+            ("seek", r#"{"t":300}"#),
+            ("seek", r#"{"t":-1,"i":0}"#),
+            ("seek", r#"{"t":3.5,"i":0}"#),
+            ("seek", r#"{"t":"300","i":0}"#),
+            ("seek", r#"{"t":300,"i":0,"col":"x"}"#),
+            ("seek", r#"{"t":300,"i":0,"rated":1}"#),
+            ("seek", "null"),
+            ("challenge", r#"{"to":123,"t":60,"i":0}"#),
+            ("challenge", r#"{"to":"0","t":60,"i":0}"#),
+            ("challenge", r#"{"to":"007","t":60,"i":0}"#),
+            ("challenge", r#"{"to":"9007199254740992","t":60,"i":0}"#),
+            ("challenge", r#"{"to":"-5","t":60,"i":0}"#),
+            ("challenge-accept", r#"{"token":"00112233"}"#),
+            (
+                "challenge-accept",
+                r#"{"token":"00112233445566778899AABBCCDDEEFF"}"#,
+            ),
+            ("challenge-accept", r#"{}"#),
+        ] {
+            assert_eq!(frame(t, d), Err(WireError::Malformed), "{t} {d}");
+        }
+        assert_eq!(
+            frame("seek", r#"{"t":4294967295,"i":0}"#),
+            Ok(ClientFrame::Seek {
+                t: u32::MAX,
+                i: 0,
+                rated: false,
+                col: ColorPref::Random
+            })
+        );
+        assert_eq!(parse_user_id("9007199254740991"), Some((1 << 53) - 1));
+    }
+
+    #[test]
+    fn lobby_server_frames_are_valid_json() {
+        let mut buf = BytesMut::new();
+        write_seek_ok(&mut buf, 42);
+        assert_eq!(json(&buf)["d"]["id"], 42);
+        buf.clear();
+        write_seek_end(&mut buf, "expired");
+        assert_eq!(json(&buf)["d"]["why"], "expired");
+        buf.clear();
+        write_challenge_created(&mut buf, 7, TOKEN, 1_900_000_000_000);
+        let v = json(&buf);
+        assert_eq!(
+            (
+                v["t"].as_str(),
+                v["d"]["token"].as_str(),
+                v["d"]["exp"].as_u64()
+            ),
+            (
+                Some("challenge-created"),
+                Some(TOKEN),
+                Some(1_900_000_000_000)
+            )
+        );
+        for code in [
+            ErrCode::AlreadyPlaying,
+            ErrCode::BadTimeControl,
+            ErrCode::RateLimited,
+            ErrCode::NoSuchChallenge,
+            ErrCode::Busy,
+        ] {
+            buf.clear();
+            write_err(&mut buf, None, code);
+            assert_eq!(json(&buf)["d"]["c"], code.as_str());
+        }
+        assert_eq!(uci_text(52 | (60 << 6) | (4 << 12)), "e7e8q");
+        assert_eq!(uci_text(12 | (28 << 6)), "e2e4");
+    }
+
     #[test]
     fn oversized_frame_is_refused() {
         let pad = " ".repeat(MAX_FRAME_BYTES);
@@ -800,13 +1106,20 @@ mod tests {
         #[test]
         fn parser_never_panics(text in "\\PC{0,300}", cut in 0usize..80, byte in 0u8..128, at in 0usize..80) {
             let _ = parse_client(&text);
-            let valid = format!(r#"{{"t":"move","d":{{"g":"{ID}","u":"e2e4","l":3,"v":1}}}}"#);
-            let _ = parse_client(&valid[..cut.min(valid.len())]);
-            let mut edited = valid.into_bytes();
-            let i = at % edited.len();
-            edited[i] = byte;
-            if let Ok(edited) = String::from_utf8(edited) {
-                let _ = parse_client(&edited);
+            let valids = [
+                format!(r#"{{"t":"move","d":{{"g":"{ID}","u":"e2e4","l":3,"v":1}}}}"#),
+                r#"{"t":"seek","d":{"t":300,"i":2,"rated":true,"col":"w"}}"#.to_owned(),
+                r#"{"t":"challenge","d":{"to":"123","t":60,"i":0,"col":"r"}}"#.to_owned(),
+                format!(r#"{{"t":"challenge-accept","d":{{"token":"{TOKEN}"}}}}"#),
+            ];
+            for valid in valids {
+                let _ = parse_client(&valid[..cut.min(valid.len())]);
+                let mut edited = valid.into_bytes();
+                let i = at % edited.len();
+                edited[i] = byte;
+                if let Ok(edited) = String::from_utf8(edited) {
+                    let _ = parse_client(&edited);
+                }
             }
         }
     }
@@ -875,12 +1188,14 @@ mod tests {
                 ts_ms: 5,
                 heartbeat_ms: 10_000,
                 idle_ms: 30_000,
+                game: Some(*b"0000000a"),
             },
         );
         let v = json(&buf);
         assert_eq!(v["t"], "hello");
         assert_eq!(v["d"]["u"], "18446744073709551615");
         assert_eq!(v["d"]["name"], "Nguyễn \"A\"");
+        assert_eq!(v["d"]["g"], "0000000a");
         assert_eq!(
             (v["d"]["resume"].as_str(), v["d"]["exp"].as_u64()),
             (Some("r1.abcd"), Some(99))
@@ -903,6 +1218,7 @@ mod tests {
                 ts_ms: 5,
                 heartbeat_ms: 1,
                 idle_ms: 2,
+                game: None,
             },
         );
         assert!(json(&buf)["d"].get("resume").is_none());

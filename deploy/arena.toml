@@ -37,6 +37,13 @@ shed_sockets_age_ms = 2000   # above this: sockets of users without a live game 
 not_ready_after_ms = 30000   # a store failing this long makes /readyz 503 (games continue)
 reopen_after_failures = 5    # failed batches in a row before the connection is rebuilt
 
+[lobby]
+seek_ttl_ms = 120000         # a seek that finds nobody leaves its pool after this long
+rate_per_min = 10            # seeks, challenges and accepts per user per minute
+
+[api]
+key_file = "/etc/arena/api.key"   # openssl rand -hex 32; unset: no /api/v1 (docs/RUNBOOK.md section 10)
+
 [backup]
 dir = "/var/lib/arena/backups"   # copies are 0600 in a 0700 directory; unset: no backups
 interval_s = 3600

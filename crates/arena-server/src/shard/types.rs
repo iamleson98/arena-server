@@ -279,6 +279,11 @@ pub enum Notice {
         game_id: u64,
         handle: GameHandle,
     },
+    /// The game ended (any status): its players may start another. Sent when the result is
+    /// decided, before the `end` frame is released and before the archive commit.
+    Ended {
+        game_id: u64,
+    },
     /// The finished game left memory; its handle is dead.
     Evicted {
         game_id: u64,

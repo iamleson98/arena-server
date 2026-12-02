@@ -323,7 +323,13 @@ fn resign_ends_with_records_and_refuses_before_ply_two() {
     assert_eq!(ended.moves.len(), 2);
     assert_eq!(ended.clk_cs.len(), 2);
     assert_eq!(ended.rating_hints, [1500, 1500]);
+    assert!(
+        matches!(fx.notices.as_slice(), [Notice::Ended { game_id: 1 }]),
+        "the lobby learns that the players are free: {:?}",
+        fx.notices
+    );
     let fx = core.step(t + 1, act(BC, h, Action::Resign));
+    assert!(fx.notices.is_empty(), "a refused command ends nothing");
     assert_eq!(err_code(&fx, BC).as_deref(), Some("over"));
 }
 

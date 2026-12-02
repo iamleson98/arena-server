@@ -289,10 +289,24 @@ Code: `driver.rs` (loop, error policy, shedder), `rotate.rs` (rotation passes), 
 
 One lobby task is the only creator of games, which makes "one live game per user" race-free.
 Quick pairing: pools per `(time control, rated)`, a wave every 2 s or at 20 waiting, sort by
-rating, greedy pairing within +-50 widening to +-500 over 30 s, avoid the last opponent, no rated
-pairing of the same IP /24 (/64). Custom seeks: lobby diffs batched once per second. Friend
+rating, greedy pairing within +-50 widening to +-500 over 30 s, avoid the last opponent. Friend
 links: 128-bit token in memory, 30 min TTL (lost on restart, documented). Arena tournaments come
-after capacity is measured.
+after capacity is measured. As built (slice 7b; frames and rules in `docs/PROTOCOL.md` section 7,
+REST in section 6):
+
+- `lobby/state.rs` is the pure state machine (no I/O, time passed in), `lobby/mod.rs` the task,
+  the `LiveSet` (users in a live game), the channel and the stats, `lobby/tc.rs` the time
+  controls and perfs. Sockets `try_send` a `LobbyMsg` (a full queue is `err busy`); the task
+  reads ratings (cache, then `Reader::rating`, then the ticket hint), steps the state machine,
+  writes frames through `Registry::try_send` and sends `Input::CreateGame` to the shard with
+  `try_send` (a shard that cannot take it frees the players and they are told `busy`).
+- **`LiveSet`** gets a game when the lobby sends it (`try_begin`, atomic for both players) and when
+  start-up recovers it (`begin_recovered`, before the listener opens); `Notice::Ended` (new, sent
+  by the shard when the result is decided) and the refusal notices remove it. It implements
+  `LiveGames`, so shedding admits sockets of players, and `hello.g` names a player's live game.
+- **Not applied:** the same-network rule for rated pairing (the lobby has no addresses; the
+  hashes are 0). Seeks, challenges and the rating cache are memory only.
+- **REST** (`rest.rs`) is merged into the admin router by `admin::app`.
 
 ## 8. Tickets and abuse (D-07, D-09)
 
@@ -398,6 +412,12 @@ validates the file and the key files and exits. Durations are in milliseconds (`
 | `limits.msg_per_s`, `msg_burst`, `chat_per_s`, `chat_burst` | 20, 40, 1, 3 | per-socket buckets (chat is for the later chat handler) |
 | `limits.registry_shards`, `retry_after_s`, `shutdown_grace_ms` | 64, 30, 2000 | registry shards, 4503 retry hint, drain grace |
 | `shards.count`, `queue`, `max_games`, `max_spectators` | 32, 8192, 100000, 200 | game shards and their caps |
+| `lobby.queue`, `wave_ms`, `wave_at` | 4096, 2000, 20 | requests queued for the lobby (full: `err busy`), pairing wave period, a pool this large pairs at once |
+| `lobby.seek_ttl_ms`, `seeks_per_user`, `max_seeks` | 120000, 4, 50000 | a seek leaves its pools after this long; per-user and total seek caps |
+| `lobby.challenge_ttl_ms`, `challenges_per_user`, `max_challenges` | 1800000, 3, 10000 | friend link life and caps |
+| `lobby.rate_per_min`, `rating_timeout_ms` | 10, 250 | per-user seeks, challenges and accepts a minute; longest wait for a rating row |
+| `api.key_file` | unset | bearer key of the REST API (at least 32 characters); unset: no `/api/v1` |
+| `api.read_concurrency`, `rate_per_s`, `rate_burst` | 0 (= `store.readers`), 50, 100 | reads in flight, authenticated requests a second |
 | `log.level` | `info` | JSON logs on stdout |
 | `store.path` | required | database file (`<path>.lock`, `-wal`, `-shm` beside it; directory created 0700) |
 | `store.readers`, `rotation_period_ms` | 4, 20000 | read pool size, journal rotation period (D-17b; at least 1000) |
@@ -440,7 +460,9 @@ oversight.
    `GameIdGen`.
 8. **The open-file limit is checked, not raised.** Raising it needs `setrlimit`, which needs
    `unsafe` or a crate; the systemd unit sets `LimitNOFILE`.
-9. **`LiveGames` is a no-op until the lobby exists**, so shedding admits nobody yet.
+9. **`LiveGames` is the lobby's `LiveSet`** (slice 7b). It lists users, not sockets: a player whose
+   game ended a moment ago is already free, and a player without any socket still "holds" a game
+   until its result.
 10. **PROXY protocol v2 is not implemented** (D-29).
 11. **Recovered players are named by user id.** Names are not journaled; a recovered game's `full`
     shows the id as the player name until the lobby supplies names (slice 7b can resend them),

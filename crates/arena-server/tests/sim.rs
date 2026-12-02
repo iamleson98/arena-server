@@ -563,6 +563,7 @@ impl Sim {
                 self.evicted.push((*game_id, *handle));
                 self.handles.remove(game_id);
             }
+            Notice::Ended { .. } => {}
             Notice::CreateRefused { game_id, why } => {
                 self.fail(&format!("create of {game_id} refused: {why:?}"));
             }

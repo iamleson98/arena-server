@@ -43,6 +43,8 @@ pub struct Config {
     pub store: StoreSection,
     pub journal: JournalSection,
     pub backup: BackupSection,
+    pub lobby: LobbySection,
+    pub api: ApiSection,
     pub log: Log,
     pub dev: Dev,
 }
@@ -252,6 +254,48 @@ pub struct BackupSection {
     pub keep: u32,
 }
 
+/// The lobby: quick pairing, seeks and friend challenges (`docs/ARCHITECTURE.md` §7).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LobbySection {
+    /// Requests the sockets may have queued for the lobby task; a full queue answers `err busy`.
+    pub queue: usize,
+    /// Pairing wave period.
+    pub wave_ms: u64,
+    /// A pool this large is paired at once instead of waiting for the next wave.
+    pub wave_at: usize,
+    /// A seek that found no partner leaves its pools after this long (`seek-end`).
+    pub seek_ttl_ms: u64,
+    /// Seeks one user may hold at once (one per pool).
+    pub seeks_per_user: usize,
+    /// Seeks of all users together.
+    pub max_seeks: usize,
+    /// Lifetime of a friend challenge (memory only: a restart forgets them).
+    pub challenge_ttl_ms: u64,
+    /// Open challenges one user may have.
+    pub challenges_per_user: usize,
+    /// Open challenges of all users together.
+    pub max_challenges: usize,
+    /// Seeks, challenges and accepts one user may send per minute.
+    pub rate_per_min: u32,
+    /// The longest the lobby waits for a rating row before it seeds from the ticket hint.
+    pub rating_timeout_ms: u64,
+}
+
+/// The authenticated REST API of the portal on the admin listener (`docs/PROTOCOL.md` §6).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ApiSection {
+    /// File with the bearer key (at least 32 characters, for example `openssl rand -hex 32`),
+    /// read at start. Unset: no `/api/v1` routes are served.
+    pub key_file: Option<PathBuf>,
+    /// Reads running at once; 0 means `store.readers` (the size of the reader pool).
+    pub read_concurrency: usize,
+    /// Authenticated requests per second, and the burst.
+    pub rate_per_s: u32,
+    pub rate_burst: u32,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Log {
@@ -394,6 +438,35 @@ impl Default for BackupSection {
     }
 }
 
+impl Default for LobbySection {
+    fn default() -> Self {
+        Self {
+            queue: 4_096,
+            wave_ms: 2_000,
+            wave_at: 20,
+            seek_ttl_ms: 120_000,
+            seeks_per_user: 4,
+            max_seeks: 50_000,
+            challenge_ttl_ms: 30 * 60_000,
+            challenges_per_user: 3,
+            max_challenges: 10_000,
+            rate_per_min: 10,
+            rating_timeout_ms: 250,
+        }
+    }
+}
+
+impl Default for ApiSection {
+    fn default() -> Self {
+        Self {
+            key_file: None,
+            read_concurrency: 0,
+            rate_per_s: 50,
+            rate_burst: 100,
+        }
+    }
+}
+
 impl Default for Log {
     fn default() -> Self {
         Self {
@@ -493,6 +566,8 @@ impl Config {
         let a = &self.auth;
         let j = &self.journal;
         let s = &self.store;
+        let lobby = &self.lobby;
+        let api = &self.api;
         let checks: &[(bool, &str)] = &[
             (
                 (1..=1024).contains(&self.shards.count),
@@ -622,6 +697,27 @@ impl Config {
             (
                 self.backup.interval_s >= 1 && self.backup.keep >= 1,
                 "backup.interval_s and backup.keep must be at least 1",
+            ),
+            (
+                lobby.queue >= 1
+                    && lobby.wave_ms >= 1
+                    && lobby.wave_at >= 2
+                    && lobby.seek_ttl_ms >= 1_000
+                    && lobby.challenge_ttl_ms >= 1_000
+                    && lobby.rating_timeout_ms >= 1,
+                "lobby.queue, wave_ms, rating_timeout_ms must be at least 1, wave_at at least 2, and the seek and challenge lifetimes at least 1000 ms",
+            ),
+            (
+                (1..=64).contains(&lobby.seeks_per_user)
+                    && lobby.max_seeks >= lobby.seeks_per_user
+                    && (1..=64).contains(&lobby.challenges_per_user)
+                    && lobby.max_challenges >= lobby.challenges_per_user
+                    && lobby.rate_per_min >= 1,
+                "lobby.seeks_per_user and challenges_per_user must be 1..=64, the totals at least those, and rate_per_min at least 1",
+            ),
+            (
+                api.rate_per_s >= 1 && api.rate_burst >= 1 && api.read_concurrency <= 1_024,
+                "api.rate_per_s and api.rate_burst must be at least 1 and api.read_concurrency at most 1024",
             ),
             (
                 matches!(
@@ -842,6 +938,31 @@ mod tests {
         assert_eq!(sc.rotation_period.as_secs(), 20);
         assert_eq!(sc.checkpoint.truncate_above_bytes, 64 << 20);
         assert!(c.backup.dir.is_none());
+    }
+
+    #[test]
+    fn lobby_and_api_defaults_match_the_protocol_and_bad_values_are_refused() {
+        let c = Config::load(None, []).unwrap();
+        let l = &c.lobby;
+        assert_eq!((l.wave_ms, l.wave_at, l.rate_per_min), (2_000, 20, 10));
+        assert_eq!((l.seek_ttl_ms, l.challenge_ttl_ms), (120_000, 1_800_000));
+        assert!(c.api.key_file.is_none(), "no REST API without a key");
+        for (key, value) in [
+            ("ARENA__LOBBY__WAVE_AT", "1"),
+            ("ARENA__LOBBY__RATE_PER_MIN", "0"),
+            ("ARENA__LOBBY__SEEKS_PER_USER", "0"),
+            ("ARENA__LOBBY__MAX_SEEKS", "1"),
+            ("ARENA__LOBBY__SEEK_TTL_MS", "10"),
+            ("ARENA__LOBBY__QUEUE", "0"),
+            ("ARENA__API__RATE_PER_S", "0"),
+            ("ARENA__API__READ_CONCURRENCY", "5000"),
+        ] {
+            let err = Config::load(None, env(&[(key, value)])).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::Invalid(_)),
+                "{key}={value}: {err}"
+            );
+        }
     }
 
     #[test]

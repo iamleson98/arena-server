@@ -12,7 +12,7 @@ use arena_core::codec::CreateRec;
 use arena_core::ids::GameId;
 use arena_server::auth::{Auth, Keyring, ResumeKeys, TicketSigner, TicketSpec};
 use arena_server::config::Config;
-use arena_server::conn::{NoLiveGames, unix_ms};
+use arena_server::conn::unix_ms;
 use arena_server::registry::NoticeHandler;
 use arena_server::shard::{CreateGame, Input, PlayerInit};
 use arena_server::startup::{JournalMode, Running, StartParams, recover_and_start};
@@ -102,7 +102,6 @@ impl World {
                     tls,
                     listener: TcpListener::bind("127.0.0.1:0").await.unwrap(),
                     notices: Arc::new(|_| {}) as NoticeHandler,
-                    live: Arc::new(NoLiveGames),
                 };
                 recover_and_start(&config, params).await.unwrap()
             })

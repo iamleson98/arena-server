@@ -598,6 +598,9 @@ impl GameEntry {
             rating_hints: [self.players[0].rating, self.players[1].rating],
         });
         out.fx.metrics.games_ended += 1;
+        out.fx.notices.push(Notice::Ended {
+            game_id: self.header.game_id,
+        });
     }
 
     fn try_move(

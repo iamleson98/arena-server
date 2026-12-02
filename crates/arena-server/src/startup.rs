@@ -11,14 +11,16 @@
 //! 5. start the journal driver: the recovery's snapshots and the aborted games (refused or
 //!    failed recoveries arrive as `Ended` plus an `End` record) go through the normal path;
 //!    wait until all of it is durable;
-//! 6. only then rotation, the TRUNCATE checkpoints, the backup timer and the listener start, and
-//!    the server becomes ready. Recovered players come back through the normal ticket or resume
+//! 6. only then the lobby, rotation, the TRUNCATE checkpoints, the backup timer and the
+//!    listener start, and the server becomes ready. The lobby's index of users in a live game
+//!    ([`LiveSet`]) is filled with the recovered games before any of this, so a recovered player
+//!    is refused a second game and admitted while the server sheds. Recovered players come back through the normal ticket or resume
 //!    path.
 //!
 //! # Stop ([`Running::shutdown`])
 //!
-//! `Server::shutdown` (drain, `reconnect` frames, shards snapshot and stop) while the driver
-//! keeps writing, then the driver's final flush of every buffer and a TRUNCATE checkpoint.
+//! The lobby stops first (no game is created during a drain), then `Server::shutdown` (drain,
+//! `reconnect` frames, shards snapshot and stop) while the driver keeps writing, then the driver's final flush of every buffer and a TRUNCATE checkpoint.
 //!
 //! # Failure ([`Running::emergency_stop`])
 //!
@@ -46,6 +48,7 @@ use crate::conn::LiveGames;
 use crate::driver::{self, DriverConfig, DriverDeps, DriverHandle};
 use crate::expose;
 use crate::journal_double::{CommitDouble, commit_all};
+use crate::lobby::{self, LiveSet, LobbyDeps, LobbyStats, LobbyTask};
 use crate::registry::NoticeHandler;
 use crate::rotate::ShardLink;
 use crate::server::Server;
@@ -101,10 +104,9 @@ pub struct StartParams {
     pub tls: Arc<TlsState>,
     /// The bound WebSocket listener; it accepts nothing until recovery is complete.
     pub listener: TcpListener,
-    /// The lobby's handler of shard notices (`Created`, `Recovered`, refusals, evictions).
+    /// An extra observer of the shards' notices. The lobby handles `Ended`, refusals and
+    /// recoveries itself and calls this afterwards with every notice.
     pub notices: NoticeHandler,
-    /// The lobby's lookup of users with a live game (admitted while the server sheds).
-    pub live: Arc<dyn LiveGames>,
 }
 
 enum Journal {
@@ -125,6 +127,10 @@ pub struct Running {
     pub server: Server,
     /// Issues game ids. Shared with the lobby; resumed past every id in the database.
     pub id_gen: Arc<Mutex<GameIdGen>>,
+    /// Users in a live game (the lobby's index, also behind `GET /api/v1/live`).
+    pub live: Arc<LiveSet>,
+    /// Lobby gauges and counters.
+    pub lobby_stats: Arc<LobbyStats>,
     /// The read side of the store (REST, profiles); `None` with the in-memory journal.
     pub reader: Option<Arc<Reader>>,
     /// Driver, rotation, backup and checkpoint series; `None` with the in-memory journal.
@@ -132,6 +138,7 @@ pub struct Running {
     failures: Failures,
     supervisor: Supervisor,
     journal: Journal,
+    lobby: LobbyTask,
 }
 
 /// What a stop left undone (all zero and `true` on a clean stop).
@@ -155,7 +162,8 @@ impl Running {
         let ctx = Arc::clone(&self.server.ctx);
         let shards = self.server.journals();
         let store = self.store_metrics.clone();
-        Arc::new(move || expose::render(&ctx, &shards, store.as_deref()))
+        let lobby = Arc::clone(&self.lobby_stats);
+        Arc::new(move || expose::render(&ctx, &shards, store.as_deref(), Some(&lobby)))
     }
 
     /// Orderly stop; see the module docs.
@@ -164,9 +172,11 @@ impl Running {
             server,
             journal,
             supervisor,
+            lobby,
             ..
         } = self;
         supervisor.begin_shutdown();
+        lobby.stop().await;
         let mut report = ShutdownReport::default();
         let run = match journal {
             Journal::Memory(double) => {
@@ -204,33 +214,91 @@ impl Running {
     pub async fn emergency_stop(self, budget: Duration) {
         self.supervisor.begin_shutdown();
         self.server.ctx.admission.set_unready(true);
+        self.lobby.abort();
         if let Journal::Store(run) = self.journal {
             let _ = tokio::time::timeout(budget, run.driver.stop()).await;
         }
     }
 }
 
-/// Starts the in-memory journal double. Development only.
+/// The lobby's shared parts, made before the server so the shards' notice handler can use them.
+struct LobbyParts {
+    live: Arc<LiveSet>,
+    stats: Arc<LobbyStats>,
+    handle: lobby::LobbyHandle,
+    rx: tokio::sync::mpsc::Receiver<lobby::LobbyMsg>,
+    notices: NoticeHandler,
+}
+
+impl LobbyParts {
+    fn new(config: &Config, observer: NoticeHandler) -> Self {
+        let live = Arc::new(LiveSet::default());
+        let stats = Arc::new(LobbyStats::default());
+        let (handle, rx) = lobby::channel(config.lobby.queue, Arc::clone(&stats));
+        let notices = lobby::notice_handler(Arc::clone(&live), handle.sender(), observer);
+        Self {
+            live,
+            stats,
+            handle,
+            rx,
+            notices,
+        }
+    }
+
+    /// Connects the sockets to the lobby and starts its task.
+    fn spawn(
+        self,
+        config: &Config,
+        server: &Server,
+        ids: &Arc<Mutex<GameIdGen>>,
+        reader: Option<Arc<Reader>>,
+        supervisor: &Supervisor,
+    ) -> LobbyTask {
+        let _ = server.ctx.lobby.set(self.handle);
+        lobby::spawn(
+            LobbyDeps {
+                cfg: config.lobby.clone(),
+                live: self.live,
+                ids: Arc::clone(ids),
+                stats: self.stats,
+                ctx: Arc::clone(&server.ctx),
+                reader,
+            },
+            self.rx,
+            supervisor.guard("lobby"),
+        )
+    }
+}
+
+/// Starts the in-memory journal double. Development only. The lobby works (ratings are the
+/// tickets' hints); there is no REST API without a store.
 pub fn start_memory(config: &Config, params: StartParams) -> Result<Running, StartError> {
     let (supervisor, failures) = Supervisor::new();
+    let parts = LobbyParts::new(config, params.notices);
+    let (live, stats) = (Arc::clone(&parts.live), Arc::clone(&parts.stats));
     let mut server = Server::start_shards(
         config,
         params.auth,
         params.tls,
-        params.notices,
-        params.live,
+        Arc::clone(&parts.notices),
+        Arc::clone(&live) as Arc<dyn LiveGames>,
         &supervisor,
     )?;
     let double = CommitDouble::spawn(server.journals(), Duration::from_millis(5));
+    let id_gen = Arc::new(Mutex::new(GameIdGen::new(config.store.game_id_key)));
+    let lobby = parts.spawn(config, &server, &id_gen, None, &supervisor);
     server.serve(params.listener)?;
     Ok(Running {
         server,
-        id_gen: Arc::new(Mutex::new(GameIdGen::new(config.store.game_id_key))),
+        id_gen,
+        live,
+        lobby_stats: stats,
         reader: None,
         store_metrics: None,
         failures,
         supervisor,
         journal: Journal::Memory(double),
+        lobby,
     })
 }
 
@@ -269,13 +337,15 @@ pub async fn recover_and_start(
     );
 
     let outcomes = Arc::new(AtomicUsize::new(0));
-    let notices = counting(params.notices, Arc::clone(&outcomes));
+    let parts = LobbyParts::new(config, params.notices);
+    let (live, stats) = (Arc::clone(&parts.live), Arc::clone(&parts.stats));
+    let notices = counting(Arc::clone(&parts.notices), Arc::clone(&outcomes));
     let mut server = Server::start_shards(
         config,
         params.auth,
         params.tls,
         notices,
-        params.live,
+        Arc::clone(&live) as Arc<dyn LiveGames>,
         &supervisor,
     )?;
     server.ctx.admission.set_unready(true);
@@ -285,7 +355,7 @@ pub async fn recover_and_start(
     metrics
         .start_recovered_games
         .store(recovered as u64, Ordering::Relaxed);
-    let sent = send_recoveries(&server, &reader, recovery.games).await?;
+    let sent = send_recoveries(&server, &reader, &live, recovery.games).await?;
     wait_outcomes(&server, &outcomes, sent).await?;
 
     let mut writer = writer;
@@ -337,6 +407,14 @@ pub async fn recover_and_start(
         None => None,
     };
 
+    let id_gen = Arc::new(Mutex::new(id_gen));
+    let lobby = parts.spawn(
+        config,
+        &server,
+        &id_gen,
+        Some(Arc::clone(&reader)),
+        &supervisor,
+    );
     server.serve(params.listener)?;
     server.ctx.admission.set_unready(false);
     tracing::info!(
@@ -347,7 +425,9 @@ pub async fn recover_and_start(
     );
     Ok(Running {
         server,
-        id_gen: Arc::new(Mutex::new(id_gen)),
+        id_gen,
+        live,
+        lobby_stats: stats,
         reader: Some(reader),
         store_metrics: Some(metrics),
         failures,
@@ -359,6 +439,7 @@ pub async fn recover_and_start(
             backup,
             watchdog,
         })),
+        lobby,
     })
 }
 
@@ -397,6 +478,7 @@ async fn player(reader: &Reader, user: u64, perf: u8) -> PlayerInit {
 async fn send_recoveries(
     server: &Server,
     reader: &Reader,
+    live: &LiveSet,
     games: Vec<RecoveredGame>,
 ) -> Result<usize, StartError> {
     let count = u32::try_from(server.shards.len()).unwrap_or(u32::MAX);
@@ -406,6 +488,7 @@ async fn send_recoveries(
         let header = &game.snapshot.header;
         let perf = header.perf;
         let shard = shard_of(header.game_id, count) as usize;
+        live.begin_recovered(header.game_id, header.white, header.black);
         let white = player(reader, header.white, perf).await;
         let black = player(reader, header.black, perf).await;
         per_shard[shard].push(RecoverIn {
