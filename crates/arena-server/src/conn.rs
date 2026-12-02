@@ -197,6 +197,9 @@ enum LobbyRequest {
     SeekCancel,
     Challenge { to: Option<u64>, req: Req },
     Accept([u8; 16]),
+    RematchOffer(u64),
+    RematchAccept(u64),
+    RematchDecline(u64),
 }
 
 /// The facts about a socket that frame routing needs. `user` is the verified identity; `subs`
@@ -300,6 +303,13 @@ fn route(frame: ClientFrame, ctx: &RouteCtx, handle: impl Fn(u64) -> Option<Game
             req: Req { t, i, rated, col },
         }),
         ClientFrame::ChallengeAccept { token } => Routed::Lobby(LobbyRequest::Accept(token)),
+        ClientFrame::RematchOffer { game } => Routed::Lobby(LobbyRequest::RematchOffer(game.get())),
+        ClientFrame::RematchAccept { game } => {
+            Routed::Lobby(LobbyRequest::RematchAccept(game.get()))
+        }
+        ClientFrame::RematchDecline { game } => {
+            Routed::Lobby(LobbyRequest::RematchDecline(game.get()))
+        }
     }
 }
 
@@ -689,6 +699,9 @@ impl Live<'_> {
             LobbyRequest::SeekCancel => LobbyMsg::SeekCancel { who },
             LobbyRequest::Challenge { to, req } => LobbyMsg::Challenge { who, to, req },
             LobbyRequest::Accept(token) => LobbyMsg::Accept { who, token },
+            LobbyRequest::RematchOffer(game) => LobbyMsg::RematchOffer { who, game },
+            LobbyRequest::RematchAccept(game) => LobbyMsg::RematchAccept { who, game },
+            LobbyRequest::RematchDecline(game) => LobbyMsg::RematchDecline { who, game },
         };
         if lobby.submit(msg) {
             return Ok(());
@@ -1103,6 +1116,19 @@ mod tests {
         assert!(matches!(
             route(ClientFrame::ChallengeAccept { token: [7; 16] }, &ctx(), |_| None),
             Routed::Lobby(LobbyRequest::Accept(t)) if t == [7; 16]
+        ));
+        let game = GameId::new(42).unwrap();
+        assert!(matches!(
+            route(ClientFrame::RematchOffer { game }, &ctx(), |_| None),
+            Routed::Lobby(LobbyRequest::RematchOffer(42))
+        ));
+        assert!(matches!(
+            route(ClientFrame::RematchAccept { game }, &ctx(), |_| None),
+            Routed::Lobby(LobbyRequest::RematchAccept(42))
+        ));
+        assert!(matches!(
+            route(ClientFrame::RematchDecline { game }, &ctx(), |_| None),
+            Routed::Lobby(LobbyRequest::RematchDecline(42))
         ));
     }
 

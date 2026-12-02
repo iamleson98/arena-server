@@ -24,6 +24,10 @@ use crate::config::LobbySection;
 use crate::shard::ConnRef;
 use crate::wire::{self, ErrCode};
 
+mod rematch;
+
+pub use self::rematch::Finished;
+
 /// A rating is read again after this long.
 const RATING_TTL_MS: u64 = 10_000;
 /// Rating cache entries; a full cache is emptied (a miss only costs one read).
@@ -161,6 +165,9 @@ pub struct Lobby {
     rates: HashMap<u64, VecDeque<u64>>,
     ratings: HashMap<(u64, Perf), (Rated, u64)>,
     last: HashMap<u64, Last>,
+    /// Rematch slots by the finished game's id, and the latest slot of each user.
+    rematches: HashMap<u64, rematch::Slot>,
+    rematch_by_user: HashMap<u64, u64>,
     next_id: u64,
 }
 
@@ -194,6 +201,8 @@ impl Lobby {
             rates: HashMap::new(),
             ratings: HashMap::new(),
             last: HashMap::new(),
+            rematches: HashMap::new(),
+            rematch_by_user: HashMap::new(),
             next_id: 1,
         }
     }
@@ -212,6 +221,9 @@ impl Lobby {
         self.stats
             .challenges
             .store(self.challenges.len() as u64, Relaxed);
+        self.stats
+            .rematches
+            .store(self.rematches.len() as u64, Relaxed);
     }
 
     fn fresh_id(&mut self) -> u64 {
@@ -339,6 +351,7 @@ impl Lobby {
     /// Puts the seek in its pool (a repeated seek of the same pool keeps its place and wait),
     /// answers `seek-ok`, and pairs the pool at once when it reached `wave_at`.
     pub fn add_seek(&mut self, cx: &Cx, who: &Who, gated: Gated, rated: Rated, out: &mut Vec<Out>) {
+        self.cancel_rematch_offers(who.user, out);
         let key = (gated.tc, gated.rated);
         let pool = self.pools.entry(key).or_default();
         let id = if let Some(entry) = pool.iter_mut().find(|e| e.user == who.user) {
@@ -414,6 +427,7 @@ impl Lobby {
         gated: Gated,
         out: &mut Vec<Out>,
     ) {
+        self.cancel_rematch_offers(who.user, out);
         let token: [u8; 16] = rand::rng().random();
         let id = self.fresh_id();
         self.challenges.insert(
@@ -536,6 +550,8 @@ impl Lobby {
         }
         self.cancel_seeks(white.user);
         self.cancel_seeks(black.user);
+        self.cancel_rematch_offers(white.user, out);
+        self.cancel_rematch_offers(black.user, out);
         for (me, opponent, color) in [
             (white.user, black.user, pairing::Color::White),
             (black.user, white.user, pairing::Color::Black),
@@ -671,6 +687,7 @@ impl Lobby {
                 });
             }
         }
+        self.sweep_rematches(cx, out);
         let dead: Vec<[u8; 16]> = self
             .challenges
             .iter()

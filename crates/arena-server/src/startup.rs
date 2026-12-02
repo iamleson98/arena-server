@@ -248,7 +248,12 @@ impl LobbyParts {
         let live = Arc::new(LiveSet::default());
         let stats = Arc::new(LobbyStats::default());
         let (handle, rx) = lobby::channel(config.lobby.queue, Arc::clone(&stats));
-        let notices = lobby::notice_handler(Arc::clone(&live), handle.sender(), observer);
+        let notices = lobby::notice_handler(
+            Arc::clone(&live),
+            handle.sender(),
+            Arc::clone(&stats),
+            observer,
+        );
         Self {
             live,
             stats,

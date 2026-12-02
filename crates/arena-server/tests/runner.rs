@@ -194,6 +194,118 @@ async fn one_timer_fires_the_first_move_deadline() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn end_durable_is_passed_on_only_after_the_end_record_commits() {
+    let rig = rig();
+    let durable = |sink: &TestSink| {
+        sink.notices
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|n| match n {
+                Notice::EndDurable {
+                    game_id,
+                    white,
+                    black,
+                    initial_cs,
+                    increment_cs,
+                    rated,
+                } => Some((*game_id, *white, *black, *initial_cs, *increment_cs, *rated)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    rig.tx.send(create(1, 18_000)).await.unwrap();
+    settle().await;
+    rig.shared.journal.commit(rig.shared.journal.take().mark);
+    settle().await;
+    rig.clock.advance_to(3_000);
+    settle().await;
+    let ended = |sink: &TestSink| {
+        sink.notices
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|n| matches!(n, Notice::Ended { .. }))
+    };
+    assert!(ended(&rig.sink), "the game is decided");
+    assert!(durable(&rig.sink).is_empty(), "End is not taken yet");
+    let batch = rig.shared.journal.take();
+    assert!(matches!(batch.records.last(), Some(JournalRec::End(_))));
+    settle().await;
+    assert!(durable(&rig.sink).is_empty(), "taken is not committed");
+    rig.shared.journal.commit(batch.mark);
+    settle().await;
+    assert_eq!(durable(&rig.sink), [(1, 1, 2, 18_000, 0, true)]);
+    rig.clock.advance_to(10_000);
+    settle().await;
+    assert_eq!(durable(&rig.sink).len(), 1, "once");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_live_listing_is_republished_once_a_second_and_only_after_a_change() {
+    let rig = rig();
+    assert!(rig.shared.live().is_empty());
+    rig.tx.send(create(1, 18_000)).await.unwrap();
+    settle().await;
+    // The Create is not committed: the first publication omits the game.
+    assert!(rig.shared.live().is_empty(), "uncommitted Create is hidden");
+    rig.shared.journal.commit(rig.shared.journal.take().mark);
+    settle().await;
+    assert!(
+        rig.shared.live().is_empty(),
+        "a publication was made less than a second ago"
+    );
+    rig.clock.advance_to(99);
+    settle().await;
+    assert!(rig.shared.live().is_empty());
+    rig.clock.advance_to(100);
+    settle().await;
+    let rows = rig.shared.live();
+    assert_eq!((rows.len(), rows[0].id, rows[0].ply), (1, 1, 0));
+    // A move is published at the next second, not at once; an idle second publishes nothing.
+    rig.tx
+        .send(mv(WC, rig.sink.handle(), "e2e4", 150))
+        .await
+        .unwrap();
+    rig.clock.advance_to(150);
+    settle().await;
+    assert_eq!(rig.shared.live()[0].ply, 0);
+    rig.clock.advance_to(200);
+    settle().await;
+    assert_eq!(rig.shared.live()[0].ply, 1);
+    let before = rig.shared.live();
+    rig.clock.advance_to(400);
+    settle().await;
+    assert!(
+        Arc::ptr_eq(&before, &rig.shared.live()),
+        "nothing changed: the same snapshot"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_game_without_sockets_is_listed_after_its_commit_on_a_quiet_shard() {
+    let rig = rig();
+    let player = |name: &str| PlayerInit {
+        name: name.into(),
+        rating: 1500,
+        conn: None,
+    };
+    let Input::CreateGame(mut game) = create(1, 18_000) else {
+        unreachable!()
+    };
+    (game.white, game.black) = (player("alice"), player("bob"));
+    rig.tx.send(Input::CreateGame(game)).await.unwrap();
+    settle().await;
+    assert!(rig.shared.live().is_empty(), "the Create is not committed");
+    // Nothing is gated (no socket): the commit alone must wake the runner, and no other input
+    // follows.
+    rig.shared.journal.commit(rig.shared.journal.take().mark);
+    rig.clock.advance_to(100);
+    settle().await;
+    assert_eq!(rig.shared.live().len(), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn queued_moves_are_stepped_before_the_flag_timer() {
     let rig = rig();
     rig.tx.send(create(1, 1_000)).await.unwrap();

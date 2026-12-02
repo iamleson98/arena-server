@@ -13,6 +13,8 @@
 //!   committed rows only: a game id is never served before its `Create` and, for results, its
 //!   archive transaction are durable (a live game is a `404`). A game that was quarantined
 //!   (`D-31`: it can never be stored) is absent from the archive, the feed and the PGN.
+//! * **Live games** (`/live/games`) come from the shards' own snapshots (`Shared::live`), not
+//!   from the store: no read, no permit, a pointer clone per shard and a merge.
 //! * **Errors** are `{"code","message"}` JSON with a matching status; no internal detail.
 
 use std::sync::Arc;
@@ -43,6 +45,7 @@ use crate::bucket::TokenBucket;
 use crate::config::ApiSection;
 use crate::conn::{ConnCtx, unix_ms};
 use crate::lobby::{LiveSet, LobbyStats, Perf};
+use crate::shard::{LiveRow, Shared};
 use crate::wire::{parse_user_id, uci_text};
 
 type HmacSha256 = Hmac<Sha256>;
@@ -124,6 +127,8 @@ pub struct RestDeps {
     pub reader: Arc<Reader>,
     pub live: Arc<LiveSet>,
     pub lobby: Arc<LobbyStats>,
+    /// Every shard, for the live listing.
+    pub shards: Vec<Arc<Shared>>,
     pub key: ApiKey,
     pub cfg: ApiSection,
     /// Size of the reader pool (`store.readers`): the default of `api.read_concurrency`.
@@ -135,6 +140,7 @@ struct Api {
     reader: Arc<Reader>,
     live: Arc<LiveSet>,
     lobby: Arc<LobbyStats>,
+    shards: Vec<Arc<Shared>>,
     key: ApiKey,
     reads: Semaphore,
     ok: Mutex<TokenBucket>,
@@ -154,6 +160,7 @@ pub fn router(deps: RestDeps) -> Router {
         reader: deps.reader,
         live: deps.live,
         lobby: deps.lobby,
+        shards: deps.shards,
         key: deps.key,
         reads: Semaphore::new(permits.max(1)),
         ok: Mutex::new(TokenBucket::new(
@@ -170,6 +177,7 @@ pub fn router(deps: RestDeps) -> Router {
         .route("/api/v1/users/{user}/rating/{perf}", get(rating))
         .route("/api/v1/feed", get(feed))
         .route("/api/v1/live", get(live))
+        .route("/api/v1/live/games", get(live_games))
         .route("/api/v1/revoke", post(revoke))
         .route("/api/v1/revoke/{user}", delete(unrevoke))
         .layer(DefaultBodyLimit::max(MAX_BODY))
@@ -715,6 +723,100 @@ async fn live(State(api): State<Arc<Api>>, headers: HeaderMap) -> ApiResult {
     })
 }
 
+#[derive(Serialize)]
+struct LiveGameJson {
+    id: String,
+    w: String,
+    b: String,
+    /// Initial time and increment in centiseconds.
+    init: u32,
+    inc: u32,
+    rated: bool,
+    ply: u32,
+    /// Milliseconds since the last move (since the start while there is none), at request time.
+    last_move_age_ms: u64,
+}
+
+#[derive(Serialize)]
+struct LiveGamesJson {
+    games: Vec<LiveGameJson>,
+    /// The last id of a full page: pass it as `after`. `null` on the last page.
+    next: Option<String>,
+}
+
+/// The `limit` rows with the smallest ids above `after`, merged from the shards' sorted
+/// snapshots (a game lives on exactly one shard).
+fn merge_live(snapshots: &[Arc<[LiveRow]>], after: Option<u64>, limit: usize) -> Vec<LiveRow> {
+    let mut heads: Vec<&[LiveRow]> = snapshots
+        .iter()
+        .map(|rows| {
+            let from = after.map_or(0, |id| rows.partition_point(|r| r.id <= id));
+            &rows[from..]
+        })
+        .collect();
+    let mut page = Vec::with_capacity(limit);
+    while page.len() < limit {
+        let Some(head) = heads
+            .iter_mut()
+            .filter(|rows| !rows.is_empty())
+            .min_by_key(|rows| rows[0].id)
+        else {
+            break;
+        };
+        page.push(head[0]);
+        *head = &head[1..];
+    }
+    page
+}
+
+/// `GET /api/v1/live/games?limit=&after=`: games in progress, by ascending game id (ordered by
+/// creation second only; shards republish on their own 1 s schedules, so a paging walk can miss
+/// games started in its last ~2 s: restart from the beginning to refresh), from the shards' snapshots (at most a second old; a game is listed only once its
+/// `Create` is committed). `after` is the `next` of the previous page.
+async fn live_games(
+    State(api): State<Arc<Api>>,
+    headers: HeaderMap,
+    RawQuery(raw): RawQuery,
+) -> ApiResult {
+    api.authorize(&headers)?;
+    let pairs = query(raw.as_deref(), &["after", "limit"])?;
+    let limit = limit(&pairs)?;
+    let after = find(&pairs, "after")
+        .map(|text| {
+            GameId::parse(text)
+                .map(GameId::get)
+                .map_err(|_| ApiError::bad("bad-cursor", "after is a game id from a previous page"))
+        })
+        .transpose()?;
+    let snapshots: Vec<Arc<[LiveRow]>> = api.shards.iter().map(|s| s.live()).collect();
+    let rows = merge_live(&snapshots, after, limit as usize);
+    let now = unix_ms();
+    let id_text = |id: u64| GameId::new(id).map(GameId::to_base62).unwrap_or_default();
+    let next = (rows.len() == limit as usize)
+        .then(|| rows.last().map(|r| id_text(r.id)))
+        .flatten();
+    let mut response = json(&LiveGamesJson {
+        games: rows
+            .iter()
+            .map(|r| LiveGameJson {
+                id: id_text(r.id),
+                w: r.white.to_string(),
+                b: r.black.to_string(),
+                init: r.initial_cs,
+                inc: r.increment_cs,
+                rated: r.rated,
+                ply: r.ply,
+                last_move_age_ms: now.saturating_sub(r.last_move_unix_ms),
+            })
+            .collect(),
+        next,
+    })?;
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("max-age=1"));
+    Ok(response)
+}
+
 // ---- revocation -----------------------------------------------------------------------
 
 #[derive(Deserialize)]
@@ -810,6 +912,46 @@ mod tests {
             "inner space"
         );
         assert_eq!(format!("{key:?}"), "ApiKey(***)");
+    }
+
+    fn row(id: u64) -> LiveRow {
+        LiveRow {
+            id,
+            white: 1,
+            black: 2,
+            initial_cs: 18_000,
+            increment_cs: 0,
+            rated: false,
+            ply: 0,
+            last_move_unix_ms: 0,
+        }
+    }
+
+    #[test]
+    fn the_live_listing_pages_through_the_shards_in_id_order() {
+        // 40 games spread over 5 shards (uneven), some shards empty.
+        let mut by_shard: Vec<Vec<LiveRow>> = vec![Vec::new(); 7];
+        for id in (1..=40).map(|n| n * 3) {
+            by_shard[(id % 5) as usize].push(row(id));
+        }
+        let snapshots: Vec<Arc<[LiveRow]>> = by_shard.into_iter().map(Arc::from).collect();
+        let ids = |rows: &[LiveRow]| rows.iter().map(|r| r.id).collect::<Vec<_>>();
+        let everything = ids(&merge_live(&snapshots, None, 1_000));
+        assert_eq!(everything, (1..=40).map(|n| n * 3).collect::<Vec<_>>());
+        let mut seen = Vec::new();
+        let mut after = None;
+        loop {
+            let page = merge_live(&snapshots, after, 7);
+            seen.extend(ids(&page));
+            if page.len() < 7 {
+                break;
+            }
+            after = page.last().map(|r| r.id);
+        }
+        assert_eq!(seen, everything, "pages join without a gap or a repeat");
+        assert!(merge_live(&snapshots, Some(120), 7).is_empty());
+        assert_eq!(ids(&merge_live(&snapshots, Some(4), 2)), [6, 9]);
+        assert!(merge_live(&[], None, 5).is_empty());
     }
 
     #[test]

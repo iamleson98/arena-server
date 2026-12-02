@@ -35,6 +35,7 @@ pub fn app(running: &Running, config: &Config, key: Option<ApiKey>) -> Router {
             reader,
             live: Arc::clone(&running.live),
             lobby: Arc::clone(&running.lobby_stats),
+            shards: running.server.journals(),
             key,
             cfg: config.api.clone(),
             readers: config.store.readers,

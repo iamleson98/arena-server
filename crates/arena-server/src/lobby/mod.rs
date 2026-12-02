@@ -11,8 +11,8 @@
 //!   otherwise the ticket's hint), steps the pure state machine in `core`, sends the frames and
 //!   the shard inputs, and runs a pairing wave every `lobby.wave_ms`.
 //!
-//! Challenges, seeks and the rating cache live in memory only: a restart forgets seeks and
-//! friend links (`docs/PROTOCOL.md` §7).
+//! Challenges, seeks, rematch slots and the rating cache live in memory only: a restart
+//! forgets seeks, friend links and rematch offers (`docs/PROTOCOL.md` §7).
 
 mod state;
 mod tc;
@@ -29,7 +29,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior, interval, timeout};
 
-pub use self::state::{Cx, Gated, Lobby, NewGame, Out, Party, Peek, Rated, Req, To, Who};
+pub use self::state::{Cx, Finished, Gated, Lobby, NewGame, Out, Party, Peek, Rated, Req, To, Who};
 pub use self::tc::{MAX_INC_S, MAX_INITIAL_S, MIN_INITIAL_S, Perf, TimeControl};
 use crate::config::LobbySection;
 use crate::conn::{ConnCtx, LiveGames, unix_ms};
@@ -61,6 +61,20 @@ pub enum LobbyMsg {
     /// A game the lobby created was refused by its shard: tell both players.
     Refused {
         users: [u64; 2],
+    },
+    /// A game's `End` is committed: its players may rematch (`Notice::EndDurable`).
+    GameEnded(Finished),
+    RematchOffer {
+        who: Who,
+        game: u64,
+    },
+    RematchAccept {
+        who: Who,
+        game: u64,
+    },
+    RematchDecline {
+        who: Who,
+        game: u64,
     },
 }
 
@@ -110,6 +124,11 @@ pub struct LobbyStats {
     pub pairs_total: AtomicU64,
     pub games_total: AtomicU64,
     pub challenge_games_total: AtomicU64,
+    /// Open rematch slots (gauge), rematch games created, and slots that could not be opened
+    /// (lobby queue full or `lobby.max_rematches` reached).
+    pub rematches: AtomicU64,
+    pub rematch_games_total: AtomicU64,
+    pub rematch_lost_total: AtomicU64,
     /// A game that could not be created or reached no shard.
     pub create_failed_total: AtomicU64,
     /// A socket request dropped because the lobby queue was full.
@@ -118,12 +137,15 @@ pub struct LobbyStats {
     pub refused_total: [AtomicU64; REFUSALS.len()],
 }
 
-const REFUSALS: [ErrCode; 5] = [
+const REFUSALS: [ErrCode; 8] = [
     ErrCode::Busy,
     ErrCode::AlreadyPlaying,
     ErrCode::BadTimeControl,
     ErrCode::RateLimited,
     ErrCode::NoSuchChallenge,
+    ErrCode::NoRematch,
+    ErrCode::NoOffer,
+    ErrCode::Cooldown,
 ];
 
 impl LobbyStats {
@@ -138,7 +160,7 @@ impl LobbyStats {
         &self,
         mut f: impl FnMut(&'static str, Option<(&'static str, &'static str)>, u64),
     ) {
-        let plain: [(&'static str, &AtomicU64); 11] = [
+        let plain: [(&'static str, &AtomicU64); 14] = [
             ("arena_lobby_seeks", &self.seeks),
             ("arena_lobby_pools", &self.pools),
             ("arena_lobby_challenges", &self.challenges),
@@ -151,6 +173,9 @@ impl LobbyStats {
                 "arena_lobby_challenge_games_total",
                 &self.challenge_games_total,
             ),
+            ("arena_lobby_rematches", &self.rematches),
+            ("arena_lobby_rematch_games_total", &self.rematch_games_total),
+            ("arena_lobby_rematch_lost_total", &self.rematch_lost_total),
             ("arena_lobby_create_failed_total", &self.create_failed_total),
             ("arena_lobby_queue_full_total", &self.queue_full_total),
         ];
@@ -246,11 +271,13 @@ impl LiveGames for LiveSet {
 }
 
 /// The shards' notices as the lobby needs them: a finished, refused or failed game frees its
-/// players; a refused creation is also reported to the lobby, which tells them. `inner` sees
-/// every notice afterwards.
+/// players; a refused creation is also reported to the lobby, which tells them; a game whose
+/// `End` is committed opens its rematch slot (`try_send`: a full queue loses the slot and counts
+/// it). `inner` sees every notice afterwards.
 pub fn notice_handler(
     live: Arc<LiveSet>,
     lobby: mpsc::Sender<LobbyMsg>,
+    stats: Arc<LobbyStats>,
     inner: NoticeHandler,
 ) -> NoticeHandler {
     Arc::new(move |notice| {
@@ -265,6 +292,26 @@ pub fn notice_handler(
                     let _ = lobby.try_send(LobbyMsg::Refused {
                         users: [white, black],
                     });
+                }
+            }
+            Notice::EndDurable {
+                game_id,
+                white,
+                black,
+                initial_cs,
+                increment_cs,
+                rated,
+            } => {
+                let done = Finished {
+                    game: *game_id,
+                    white: *white,
+                    black: *black,
+                    initial_cs: *initial_cs,
+                    increment_cs: *increment_cs,
+                    rated: *rated,
+                };
+                if lobby.try_send(LobbyMsg::GameEnded(done)).is_err() {
+                    stats.rematch_lost_total.fetch_add(1, Relaxed);
                 }
             }
             _ => {}
@@ -401,8 +448,37 @@ impl Runner {
                 }
             }
             LobbyMsg::Refused { users } => Lobby::refused(users, &mut out),
+            LobbyMsg::GameEnded(done) => self.core.game_ended(&self.cx(), done),
+            LobbyMsg::RematchOffer { who, game } => {
+                match self.core.rematch_offer(&self.cx(), &who, game, &mut out) {
+                    Err(code) => out.push(Lobby::refusal(&who, code)),
+                    Ok(None) => {}
+                    Ok(Some(peek)) => self.rematch_accept(&who, game, peek, &mut out).await,
+                }
+            }
+            LobbyMsg::RematchAccept { who, game } => {
+                match self.core.gate_rematch_accept(&self.cx(), &who, game) {
+                    Err(code) => out.push(Lobby::refusal(&who, code)),
+                    Ok(peek) => self.rematch_accept(&who, game, peek, &mut out).await,
+                }
+            }
+            LobbyMsg::RematchDecline { who, game } => {
+                if let Err(code) = self.core.rematch_decline(&self.cx(), &who, game, &mut out) {
+                    out.push(Lobby::refusal(&who, code));
+                }
+            }
         }
         self.execute(out);
+    }
+
+    /// Reads the two ratings of an accepted rematch and creates the game.
+    async fn rematch_accept(&mut self, who: &Who, game: u64, peek: Peek, out: &mut Vec<Out>) {
+        let offerer = self
+            .rating(peek.creator, peek.creator_hint, peek.perf)
+            .await;
+        let acceptor = self.rating(who.user, who.hint, peek.perf).await;
+        self.core
+            .rematch_accept(&self.cx(), who, game, offerer, acceptor, out);
     }
 
     /// The user's rating in `perf`: the cache, else the stored row, else (a new user, or a

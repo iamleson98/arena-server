@@ -301,6 +301,12 @@ pub struct LobbySection {
     pub rate_per_min: u32,
     /// The longest the lobby waits for a rating row before it seeds from the ticket hint.
     pub rating_timeout_ms: u64,
+    /// How long after a game's `End` is durable its two players may still offer a rematch.
+    pub rematch_window_ms: u64,
+    /// Lifetime of one rematch offer.
+    pub rematch_ttl_ms: u64,
+    /// Rematch slots of all users together.
+    pub max_rematches: usize,
 }
 
 /// The authenticated REST API of the portal on the admin listener (`docs/PROTOCOL.md` §6).
@@ -477,6 +483,9 @@ impl Default for LobbySection {
             max_challenges: 10_000,
             rate_per_min: 10,
             rating_timeout_ms: 250,
+            rematch_window_ms: 120_000,
+            rematch_ttl_ms: 60_000,
+            max_rematches: 20_000,
         }
     }
 }
@@ -744,6 +753,12 @@ impl Config {
                 "lobby.seeks_per_user and challenges_per_user must be 1..=64, the totals at least those, and rate_per_min at least 1",
             ),
             (
+                lobby.rematch_ttl_ms >= 1_000
+                    && lobby.rematch_window_ms >= lobby.rematch_ttl_ms
+                    && lobby.max_rematches >= 1,
+                "lobby.rematch_ttl_ms must be at least 1000, rematch_window_ms at least rematch_ttl_ms, and max_rematches at least 1",
+            ),
+            (
                 api.rate_per_s >= 1 && api.rate_burst >= 1 && api.read_concurrency <= 1_024,
                 "api.rate_per_s and api.rate_burst must be at least 1 and api.read_concurrency at most 1024",
             ),
@@ -985,6 +1000,10 @@ mod tests {
         let l = &c.lobby;
         assert_eq!((l.wave_ms, l.wave_at, l.rate_per_min), (2_000, 20, 10));
         assert_eq!((l.seek_ttl_ms, l.challenge_ttl_ms), (120_000, 1_800_000));
+        assert_eq!(
+            (l.rematch_window_ms, l.rematch_ttl_ms, l.max_rematches),
+            (120_000, 60_000, 20_000)
+        );
         assert!(c.api.key_file.is_none(), "no REST API without a key");
         for (key, value) in [
             ("ARENA__LOBBY__WAVE_AT", "1"),
@@ -993,6 +1012,9 @@ mod tests {
             ("ARENA__LOBBY__MAX_SEEKS", "1"),
             ("ARENA__LOBBY__SEEK_TTL_MS", "10"),
             ("ARENA__LOBBY__QUEUE", "0"),
+            ("ARENA__LOBBY__REMATCH_TTL_MS", "10"),
+            ("ARENA__LOBBY__REMATCH_WINDOW_MS", "1000"),
+            ("ARENA__LOBBY__MAX_REMATCHES", "0"),
             ("ARENA__API__RATE_PER_S", "0"),
             ("ARENA__API__READ_CONCURRENCY", "5000"),
         ] {

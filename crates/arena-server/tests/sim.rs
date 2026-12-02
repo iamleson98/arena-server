@@ -14,7 +14,8 @@
 //!   one durable `End` per game overall.
 //! - no clock value in any frame or live clock is negative.
 //! - no frame is addressed to a socket after the shard processed its `ConnGone`.
-//! - a `start` frame is released only after the game's `Create` record is committed.
+//! - a `start` frame is released only after the game's `Create` record is committed, and
+//!   `Notice::EndDurable` (which opens a rematch) only after the game's `End` is committed, once.
 //! - every journaled `Move` matches the live game at that instant (ply, move, stored clock).
 //! - stale handles reach nothing: exactly one `err gone` to the sender, no journal record, no
 //!   change of any game.
@@ -29,15 +30,21 @@
 //!   announcing its recoveries).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
 use arena_core::clock::ClockConfig;
 use arena_core::codec::{CreateRec, JournalRec, MoveRec, SnapshotRec, Status as CStatus};
 use arena_core::game::{self, Cmd, Color, Game};
-use arena_core::ids::GameId;
+use arena_core::ids::{GameId, GameIdGen};
+use arena_server::config::LobbySection;
+use arena_server::lobby::{
+    Cx, LiveSet, Lobby, LobbyMsg, LobbyStats, Out, Party, Rated, Who, notice_handler,
+};
 use arena_server::shard::{
     Action, ConnRef, CreateGame, Effects, GameHandle, Input, MoveIn, MoveSpec, Notice, PlayerInit,
     RecoverIn, ShardConfig, ShardCore, UciBuf,
 };
+use arena_server::wire::ErrCode;
 use serde_json::Value;
 
 struct Rng(u64);
@@ -166,6 +173,9 @@ struct Sim {
     journal: Vec<JournalRec>,
     committed: usize,
     gated: Vec<GatedFrame>,
+    /// `EndDurable` notices waiting for their `End` record: journal index and game id.
+    gated_notices: Vec<(usize, u64)>,
+    end_durable_seen: HashSet<u64>,
     ticks: HashSet<u64>,
     games: Vec<SimGame>,
     by_id: HashMap<u64, usize>,
@@ -263,6 +273,8 @@ impl Sim {
             journal: Vec::new(),
             committed: 0,
             gated: Vec::new(),
+            gated_notices: Vec::new(),
+            end_durable_seen: HashSet::new(),
             ticks: HashSet::new(),
             games: sim_games,
             by_id,
@@ -392,6 +404,18 @@ impl Sim {
         }
         for notice in &fx.notices {
             self.notice(notice);
+        }
+        for gated in &fx.gated_notices {
+            let Notice::EndDurable { game_id, .. } = &gated.notice else {
+                self.fail("only EndDurable is gated");
+            };
+            let index = self.base + usize::try_from(gated.mark).unwrap() - 1;
+            self.check(
+                matches!(self.journal.get(index), Some(JournalRec::End(e)) if e.game_id == *game_id),
+                &format!("EndDurable of game {game_id} is gated on the wrong record"),
+            );
+            self.gated_notices
+                .push((self.base + usize::try_from(gated.mark).unwrap(), *game_id));
         }
         if let Some(p) = fx.snapshot {
             self.check(p.failed.is_none(), "a snapshot pass failed");
@@ -564,6 +588,7 @@ impl Sim {
                 self.handles.remove(game_id);
             }
             Notice::Ended { .. } => {}
+            Notice::EndDurable { .. } => self.fail("EndDurable must travel gated"),
             Notice::CreateRefused { game_id, why } => {
                 self.fail(&format!("create of {game_id} refused: {why:?}"));
             }
@@ -646,6 +671,22 @@ impl Sim {
 
     fn release_gated(&mut self) {
         let committed = self.committed;
+        let mut released = Vec::new();
+        self.gated_notices.retain(|&(mark, gid)| {
+            let due = mark <= committed;
+            if due {
+                released.push(gid);
+            }
+            !due
+        });
+        for gid in released {
+            self.check(
+                self.end_durable(gid),
+                &format!("EndDurable of game {gid} released before its End is committed"),
+            );
+            let first = self.end_durable_seen.insert(gid);
+            self.check(first, &format!("EndDurable of game {gid} released twice"));
+        }
         let mut i = 0;
         while i < self.gated.len() {
             if self.gated[i].mark <= committed {
@@ -1461,6 +1502,7 @@ impl Sim {
         self.base = self.journal.len();
         self.queue.clear();
         self.gated.clear();
+        self.gated_notices.clear();
         self.ticks.clear();
         self.dead = self.conn_owner.keys().copied().collect();
         self.shard_gone.clear();
@@ -1963,4 +2005,235 @@ fn recovered_games_survive_a_rotation_and_a_second_crash() {
             assert_eq!(moves, &expected, "announce = {announce}, game {id}");
         }
     }
+}
+
+// ---- rematch and the journal ----------------------------------------------------------
+
+/// What the shard runner and the lobby task do around one shard core, with a journal whose
+/// commit the test controls: notices go through the real `notice_handler`, a `GatedNotice` waits
+/// for its mark, and the lobby's answers to rematch requests become `Input::CreateGame`.
+struct RematchWorld {
+    core: ShardCore,
+    journal: Vec<JournalRec>,
+    committed: usize,
+    held: Vec<(usize, Notice)>,
+    lobby: Lobby,
+    live: Arc<LiveSet>,
+    handler: arena_server::registry::NoticeHandler,
+    rx: tokio::sync::mpsc::Receiver<LobbyMsg>,
+    now_ms: u64,
+}
+
+impl RematchWorld {
+    fn new() -> Self {
+        let live = Arc::new(LiveSet::default());
+        let stats = Arc::new(LobbyStats::default());
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        let handler = notice_handler(
+            Arc::clone(&live),
+            tx,
+            Arc::clone(&stats),
+            Arc::new(|_| {}) as arena_server::registry::NoticeHandler,
+        );
+        let lobby = Lobby::new(
+            LobbySection::default(),
+            Arc::clone(&live),
+            Arc::new(Mutex::new(GameIdGen::new(7))),
+            stats,
+        );
+        Self {
+            core: ShardCore::new(ShardConfig::default()),
+            journal: Vec::new(),
+            committed: 0,
+            held: Vec::new(),
+            lobby,
+            live,
+            handler,
+            rx,
+            now_ms: 0,
+        }
+    }
+
+    fn cx(&self) -> Cx {
+        Cx {
+            now_ms: self.now_ms,
+            unix_ms: 1_800_000_000_000 + self.now_ms,
+            shedding: false,
+        }
+    }
+
+    fn step(&mut self, cs: u64, input: Input) {
+        let fx = self.core.step(cs, input);
+        self.journal.extend(fx.journal.iter().cloned());
+        for notice in &fx.notices {
+            (self.handler)(notice.clone());
+        }
+        // The mark counts records since the core started, which is the journal's length here.
+        for gated in fx.gated_notices {
+            self.held
+                .push((usize::try_from(gated.mark).unwrap(), gated.notice));
+        }
+        self.release();
+    }
+
+    /// Everything journaled so far becomes durable, and the runner passes the notices on.
+    fn commit(&mut self) {
+        self.committed = self.journal.len();
+        self.release();
+    }
+
+    fn release(&mut self) {
+        let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.held)
+            .into_iter()
+            .partition(|(mark, _)| *mark <= self.committed);
+        self.held = later;
+        for (_, notice) in due {
+            (self.handler)(notice);
+        }
+        while let Ok(msg) = self.rx.try_recv() {
+            let LobbyMsg::GameEnded(done) = msg else {
+                panic!("unexpected lobby message {msg:?}");
+            };
+            let cx = self.cx();
+            self.lobby.game_ended(&cx, done);
+        }
+    }
+
+    /// Games a restart would bring back: the committed prefix of the journal.
+    fn recovered(&self) -> Vec<u64> {
+        let tables = Tables {
+            tables: [self.journal[..self.committed].to_vec(), Vec::new()],
+            active: 0,
+        };
+        tables
+            .recoveries()
+            .iter()
+            .map(|r| r.snapshot.game_id())
+            .collect()
+    }
+
+    fn who(user: u64) -> Who {
+        Who {
+            conn: ConnRef {
+                idx: user as u32,
+                generation: 1,
+            },
+            user,
+            name: format!("u{user}").into(),
+            hint: 1500,
+        }
+    }
+
+    /// 10 offers a rematch of game `game`, 11 accepts; the created game goes to the shard.
+    fn rematch(&mut self, game: u64) -> Result<u64, ErrCode> {
+        let cx = self.cx();
+        let mut out = Vec::new();
+        self.lobby
+            .rematch_offer(&cx, &Self::who(10), game, &mut out)?;
+        let peek = self.lobby.gate_rematch_accept(&cx, &Self::who(11), game)?;
+        assert_eq!((peek.creator, peek.creator_hint), (10, 1500));
+        let rated = Rated {
+            rating: 1500,
+            provisional: false,
+        };
+        self.lobby
+            .rematch_accept(&cx, &Self::who(11), game, rated, rated, &mut out);
+        let new = out
+            .into_iter()
+            .find_map(|o| match o {
+                Out::Create(g) => Some(g),
+                Out::Frame { .. } => None,
+            })
+            .expect("a rematch game");
+        let id = new.header.game_id;
+        let player = |p: Party| PlayerInit {
+            name: p.name,
+            rating: p.rating,
+            conn: None,
+        };
+        self.step(
+            4_000,
+            Input::CreateGame(Box::new(CreateGame {
+                header: new.header,
+                white: player(new.white),
+                black: player(new.black),
+            })),
+        );
+        Ok(id)
+    }
+}
+
+fn first_game_input() -> Input {
+    let player = |name: &str| PlayerInit {
+        name: name.into(),
+        rating: 1500,
+        conn: None,
+    };
+    Input::CreateGame(Box::new(CreateGame {
+        header: CreateRec {
+            game_id: 1,
+            white: 10,
+            black: 11,
+            initial_cs: 18_000,
+            increment_cs: 0,
+            rated: false,
+            perf: 3,
+            start_ms: 0,
+            flags: 0,
+            source_id: 0,
+        },
+        white: player("w"),
+        black: player("b"),
+    }))
+}
+
+/// A rematch must never put its `Create` into the journal before the old game's `End`, or a
+/// crash between the two would recover two live games for one pair of players.
+#[test]
+fn a_rematch_cannot_outrun_the_end_of_the_game_it_repeats() {
+    // The End is journaled but not committed: the players are free (`Notice::Ended`) and
+    // nothing opens the rematch.
+    let mut w = RematchWorld::new();
+    assert!(w.live.try_begin(1, 10, 11));
+    w.step(0, first_game_input());
+    w.commit();
+    w.step(3_000, Input::Tick);
+    assert!(matches!(w.journal.last(), Some(JournalRec::End(_))));
+    assert_eq!(w.committed, w.journal.len() - 1, "the End is not durable");
+    assert!(!w.live.contains(10), "the result frees the players early");
+    assert_eq!(
+        w.lobby.rematch_count(),
+        0,
+        "no slot before the End is durable"
+    );
+    assert_eq!(w.rematch(1).err(), Some(ErrCode::NoRematch));
+    // The crash: the process restarts from the committed prefix. One live game for the pair,
+    // the one that was ended, and no rematch.
+    assert_eq!(w.recovered(), [1], "exactly the unfinished original");
+
+    // The End becomes durable: the slot opens, and the rematch's `Create` comes after the
+    // `End` in the journal. A crash right after it recovers the rematch only.
+    w.commit();
+    assert_eq!(w.lobby.rematch_count(), 1);
+    assert!(w.recovered().is_empty());
+    let id = w.rematch(1).expect("the rematch starts");
+    let end_at = w
+        .journal
+        .iter()
+        .position(|r| matches!(r, JournalRec::End(e) if e.game_id == 1))
+        .unwrap();
+    let create_at = w
+        .journal
+        .iter()
+        .position(|r| matches!(r, JournalRec::Create(c) if c.game_id == id))
+        .unwrap();
+    assert!(end_at < create_at, "End {end_at} before Create {create_at}");
+    w.commit();
+    assert_eq!(w.recovered(), [id], "one live game for the pair");
+    let Some(JournalRec::Create(c)) = w.journal.get(create_at) else {
+        unreachable!()
+    };
+    assert_eq!((c.white, c.black), (11, 10), "the colours swapped");
+    // The slot is used up: a second attempt is refused.
+    assert_eq!(w.rematch(1).err(), Some(ErrCode::NoRematch));
 }

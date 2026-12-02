@@ -5,7 +5,8 @@
 //! step every input; append the journal records to the shared swap buffer **once**; deliver
 //! frames to per-connection bounded queues with `try_send` (a full queue closes that connection
 //! and reports it gone to the shard); release frames gated on the journal when the writer's
-//! committed mark reaches them. The shard never waits for the writer or a socket.
+//! committed mark reaches them, and the same for the notices that must not outrun the journal
+//! (`GatedNotice`). The shard never waits for the writer or a socket.
 
 use std::collections::{HashSet, VecDeque};
 use std::future::Future;
@@ -21,10 +22,15 @@ use tokio::sync::{Notify, mpsc, watch};
 use tokio::time::Instant;
 
 use super::engine::ShardCore;
-use super::types::{ConnRef, Effects, Ended, Input, Metrics, Notice, SnapshotProgress};
+use super::types::{
+    ConnRef, Effects, Ended, GatedNotice, Input, LiveRow, Metrics, Notice, SnapshotProgress,
+};
 
 /// Inputs stepped per loop iteration (`recv_many` batch).
 pub const BATCH: usize = 256;
+
+/// The live listing is republished at most this often (centiseconds), and only after a change.
+pub const LIVE_EVERY_CS: u64 = 100;
 
 /// A buffer holding this many records wakes the writer before its 10 ms tick (D-17).
 pub const FLUSH_RECORDS: usize = 2048;
@@ -308,6 +314,8 @@ pub struct Shared {
     recoveries_pending: AtomicU32,
     rotation: Mutex<Option<SnapshotProgress>>,
     rotation_changed: Notify,
+    /// The shard's live games, sorted by id; replaced whole by the runner (see [`LIVE_EVERY_CS`]).
+    live: Mutex<Arc<[LiveRow]>>,
 }
 
 impl Shared {
@@ -340,6 +348,15 @@ impl Shared {
         let p = self.rotation()?;
         (p.wrapped && p.failed.is_none() && self.journal.committed() >= p.seq_mark)
             .then_some(p.pass)
+    }
+
+    /// The latest published live listing: a pointer clone, the lock is not held while reading.
+    pub fn live(&self) -> Arc<[LiveRow]> {
+        Arc::clone(&self.live.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    fn publish_live(&self, rows: Vec<LiveRow>) {
+        *self.live.lock().unwrap_or_else(PoisonError::into_inner) = rows.into();
     }
 
     /// Running totals of the shard's counters.
@@ -397,15 +414,24 @@ pub async fn run<C: MonoClock, S: ConnSink>(
     let mut inbox: Vec<Input> = Vec::with_capacity(BATCH);
     let mut fx = Effects::default();
     let mut gated: VecDeque<Gated> = VecDeque::new();
+    let mut gated_notices: VecDeque<GatedNotice> = VecDeque::new();
     let mut delivered = Delivered::default();
     let mut wake = core.step(clock.now_cs(), Input::Tick).next_wake;
     let mut closed = false;
+    // The live listing: when it was last published and whether anything changed since (a journal
+    // record, or the writer's committed mark moving, which lists a created game).
+    let mut live_at: Option<u64> = None;
+    let mut live_dirty = false;
+    let mut live_committed = 0;
+    // Records the last publication had to leave out because they were not committed yet: the
+    // commit wakes the loop even when no frame waits for it (a game without sockets).
+    let mut live_wait_mark = 0;
     loop {
         if inbox.is_empty() && !closed {
             tokio::select! {
                 n = rx.recv_many(&mut inbox, BATCH) => closed = n == 0,
                 () = clock.sleep_until(wake.unwrap_or(u64::MAX)), if wake.is_some() => {}
-                () = shared.journal.changed.notified(), if !gated.is_empty() => {}
+                () = shared.journal.changed.notified(), if !(gated.is_empty() && gated_notices.is_empty()) || live_committed < live_wait_mark => {}
             }
         }
         // Drain what is queued. The timers (`Tick`) are stepped only after the queue was seen
@@ -452,6 +478,7 @@ pub async fn run<C: MonoClock, S: ConnSink>(
             shared.rotation_changed.notify_waiters();
         }
 
+        live_dirty |= !fx.journal.is_empty();
         shared.journal.append(&mut fx.journal, &mut fx.ended);
         shared
             .totals
@@ -461,7 +488,13 @@ pub async fn run<C: MonoClock, S: ConnSink>(
         for notice in fx.notices.drain(..) {
             sink.notice(notice);
         }
+        gated_notices.extend(fx.gated_notices.drain(..));
         let committed = shared.journal.committed();
+        while gated_notices.front().is_some_and(|g| g.mark <= committed) {
+            if let Some(g) = gated_notices.pop_front() {
+                sink.notice(g.notice);
+            }
+        }
         let mut i = 0;
         while i < gated.len() {
             if gated[i].mark <= committed {
@@ -484,6 +517,17 @@ pub async fn run<C: MonoClock, S: ConnSink>(
             }
         }
         shared.move_latency.record(picked_up.elapsed(), moves);
+        live_dirty |= committed != live_committed;
+        if live_dirty {
+            let due = live_at.map_or(now, |at| at.saturating_add(LIVE_EVERY_CS));
+            if now >= due {
+                shared.publish_live(core.live_rows(committed));
+                (live_at, live_dirty, live_committed) = (Some(now), false, committed);
+                live_wait_mark = core.journal_seq();
+            } else {
+                wake = Some(wake.map_or(due, |w| w.min(due)));
+            }
+        }
         for conn in delivered.order.drain(..) {
             inbox.push(Input::ConnGone { conn });
         }

@@ -229,6 +229,18 @@ async fn http(
     key: Option<&str>,
     body: &str,
 ) -> (u16, String) {
+    let (status, _, body) = http_full(addr, method, path, key, body).await;
+    (status, body)
+}
+
+/// Like [`http`], and the response head too.
+async fn http_full(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    key: Option<&str>,
+    body: &str,
+) -> (u16, String, String) {
     let mut stream = TcpStream::connect(addr).await.unwrap();
     let auth = key
         .map(|k| format!("Authorization: Bearer {k}\r\n"))
@@ -246,7 +258,7 @@ async fn http(
     let text = String::from_utf8(raw).unwrap();
     let (head, body) = text.split_once("\r\n\r\n").expect("a complete response");
     let status = head.split(' ').nth(1).unwrap().parse().unwrap();
-    (status, body.to_owned())
+    (status, head.to_owned(), body.to_owned())
 }
 
 async fn get(addr: SocketAddr, path: &str) -> (u16, Value) {
@@ -659,4 +671,202 @@ async fn recovered_players_hold_their_game_in_the_lobby_after_a_crash() {
     );
     drop((alice, carol));
     second.running.shutdown().await;
+}
+
+/// Plays fool's mate in `gid` and waits for both `end` frames.
+async fn play_mate(white: &mut Client, black: &mut Client, gid: &str) {
+    for (ply, uci) in MATE.into_iter().enumerate() {
+        let mover = if ply % 2 == 0 {
+            &mut *white
+        } else {
+            &mut *black
+        };
+        mover.play(gid, uci).await;
+        white.recv_until("move").await;
+        black.recv_until("move").await;
+    }
+    white.recv_until("end").await;
+    black.recv_until("end").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_live_games_listing_follows_a_game_from_its_start_to_its_end() {
+    let world = World::new();
+    let dir = tempfile::tempdir().unwrap();
+    let rt = server_runtime();
+    let up = world.start(&rt, &db_path(&dir)).await;
+    let (running, admin) = (&up.running, up.admin);
+
+    let (status, _) = http(admin, "GET", "/api/v1/live/games", None, "").await;
+    assert_eq!(status, 401);
+    for (path, code) in [
+        ("limit=0", "bad-limit"),
+        ("limit=201", "bad-limit"),
+        ("limit=x", "bad-limit"),
+        ("after=zz", "bad-cursor"),
+        ("after=", "bad-cursor"),
+        ("max=1", "bad-query"),
+    ] {
+        let (status, body) = get(admin, &format!("/api/v1/live/games?{path}")).await;
+        assert_eq!((status, &body["code"]), (400, &json!(code)), "{path}");
+    }
+    let (status, body) = get(admin, "/api/v1/live/games").await;
+    assert_eq!(
+        (status, &body["games"], &body["next"]),
+        (200, &json!([]), &Value::Null)
+    );
+
+    let mut alice = world.login(running, 1001, "alice").await;
+    let mut bob = world.login(running, 1002, "bob").await;
+    let (gid, alice_white) = paired(&mut alice, &mut bob, 180, 0, true).await;
+    let listed = || async {
+        let deadline = tokio::time::Instant::now() + WAIT;
+        loop {
+            let (_, body) = get(admin, "/api/v1/live/games?limit=5").await;
+            let found = body["games"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|g| g["id"] == gid.as_str())
+                .cloned();
+            if let Some(game) = found {
+                return (Some(game), body);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return (None, body);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let (game, body) = listed().await;
+    let game = game.unwrap_or_else(|| panic!("the game is listed: {body}"));
+    let (w, b) = if alice_white {
+        ("1001", "1002")
+    } else {
+        ("1002", "1001")
+    };
+    assert_eq!(
+        (
+            game["w"].as_str(),
+            game["b"].as_str(),
+            game["init"].as_u64()
+        ),
+        (Some(w), Some(b), Some(18_000))
+    );
+    assert_eq!(
+        (&game["rated"], &game["ply"], &body["next"]),
+        (&json!(true), &json!(0), &Value::Null)
+    );
+    assert!(game["last_move_age_ms"].as_u64().is_some());
+    let (status, head, _) = http_full(admin, "GET", "/api/v1/live/games", Some(KEY), "").await;
+    assert_eq!(status, 200);
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("cache-control: max-age=1"),
+        "{head}"
+    );
+    let (_, one) = get(admin, "/api/v1/live/games?limit=1").await;
+    assert_eq!(one["next"], gid.as_str(), "a full page names its last id");
+    let (_, rest) = get(admin, &format!("/api/v1/live/games?after={gid}")).await;
+    assert_eq!(rest["games"], json!([]));
+
+    let (mut white, mut black) = if alice_white {
+        (alice, bob)
+    } else {
+        (bob, alice)
+    };
+    play_mate(&mut white, &mut black, &gid).await;
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let (_, body) = get(admin, "/api/v1/live/games").await;
+        if body["games"].as_array().unwrap().is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the game never left the listing"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rematch_swaps_the_colours_once_both_players_agree() {
+    let world = World::new();
+    let dir = tempfile::tempdir().unwrap();
+    let rt = server_runtime();
+    let up = world.start(&rt, &db_path(&dir)).await;
+    let running = &up.running;
+    let mut alice = world.login(running, 1001, "alice").await;
+    let mut bob = world.login(running, 1002, "bob").await;
+    let (gid, alice_white) = paired(&mut alice, &mut bob, 180, 0, true).await;
+    let (mut white, mut black) = if alice_white {
+        (alice, bob)
+    } else {
+        (bob, alice)
+    };
+
+    // Nothing to repeat while the game runs, or for a game nobody played.
+    for game in [gid.as_str(), "0000000z"] {
+        white
+            .send(json!({"t": "rematch-offer", "d": {"g": game}}))
+            .await;
+        assert_eq!(white.recv_until("err").await["d"]["c"], "no-rematch");
+    }
+    play_mate(&mut white, &mut black, &gid).await;
+
+    // The loser (black) offers; both are told; the winner declines once, then accepts a new offer.
+    black
+        .send(json!({"t": "rematch-offer", "d": {"g": gid}}))
+        .await;
+    for client in [&mut white, &mut black] {
+        let frame = client.recv_until("rematch").await;
+        assert_eq!(
+            (&frame["d"]["g"], &frame["d"]["by"], &frame["d"]["on"]),
+            (&json!(gid), &json!("b"), &json!(true))
+        );
+        assert!(frame["d"]["exp"].as_u64().is_some());
+    }
+    white
+        .send(json!({"t": "rematch-decline", "d": {"g": gid}}))
+        .await;
+    for client in [&mut white, &mut black] {
+        let frame = client.recv_until("rematch").await;
+        assert_eq!(
+            (&frame["d"]["on"], &frame["d"]["why"]),
+            (&json!(false), &json!("decline"))
+        );
+    }
+    black
+        .send(json!({"t": "rematch-offer", "d": {"g": gid}}))
+        .await;
+    assert_eq!(black.recv_until("err").await["d"]["c"], "cooldown");
+    white
+        .send(json!({"t": "rematch-offer", "d": {"g": gid}}))
+        .await;
+    for client in [&mut white, &mut black] {
+        let frame = client.recv_until("rematch").await;
+        assert_eq!(
+            (&frame["d"]["by"], &frame["d"]["on"]),
+            (&json!("w"), &json!(true))
+        );
+    }
+    black
+        .send(json!({"t": "rematch-accept", "d": {"g": gid}}))
+        .await;
+    let start_white = white.recv_until("start").await;
+    let start_black = black.recv_until("start").await;
+    assert_ne!(start_white["d"]["g"], gid.as_str());
+    assert_eq!(start_white["d"]["g"], start_black["d"]["g"]);
+    assert_eq!(
+        (&start_white["d"]["col"], &start_black["d"]["col"]),
+        (&json!("b"), &json!("w")),
+        "the colours are swapped"
+    );
+    assert!(running.live.contains(1001) && running.live.contains(1002));
+    // A second accept finds the slot used up.
+    black
+        .send(json!({"t": "rematch-accept", "d": {"g": gid}}))
+        .await;
+    assert_eq!(black.recv_until("err").await["d"]["c"], "no-rematch");
 }

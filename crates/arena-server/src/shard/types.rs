@@ -289,6 +289,25 @@ pub enum Notice {
         game_id: u64,
         handle: GameHandle,
     },
+    /// The game's `End` record is committed: its two players may rematch. Always travels as a
+    /// [`GatedNotice`] on the `End` record, never directly, so a rematch's `Create` can never
+    /// commit before this game's `End` (a crash would recover two live games for one pair).
+    EndDurable {
+        game_id: u64,
+        white: u64,
+        black: u64,
+        initial_cs: u32,
+        increment_cs: u32,
+        rated: bool,
+    },
+}
+
+/// A notice that waits for the journal like [`Frame::gate`] does: the runner passes it on once
+/// the shard's committed mark `>= mark`.
+#[derive(Clone, Debug)]
+pub struct GatedNotice {
+    pub mark: u64,
+    pub notice: Notice,
 }
 
 /// Everything the game-end transaction of the writer needs. It travels with the batch that
@@ -305,6 +324,21 @@ pub struct Ended {
     pub clk_cs: Vec<u32>,
     /// Rating hints given at creation, `[white, black]`; they seed brand-new users only.
     pub rating_hints: [i16; 2],
+}
+
+/// One live game as `GET /api/v1/live/games` lists it. A shard republishes its rows at most once
+/// a second (`Shared::live`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveRow {
+    pub id: u64,
+    pub white: u64,
+    pub black: u64,
+    pub initial_cs: u32,
+    pub increment_cs: u32,
+    pub rated: bool,
+    pub ply: u32,
+    /// Wall clock of the last move (of the creation while there is none), Unix ms.
+    pub last_move_unix_ms: u64,
 }
 
 /// Counter deltas of a step (or running totals when summed); u64 so totals never wrap.
@@ -361,6 +395,7 @@ pub struct Effects {
     pub journal: Vec<JournalRec>,
     pub ended: Vec<Ended>,
     pub notices: Vec<Notice>,
+    pub gated_notices: Vec<GatedNotice>,
     /// Absolute centisecond of the next timer, `None` when nothing is armed.
     pub next_wake: Option<u64>,
     pub metrics: Metrics,
@@ -395,6 +430,7 @@ impl Effects {
         self.journal.clear();
         self.ended.clear();
         self.notices.clear();
+        self.gated_notices.clear();
         self.metrics = Metrics::default();
         self.shutdown = false;
         self.snapshot = None;

@@ -1662,3 +1662,58 @@ fn fivefold_repetition_ends_the_game_and_threefold_can_be_claimed() {
     );
     assert_eq!(last.ended[0].status, Status::Repetition);
 }
+
+#[test]
+fn the_live_listing_holds_committed_unfinished_games_sorted_by_id() {
+    let mut core = ShardCore::new(ShardConfig {
+        wall_base_ms: 1_000,
+        ..ShardConfig::default()
+    });
+    let h5 = new_game(&mut core, 5, 18_000, 200);
+    assert_eq!(core.journal_seq(), 1);
+    // The Create of game 5 is record 1, the Create of game 3 record 2.
+    let fx = core.step(10, create_input(3, 6_000, 0));
+    assert!(fx.journal.len() == 1);
+    assert!(
+        core.live_rows(0).is_empty(),
+        "nothing is listed before its Create is committed"
+    );
+    let ids = |rows: &[LiveRow]| rows.iter().map(|r| r.id).collect::<Vec<_>>();
+    assert_eq!(ids(&core.live_rows(1)), [5], "game 3 is still uncommitted");
+    let rows = core.live_rows(2);
+    assert_eq!(ids(&rows), [3, 5], "sorted by id");
+    assert_eq!(
+        (
+            rows[1].white,
+            rows[1].black,
+            rows[1].initial_cs,
+            rows[1].increment_cs
+        ),
+        (WHITE_ID, BLACK_ID, 18_000, 200)
+    );
+    assert!(rows[1].rated);
+    assert_eq!((rows[0].ply, rows[0].last_move_unix_ms), (0, 1_000 + 100));
+    // A move updates ply and the time of the last move (the receive stamp).
+    core.step(40, mv(WC, h5, "e2e4", 40));
+    let rows = core.live_rows(3);
+    assert_eq!((rows[1].ply, rows[1].last_move_unix_ms), (1, 1_000 + 400));
+    // A finished game drops out at once, even before its End is committed.
+    core.step(45, mv(BC, h5, "e7e5", 45));
+    core.step(50, act(WC, h5, Action::Resign));
+    assert_eq!(ids(&core.live_rows(10)), [3]);
+}
+
+#[test]
+fn a_recovered_game_is_listed_without_a_create_mark() {
+    let mut core = ShardCore::new(ShardConfig::default());
+    core.step(
+        0,
+        Input::Recover(Box::new(RecoverIn {
+            snapshot: header_only_snapshot(9, 18_000, 0),
+            tail: Vec::new(),
+            white: player("w", None),
+            black: player("b", None),
+        })),
+    );
+    assert_eq!(core.live_rows(0).len(), 1);
+}

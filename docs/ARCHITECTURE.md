@@ -333,6 +333,19 @@ REST in section 6):
   start-up recovers it (`begin_recovered`, before the listener opens); `Notice::Ended` (new, sent
   by the shard when the result is decided) and the refusal notices remove it. It implements
   `LiveGames`, so shedding admits sockets of players, and `hello.g` names a player's live game.
+- **Rematch (D-50)** lives in the lobby (`lobby/state/rematch.rs`), not the shard. When the shard
+  journals a game's `End` it also emits `GatedNotice { mark, Notice::EndDurable }`; the runner
+  holds it in a queue beside the gated frames and passes it on only when the writer's committed
+  mark reaches `mark`, `notice_handler` forwards it as `LobbyMsg::GameEnded` with `try_send`
+  (a full queue loses the slot and counts `arena_lobby_rematch_lost_total`). A rematch's
+  `Create` is therefore journaled only after the old game's `End` is committed, and a `kill -9`
+  cannot recover two live games for one pair. The rematch itself is `make_game` with swapped colours, so
+  `LiveSet::try_begin` makes a double accept atomic.
+- **Live listing.** Each shard runner republishes `Arc<[LiveRow]>` (sorted by id) into
+  `Shared::live` at most once a second and only after a journal record or a committed-mark move;
+  `GET /api/v1/live/games` clones the shard pointers and merges them, no store read. A game is
+  listed once its `Create` mark is committed (`create_mark`), so a crash never forgets a listed
+  game.
 - **Not applied:** the same-network rule for rated pairing (the lobby has no addresses; the
   hashes are 0). Seeks, challenges and the rating cache are memory only.
 - **REST** (`rest.rs`) is merged into the admin router by `admin::app`.
@@ -444,7 +457,8 @@ validates the file and the key files and exits. Durations are in milliseconds (`
 | `lobby.queue`, `wave_ms`, `wave_at` | 4096, 2000, 20 | requests queued for the lobby (full: `err busy`), pairing wave period, a pool this large pairs at once |
 | `lobby.seek_ttl_ms`, `seeks_per_user`, `max_seeks` | 120000, 4, 50000 | a seek leaves its pools after this long; per-user and total seek caps |
 | `lobby.challenge_ttl_ms`, `challenges_per_user`, `max_challenges` | 1800000, 3, 10000 | friend link life and caps |
-| `lobby.rate_per_min`, `rating_timeout_ms` | 10, 250 | per-user seeks, challenges and accepts a minute; longest wait for a rating row |
+| `lobby.rate_per_min`, `rating_timeout_ms` | 10, 250 | per-user seeks, challenges, accepts, rematch offers and accepts a minute; longest wait for a rating row |
+| `lobby.rematch_window_ms`, `rematch_ttl_ms`, `max_rematches` | 120000, 60000, 20000 | how long after a game's `End` is durable it can be rematched; life of one offer (the window must be at least the offer life); slots of all users together |
 | `api.key_file` | unset | bearer key of the REST API (at least 32 characters); unset: no `/api/v1` |
 | `api.read_concurrency`, `rate_per_s`, `rate_burst` | 0 (= `store.readers`), 50, 100 | reads in flight, authenticated requests a second |
 | `log.level` | `info` | JSON logs on stdout |
@@ -510,6 +524,9 @@ oversight.
 15. **Moves acked during a store outage are memory-only** until the store is back (6.1).
 16. **A fatal store error restarts the process**, and the restart finds the same error: the
     unit's start limit (5 in 5 minutes) leaves it failed for the operator.
+17. **Rematch slots of revoked users are not dropped** (as seeks are not today): a revoked user
+    cannot connect to use theirs, and the slot ends with its window (120 s); the opponent may
+    still see the user's offer until then.
 
 ## 9. Operations
 
@@ -567,8 +584,8 @@ docs/                 ARCHITECTURE, DECISIONS, PROTOCOL, CAPACITY, RUNBOOK
 
 ## 12. Not in v1
 
-Arena tournaments before capacity is measured, variants, chess960, berserk, rematch, io_uring or
-thread-per-core, kTLS, persisted TLS ticket key, multiple boxes, binary protocol, spectator delay,
+Arena tournaments before capacity is measured, variants, chess960, berserk, rematch of anything
+but a finished 1-vs-1 game, io_uring or thread-per-core, kTLS, persisted TLS ticket key, multiple boxes, binary protocol, spectator delay,
 persisted chat, engine or anti-cheat, IP-bound tickets.
 
 ## 13. Top risks
@@ -578,3 +595,17 @@ persisted chat, engine or anti-cheat, IP-bound tickets.
 3. Bugs in clock, lag or restart refunds (prize integrity).
 4. Reconnect storm cascade: TLS, `full` snapshots, the portal issuing tickets.
 5. Trust in the portal signing key; single box is a single point of failure.
+6. **Known risk, not fixed:** `Notice::Ended` frees both players when the result is decided,
+   before the `End` record is committed (D-39). The old `End` is appended to its shard's buffer
+   before the notice fires, and the writer's `take_all` takes every shard buffer into one batch
+   committed in one transaction, so the new game's `Create` normally commits with or after it.
+   It can commit first in two cases: (a) `journal.max_batch_records` stops a pass before the old
+   game's shard, and the next pass restarts at shard 0 and takes the new `Create` from a lower
+   shard (a sustained backlog can starve the high shards); (b) isolate mode (a poison batch is
+   written item by item, in shard order, one transaction each) and `kill -9` in the middle. A
+   crash in that gap recovers **both** games as live: `begin_recovered` never refuses, both
+   shards rebuild and resume their clocks, and the `LiveSet` maps the user to the last one
+   registered, so the player holds two running games. Rematch (D-50) is safe because a slot opens
+   only on `EndDurable`, released after `commit(mark)`, which runs after the whole batch, the
+   isolate path included. Seeks, pairings and challenges keep the race. Fixing it means freeing
+   players on `EndDurable` instead (a wait of normally under 250 ms), which was not done here.

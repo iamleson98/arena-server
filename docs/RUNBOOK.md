@@ -265,7 +265,8 @@ followed by `DELETE` is the "kick".
 string in both places). The admin listener is plain HTTP and `/metrics` has no key: keep
 `listen.admin_addr` on loopback and, if the portal is on another box, put a TLS proxy of your own in
 front of `/api/v1/` only. Watch `arena_lobby_*` (`seeks`, `challenges`, `refused_total{code}`,
-`queue_full_total`, `create_failed_total`) for the lobby.
+`queue_full_total`, `create_failed_total`, `rematches`, `rematch_games_total`,
+`rematch_lost_total`) for the lobby.
 
 ## 11. Load test (`arena-bot`)
 

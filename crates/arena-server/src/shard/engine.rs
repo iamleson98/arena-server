@@ -50,9 +50,9 @@ use bytes::{Bytes, BytesMut};
 use slab::Slab;
 
 use super::types::{
-    Action, ConnRef, CreateGame, Effects, Ended, Frame, GameHandle, Input, MoveIn, MoveSpec,
-    Notice, PlayerInit, Recipients, RecoverIn, Refusal, ShardConfig, SnapshotProgress,
-    abandon_window_cs, first_move_window_cs,
+    Action, ConnRef, CreateGame, Effects, Ended, Frame, GameHandle, GatedNotice, Input, LiveRow,
+    MoveIn, MoveSpec, Notice, PlayerInit, Recipients, RecoverIn, Refusal, ShardConfig,
+    SnapshotProgress, abandon_window_cs, first_move_window_cs,
 };
 use crate::wire::{self, ErrCode, FullView, PlayerView};
 
@@ -160,6 +160,11 @@ struct GameEntry {
     last_move_v: u32,
     /// Journal mark of the `End` record: frames that reveal the result wait for it.
     end_gate: Option<u64>,
+    /// Journal mark of the `Create` record (`0` for a recovered game, whose `Create` is durable
+    /// already): the live listing shows a game only once the writer committed it.
+    create_mark: u64,
+    /// Shard time of the last move, of the creation while there is none.
+    last_move_cs: u64,
 }
 
 /// Mutable context of one step: where frames, journal records and counters go.
@@ -505,6 +510,7 @@ impl GameEntry {
                     }));
                     out.fx.metrics.moves += 1;
                     self.last_move_v = v;
+                    self.last_move_cs = stamp;
                     if self.has_audience() {
                         wire::write_move(
                             out.buf,
@@ -600,6 +606,17 @@ impl GameEntry {
         out.fx.metrics.games_ended += 1;
         out.fx.notices.push(Notice::Ended {
             game_id: self.header.game_id,
+        });
+        out.fx.gated_notices.push(GatedNotice {
+            mark,
+            notice: Notice::EndDurable {
+                game_id: self.header.game_id,
+                white: self.header.white,
+                black: self.header.black,
+                initial_cs: self.header.initial_cs,
+                increment_cs: self.header.increment_cs,
+                rated: self.header.rated,
+            },
         });
     }
 
@@ -840,6 +857,33 @@ impl ShardCore {
     /// Entries of the deadline heap including stale ones (for the compaction test).
     pub fn heap_len(&self) -> usize {
         self.heap.len()
+    }
+
+    /// The live listing of this shard, sorted by game id: games that are not finished and whose
+    /// `Create` record the writer has committed (`committed` is the shard's committed mark), so
+    /// a crash never forgets a game that was listed.
+    pub fn live_rows(&self, committed: u64) -> Vec<LiveRow> {
+        let mut rows: Vec<LiveRow> = self
+            .games
+            .iter()
+            .map(|(_, e)| e)
+            .filter(|e| !e.finished && e.create_mark <= committed)
+            .map(|e| LiveRow {
+                id: e.header.game_id,
+                white: e.header.white,
+                black: e.header.black,
+                initial_cs: e.header.initial_cs,
+                increment_cs: e.header.increment_cs,
+                rated: e.header.rated,
+                ply: e.game.ply(),
+                last_move_unix_ms: self
+                    .cfg
+                    .wall_base_ms
+                    .saturating_add(e.last_move_cs.saturating_mul(10)),
+            })
+            .collect();
+        rows.sort_unstable_by_key(|r| r.id);
+        rows
     }
 
     pub fn handle_of(&self, game_id: u64) -> Option<GameHandle> {
@@ -1161,6 +1205,8 @@ impl ShardCore {
             v_extra: 0,
             last_move_v: 0,
             end_gate: None,
+            create_mark: 0,
+            last_move_cs: now,
         })
     }
 
@@ -1189,7 +1235,7 @@ impl ShardCore {
         e.timers[T_FIRST] = now.saturating_add(first_move_window_cs(&config));
         let (key, handle) = self.insert(e);
         self.cur = Some(key);
-        let conns = {
+        let (conns, create_mark) = {
             let Self {
                 games,
                 buf,
@@ -1206,8 +1252,9 @@ impl ShardCore {
                     out.send_conn(conn, Some(mark));
                 }
             }
-            [e.players[0].conn, e.players[1].conn]
+            ([e.players[0].conn, e.players[1].conn], mark)
         };
+        self.games[key as usize].create_mark = create_mark;
         for conn in conns.into_iter().flatten() {
             self.index_add(conn, key);
             fx.notices.push(Notice::Bound {

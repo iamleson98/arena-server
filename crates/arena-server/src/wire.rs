@@ -89,6 +89,18 @@ pub enum ClientFrame {
     ChallengeAccept {
         token: [u8; 16],
     },
+    /// `rematch-offer`: offer the opponent of a finished game the same game again (accepts when
+    /// the opponent already offered).
+    RematchOffer {
+        game: GameId,
+    },
+    RematchAccept {
+        game: GameId,
+    },
+    /// `rematch-decline`: decline the opponent's offer, or withdraw one's own.
+    RematchDecline {
+        game: GameId,
+    },
     /// `p`: the heartbeat, answered with `n`.
     Ping,
     Ignored,
@@ -284,6 +296,15 @@ pub fn parse_client(text: &str) -> Result<ClientFrame, WireError> {
                 token: parse_token(d.token).ok_or(WireError::Malformed)?,
             })
         }
+        "rematch-offer" | "rematch-accept" | "rematch-decline" => {
+            let d: GameD = body(env.d)?;
+            let game = game_id(d.g)?;
+            Ok(match env.t {
+                "rematch-offer" => ClientFrame::RematchOffer { game },
+                "rematch-accept" => ClientFrame::RematchAccept { game },
+                _ => ClientFrame::RematchDecline { game },
+            })
+        }
         "p" => Ok(ClientFrame::Ping),
         _ => Ok(ClientFrame::Ignored),
     }
@@ -330,6 +351,9 @@ pub enum ErrCode {
     RateLimited,
     /// The challenge token is unknown, expired, used, or not for this user.
     NoSuchChallenge,
+    /// The rematch slot is unknown, expired, not this user's game, or its game's end is not
+    /// durable yet (or was lost in a restart).
+    NoRematch,
 }
 
 impl ErrCode {
@@ -360,6 +384,7 @@ impl ErrCode {
             ErrCode::BadTimeControl => "bad-time-control",
             ErrCode::RateLimited => "rate-limited",
             ErrCode::NoSuchChallenge => "no-such-challenge",
+            ErrCode::NoRematch => "no-rematch",
         }
     }
 
@@ -375,10 +400,10 @@ impl ErrCode {
             ErrCode::Paused => "clock is paused after a restart",
             ErrCode::TooEarly => "not possible before ply 2",
             ErrCode::OfferPending => "a draw offer of yours is pending",
-            ErrCode::NoOffer => "no draw offer from the opponent",
+            ErrCode::NoOffer => "no offer from the opponent",
             ErrCode::NotAbortable => "only before ply 2",
             ErrCode::NoClaim => "no draw is claimable",
-            ErrCode::Cooldown => "draw offer cooldown",
+            ErrCode::Cooldown => "offer cooldown",
             ErrCode::NotFlagged => "the opponent is not out of time",
             ErrCode::ClaimEarly => "the claim window has not passed",
             ErrCode::OpponentPresent => "the opponent is present",
@@ -390,6 +415,7 @@ impl ErrCode {
             ErrCode::BadTimeControl => "time control not allowed",
             ErrCode::RateLimited => "too many seeks or challenges",
             ErrCode::NoSuchChallenge => "no such challenge",
+            ErrCode::NoRematch => "no rematch is open for this game",
         }
     }
 }
@@ -639,6 +665,33 @@ pub fn write_seek_end(buf: &mut BytesMut, why: &str) {
     close(buf);
 }
 
+/// `rematch`: the offer of `by` for the finished game `gid` is open (`on`, with its expiry
+/// `exp_ms` in Unix ms) or over (`why`: `decline`, `cancel`, `expired` or `playing`).
+pub fn write_rematch(
+    buf: &mut BytesMut,
+    gid: &[u8; 8],
+    by: Color,
+    on: bool,
+    exp_ms: Option<u64>,
+    why: Option<&str>,
+) {
+    open(buf, "rematch");
+    put_gid(buf, gid);
+    buf.put_slice(b",\"by\":");
+    put_color(buf, by);
+    buf.put_slice(b",\"on\":");
+    put_bool(buf, on);
+    if let Some(exp) = exp_ms {
+        buf.put_slice(b",\"exp\":");
+        put_u64(buf, exp);
+    }
+    if let Some(why) = why {
+        buf.put_slice(b",\"why\":");
+        put_json_str(buf, why);
+    }
+    close(buf);
+}
+
 /// `challenge-created`: the link token (32 hex digits, secret) and its expiry in Unix ms.
 pub fn write_challenge_created(buf: &mut BytesMut, id: u64, token_hex: &str, exp_ms: u64) {
     open(buf, "challenge-created");
@@ -878,6 +931,57 @@ mod tests {
             parse_client(&resync),
             Ok(ClientFrame::Resync { game: gid, v: 9 })
         );
+    }
+
+    #[test]
+    fn rematch_frames_parse_and_the_server_frame_is_valid_json() {
+        let game = GameId::parse(ID).unwrap();
+        for (t, want) in [
+            ("rematch-offer", ClientFrame::RematchOffer { game }),
+            ("rematch-accept", ClientFrame::RematchAccept { game }),
+            ("rematch-decline", ClientFrame::RematchDecline { game }),
+        ] {
+            let text = format!(r#"{{"t":"{t}","d":{{"g":"{ID}"}}}}"#);
+            assert_eq!(parse_client(&text), Ok(want));
+            assert_eq!(
+                parse_client(&format!(r#"{{"t":"{t}"}}"#)),
+                Err(WireError::Malformed)
+            );
+            assert_eq!(
+                parse_client(&format!(r#"{{"t":"{t}","d":{{"g":"short"}}}}"#)),
+                Err(WireError::Malformed)
+            );
+        }
+        let mut buf = BytesMut::new();
+        write_rematch(&mut buf, b"0000000a", Color::Black, true, Some(5), None);
+        let v = json(&buf);
+        assert_eq!(
+            (v["t"].as_str(), v["d"]["g"].as_str(), v["d"]["by"].as_str()),
+            (Some("rematch"), Some(ID), Some("b"))
+        );
+        assert_eq!(
+            (v["d"]["on"].as_bool(), v["d"]["exp"].as_u64()),
+            (Some(true), Some(5))
+        );
+        assert!(v["d"].get("why").is_none());
+        buf.clear();
+        write_rematch(
+            &mut buf,
+            b"0000000a",
+            Color::White,
+            false,
+            None,
+            Some("decline"),
+        );
+        let v = json(&buf);
+        assert_eq!(
+            (v["d"]["on"].as_bool(), v["d"]["why"].as_str()),
+            (Some(false), Some("decline"))
+        );
+        assert!(v["d"].get("exp").is_none());
+        buf.clear();
+        write_err(&mut buf, None, ErrCode::NoRematch);
+        assert_eq!(json(&buf)["d"]["c"], "no-rematch");
     }
 
     #[test]

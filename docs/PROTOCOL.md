@@ -40,6 +40,7 @@ lobby (seeks, quick pairing, friend challenges). Chat is not in v1.
 | `seek-cancel` | none | Leave every pool. Always answered `seek-end` (`why: "cancel"`). |
 | `challenge` | `{"to"?:"<user>","t","i","rated"?,"col"?}` | A friend link (section 7). `to` is a canonical decimal user id: only that user may accept. Answered `challenge-created`, or `err`. |
 | `challenge-accept` | `{"token":"<32 lowercase hex>"}` | Take a link. Both players get `start`, or the acceptor gets `err`. |
+| `rematch-offer`, `rematch-accept`, `rematch-decline` | `{"g"}` | Rematch of a finished 1-vs-1 game between its two players (section 7). `rematch-offer` of a player whose opponent already offered accepts, as `draw-offer` does. `rematch-decline` declines the opponent's offer, or withdraws one's own. Any socket of the user may send them. |
 
 ## 3. Server to client
 
@@ -48,6 +49,7 @@ lobby (seeks, quick pairing, friend challenges). Chat is not in v1.
 | `start` | `{"g","col":"w"\|"b"}` | A game was created for you (by the lobby: a pairing or a challenge). Sent only after the game's `Create` journal record is committed (so a restart never forgets a game the player was told about), to the player's newest socket; a player without a socket gets no `start` but the game exists: the next `hello` names it. |
 | `seek-ok` | `{"id"}` | The seek is in its pool (a repeated `seek` of the same pool keeps its place and answers the same `id`). `id` is the seek's source id (per process; it ends up in the game's header as `src`). |
 | `seek-end` | `{"why":"cancel"\|"expired"}` | The seek left its pools without a game: you cancelled, or it waited `lobby.seek_ttl_ms` (120 s). Not sent when a game started (`start` is). |
+| `rematch` | `{"g","by":"w"\|"b","on":bool,"exp"?:<unix ms>,"why"?:"decline"\|"cancel"\|"expired"\|"playing"}` | The rematch offer of `by` (its colour in game `g`) is open (`on:true`, `exp` is its expiry) or over (`on:false`, `why`: the opponent declined, the offerer withdrew, it ran out, or one of the players started or sought another game). Sent to both players' newest socket. The success of an accept is the ordinary `start` of a new game. |
 | `challenge-created` | `{"id","token","exp"}` | `token` is 32 lowercase hex digits and **secret**: it is the link. `exp` is Unix ms. `id` is the source id of the game it will make. |
 | `full` | `{"g","v","rated","w":P,"b":P,"moves":"e2e4 e7e5","c":{"w","b","init","inc","run":"w"\|"b"\|null,"ts"},"st","res","off":"w"\|"b"\|null,"spec":<n>}` | `P = {"u":name,"r":rating,"on":bool}`. `c.w` and `c.b` are exact at `ts`; when `run` is set that side counts down from `ts`. `st` is `started` or the end status, `res` the PGN result token. |
 | `move` | `{"g","v","u","s","c":{"w","b"},"ts"}` | Broadcast to players and spectators; it is also the mover's ack. `c` is the stored clock **after** the move (compensation and increment applied). |
@@ -66,7 +68,10 @@ Error codes: `gone` (unknown, finished-and-evicted or reused game handle), `notp
 away; resubscribe), `displaced` (another socket of the user took over: this one now only
 watches), `busy` (the server drains or sheds load, or a lobby cap or queue is full; retry later),
 `capacity` (a game's spectator cap, or the socket's 16 subscriptions). Lobby codes (section 7):
-`already-playing`, `bad-time-control`, `rate-limited`, `no-such-challenge`.
+`already-playing`, `bad-time-control`, `rate-limited`, `no-such-challenge`, `no-rematch` (no open
+slot for that game: unknown, past its window, not the user's game, its end not yet durable, or
+forgotten by a restart); a rematch also answers `nooffer` (accept or decline without an offer of
+the opponent), `cooldown` (offered again after a decline) and `busy` (shedding).
 
 Size: the largest frame the server sends is a `full` of an 18,000-ply game, about 90 KB (the
 move list is capped at that many plies). The connection layer's outbound write cap must be at
@@ -254,6 +259,7 @@ not expose `/metrics` through it.
 | `GET /api/v1/users/{user}/rating/{perf}` | `{"user","perf","perf_name","rating","rd","provisional","games","last_ms"}`; `perf` is a name (`ultrabullet`, `bullet`, `blitz`, `rapid`, `classical`) or its code (1 to 5). `404` for a user without a rating row in that perf. |
 | `GET /api/v1/feed?after_seq=&limit=` | `{"games":[<summary>],"next_seq":n}`: games in the order their archive transaction committed (`seq`), after `after_seq` (default 0). Continue with `next_seq` (the last `seq`, or `after_seq` when the page is empty). Not game ids: they are ordered by creation and a long game would be missed. |
 | `GET /api/v1/live` | Counts only: `{"games","sockets","seeks","pools","challenges","shedding","ready"}`. |
+| `GET /api/v1/live/games?limit=&after=` | Games in progress: `{"games":[{"id","w","b","init","inc","rated","ply","last_move_age_ms"}],"next":"<id>"\|null}` by ascending game id (creation order); `limit` is `1..=200` (default 50, else `bad-limit`); `after` is the `next` of the previous page (`bad-cursor`); `next` is the last id of a full page. Served from the shards' own snapshots, never from the store (no read slot is taken): each shard republishes at most once a second and only after a change, so a row is up to about a second old (`Cache-Control: max-age=1`). A game is listed only once its `Create` is committed and drops out as soon as its result is decided. Ids are ordered by creation second only, and each shard republishes on its own 1 s schedule, so a paging walk can miss games started in its last ~2 s; restart from the beginning to refresh. |
 | `POST /api/v1/revoke` | Body `{"user":"<id>","until_ms":<unix ms in the future>}`. Denies the user's tickets and resume tokens (4403) until then and closes their live sockets with 4403: `{"user","until_ms","closed"}`. |
 | `DELETE /api/v1/revoke/{user}` | Lifts it: `{"user","cleared"}`. |
 
@@ -271,7 +277,7 @@ before the listener opens, so a recovered player is still "playing").
   The rating category is chosen by `t + 40 * i`: under 30 s `ultrabullet` (1), under 180 s
   `bullet` (2), under 480 s `blitz` (3), under 1500 s `rapid` (4), else `classical` (5).
 - **One live game per user.** A user in a game gets `err already-playing` for `seek`,
-  `challenge` and `challenge-accept` (and for accepting a link whose creator is playing). A new
+  `challenge`, `challenge-accept` and the rematch frames (and for accepting a link whose creator is playing). A new
   game cancels the user's seeks. The user is free again as soon as the result is decided (before
   the `end` frame is released).
 - **Limits.** 10 seeks, challenges and accepts per user per minute (`lobby.rate_per_min`; over:
@@ -301,6 +307,21 @@ before the listener opens, so a recovered player is still "playing").
   take their own link. With `to` only that user can accept; a `to` equal to the creator is
   ignored. `col` is the creator's colour (`r` = coin flip). The portal delivers the link; the
   server does not notify `to`. Rated challenges are allowed.
+- **Rematch (D-50).** Strictly 1 against 1: the two players of a finished game may play it again
+  with the colours swapped, the same time control and rated flag. The slot opens only when the
+  shard reports that the game's `End` record is **committed** (`Notice::EndDurable`), so the
+  rematch's `Create` can never commit before the old game's `End`; until then every rematch frame
+  is `err no-rematch`. The slot lives `lobby.rematch_window_ms` (120 s) from that moment, an
+  offer `lobby.rematch_ttl_ms` (60 s), and at most `lobby.max_rematches` (20,000) slots exist
+  (a user keeps only the slot of their latest game; a slot that cannot be opened is simply
+  missing). `rematch-offer` stores the offer and tells both players (`rematch on:true`);
+  an offer while the opponent's is open, or `rematch-accept`, creates the game (`start` to both;
+  a second accept, from another socket too, is `no-rematch`). A decline ends the offer and the
+  decliner's opponent may not offer this game again (`cooldown`); declining one's own offer
+  withdraws it (`why: "cancel"`). An open offer is cancelled (`why: "playing"`) when either
+  player gets a game, a seek or a challenge. A player in a live game gets `already-playing`.
+  Offers and accepts spend `lobby.rate_per_min`; declines are free. Slots are memory only: a
+  restart forgets them, which is safe because no game exists until its `Create` commits.
 - **Not in v1.** No lobby listing or diff subscription. A portal that wants to show open seeks
-  uses `GET /api/v1/live` (counts only). No rematch, no arena tournaments, no `kick` route (revoke
-  for a short time and lift it).
+  uses `GET /api/v1/live` (counts only). No arena tournaments, no `kick` route (revoke for a
+  short time and lift it).
