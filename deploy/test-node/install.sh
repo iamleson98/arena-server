@@ -8,15 +8,19 @@
 #   - creates the system user `arena-test` (no login, no home) and the directories
 #     /opt/arena-test, /etc/arena-test (0750 root:arena-test), /var/lib/arena-test (0700);
 #   - installs the binary, the generated configuration (paths rewritten, listen addresses set to
-#     0.0.0.0:8443 and 127.0.0.1:9090) and the capped unit deploy/test-node/arena-test.service;
+#     0.0.0.0:8443 and, for the plain-HTTP admin listener, 127.0.0.1:9090 or --admin-addr) and
+#     the capped unit deploy/test-node/arena-test.service;
+#   - --admin-addr 0.0.0.0:9090 lets a remote load generator reach /readyz, /metrics and the REST
+#     API: only together with a firewall rule that admits the generator's address alone;
 #   - does NOT start it, enable it at boot or touch the firewall, k3s or any other service.
 # Remove everything with deploy/test-node/uninstall.sh.
 set -euo pipefail
 
-host="" key="" binary="" cfg=""
+host="" key="" binary="" cfg="" admin="127.0.0.1:9090"
 while [ $# -gt 0 ]; do
   case "$1" in
     --host) host=$2; shift 2 ;;
+    --admin-addr) admin=$2; shift 2 ;;
     --ssh-key) key=$2; shift 2 ;;
     --binary) binary=$2; shift 2 ;;
     --config-dir) cfg=$2; shift 2 ;;
@@ -35,7 +39,7 @@ trap 'rm -rf "$stage"' EXIT
 sed -e "s#$(cd "$cfg" && pwd)/data#/var/lib/arena-test#g" \
     -e "s#$(cd "$cfg" && pwd)#/etc/arena-test#g" \
     -e 's#^ws_addr = .*#ws_addr = "0.0.0.0:8443"#' \
-    -e 's#^admin_addr = .*#admin_addr = "127.0.0.1:9090"#' \
+    -e "s#^admin_addr = .*#admin_addr = \"$admin\"#" \
     "$cfg/arena.toml" > "$stage/arena.toml"
 if grep -q "$cfg" "$stage/arena.toml"; then echo "a local path is left in the config" >&2; exit 1; fi
 

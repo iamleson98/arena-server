@@ -377,6 +377,66 @@ a queued frame pinned a whole 16 KiB block, so a slow socket holding about 128 f
 about 2 MiB (arithmetic, not measured). Not measured: the cost of the allocator calls under real
 load (jemalloc, 6 cores), which a soak at the D-20 goal size would show.
 
+## Remote load test on a capped VPS (2026-12-02)
+
+**Setup.** Server: release build from CI (`release-linux-x86_64`), unit
+`deploy/test-node/arena-test.service` on a shared OVH VPS in London (4 vCPU, 7.7 GB RAM, Ubuntu,
+other tenants running), capped by systemd at `CPUQuota=200%`, `MemoryHigh=2800M`,
+`MemoryMax=3G`, no swap; 16 shards. The config from `arena-bot gen-config` lifts the per-IP,
+new-connection and lobby rate limits, so **abuse limits were not exercised**. Load: `arena-bot run
+games --attach` on a separate OVH UK1 `d2-8` (4 vCPU, 8 GB) in the same region, ws ping p50
+0.4-0.6 ms. Bots seek through the lobby (pairs of users ask for the same time control, so the
+pairing pools stay tiny), 70 % rated, think time median 1.5-2 s, at most 100 plies. Server side
+sampled every 10 s from `/proc`, the cgroup and `/metrics`. Every run ends with the ledger
+verifier (checks a to h).
+
+### Ladder (build 30886c5, `--think-median-ms 1500`, 2000 for the last step)
+
+| live games / sockets | games played | server RSS peak | server CPU (avg) | move round trip p50 / p99 / max | verify |
+|---|---|---|---|---|---|
+| 1,000 / 2,000 | 2,218 | 62 MB | 0.15 core | 0.6 / 2.0 / 517 ms | 0 violations |
+| 2,000 / 4,000 | 4,663 | 108 MB | 0.31 core | 0.6 / 5.1 / 855 ms | 0 violations |
+| 3,000 / 6,000 | 7,259 | 152 MB | 0.32 core | 0.6 / 98 / 1,856 ms | 0 violations |
+| 5,000 / 10,000 | 13,598 | 238 MB | 0.45 core | 0.6 / 3.1 / 38 ms | 0 violations |
+
+At 5,000 games: 1,277 acknowledged moves/s, journal age max 14 ms, commit p99 2 ms, cgroup CPU
+throttling 0, no connect failure. The 98 ms p99 of the 3,000 step was a short burst that did not
+recur at 5,000; not explained. The ceiling was not found: 5,000 games used about a quarter of the
+two-core cap. Bandwidth, one 20 s window at about 4,950 games (bot host NIC counters, TLS
+included): 10.9 Mbit/s server to bots, 8.1 Mbit/s bots to server, about 2 KB/s per game.
+
+### Soak (build 30886c5, 2.1 h)
+
+`--games 3000 --duration-s 7200 --think-median-ms 2000 --reconnect-prob 0.05`: 162,489 games,
+8.7 million acknowledged moves, 466,414 connects (460,414 reconnects), 0 connect failures, move round
+trip p50 0.5 ms, p99 2.0 ms, max 3.3 s (one outlier, not explained), journal age max 37 ms,
+0 violations. After a 20 % warm-up: RSS 160 → 166 MB (slope -0.45 MB/h), fds flat at about
+5,975, threads flat at 10, throttling 0. The cgroup memory grew 248 → 297 MB; at the end it was
+62 MB anonymous and 88 MB file cache while the database grew 14.6 → 81 MB, so the growth is page
+cache. No leak trend in memory, fds or threads. Not explained: after the run, with 0 games live,
+RSS was 351 MB of which 291 MB file-backed (`RssFile`) and 60 MB anonymous; it appeared while the
+verifier read the archive back, and it is larger than the 85 MB database file.
+
+### Crash and restart (builds ccc5ceb / 0a03870 bot, then 0a31533)
+
+| run | live games at the signal | back ready | recovered | games verified | violations |
+|---|---|---|---|---|---|
+| SIGKILL (verifier 0a03870) | about 2,000 | 3 s | 1,981 | 6,003 | 0 |
+| SIGTERM (build 0a31533, D-51 freeze) | about 2,000 | 6 s | 1,977 | 6,024 | 0, no unfinished player |
+
+"Back ready" counts from the signal and includes `RestartSec=2`; recovery itself (journal read
+to accepting connections) took 0.3-0.4 s for about 2,000 live games. The kill is sent over ssh, and
+the real death was 2.9 s after the time read on the bot host: the verifier bounds it by the first
+burst of server-initiated closes (`arena-bot verify` prints both). Earlier runs on build ccc5ceb
+found 5 `clock-mismatch` (moves acknowledged between the recorded time and the real death, lost
+and replayed) and, on SIGTERM, one game drawn during the drain whose `end` never reached its
+players; both led to fixes (bot 0a03870, D-51). The archive answer of D-51 saw 0 requests on the
+node (nothing ended unseen); it is covered by `tests/store_server.rs` only.
+
+Not measured here: abuse limits, large audiences (spectators), many players with mixed ratings
+waiting in the lobby, REST reads under load, the backup at a season's database size, a box
+without other tenants.
+
 ## To measure on the VPS (not measured; nothing here is a claim)
 
 Record each with the command, box, date and numbers.
