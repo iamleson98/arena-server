@@ -165,6 +165,9 @@ struct GameEntry {
     create_mark: u64,
     /// Shard time of the last move, of the creation while there is none.
     last_move_cs: u64,
+    /// The shard drains: no deadline of this game fires (only the eviction of a finished one)
+    /// and a paused clock stays paused. The game is whatever the journal holds.
+    frozen: bool,
 }
 
 /// Mutable context of one step: where frames, journal records and counters go.
@@ -307,6 +310,9 @@ impl GameEntry {
     }
 
     fn min_timer(&self) -> u64 {
+        if self.frozen {
+            return self.timers[T_EVICT];
+        }
         self.timers.iter().copied().min().unwrap_or(NONE)
     }
 
@@ -440,7 +446,7 @@ impl GameEntry {
 
     /// Resumes a paused (recovered) clock; returns whether it started running.
     fn resume_clock(&mut self, out: &mut Out<'_>, now: u64) {
-        if self.finished || self.clock.running().is_some() || self.game.ply() < 2 {
+        if self.finished || self.frozen || self.clock.running().is_some() || self.game.ply() < 2 {
             return;
         }
         self.clock.resume(now);
@@ -719,7 +725,7 @@ impl GameEntry {
         if self.timers[T_EVICT] <= now {
             return true;
         }
-        if self.finished {
+        if self.finished || self.frozen {
             return false;
         }
         if self.timers[T_FLAG] <= now {
@@ -892,6 +898,7 @@ impl ShardCore {
             shard: self.cfg.shard,
             key,
             generation: self.games.get(key as usize)?.generation,
+            game_id,
         })
     }
 
@@ -955,10 +962,10 @@ impl ShardCore {
             Input::ExpectRecoveries { count } => {
                 self.recoveries_pending = self.recoveries_pending.saturating_add(count);
             }
-            Input::Drain { after_ms } => self.drain(after_ms, fx),
+            Input::Drain { after_ms } => self.drain(now, after_ms, fx),
             Input::Shutdown => {
                 if !self.draining {
-                    self.drain(0, fx);
+                    self.drain(now, 0, fx);
                 }
                 // Not deferred by pending recoveries: this is the last chance to journal every
                 // live game, and an unrecovered one is still in the tables read at start.
@@ -991,9 +998,16 @@ impl ShardCore {
         out.err(conn, gid, code);
     }
 
-    fn stale(&mut self, conn: ConnRef, fx: &mut Effects) {
+    /// `err gone` for a game this shard no longer holds, carrying its id so a client that has
+    /// no other way to learn the outcome stops waiting (a handle always names its game).
+    fn gone(&mut self, conn: ConnRef, game_id: u64, fx: &mut Effects) {
         fx.metrics.stale_handles += 1;
-        self.err_to(conn, None, ErrCode::Gone, fx);
+        let gid = GameId::new(game_id).map(GameId::encode);
+        self.err_to(conn, gid.as_ref(), ErrCode::Gone, fx);
+    }
+
+    fn stale(&mut self, conn: ConnRef, handle: GameHandle, fx: &mut Effects) {
+        self.gone(conn, handle.game_id, fx);
     }
 
     fn resolve_player(
@@ -1003,7 +1017,7 @@ impl ShardCore {
         fx: &mut Effects,
     ) -> Option<(u32, Color)> {
         let Some(key) = self.find(handle) else {
-            self.stale(conn, fx);
+            self.stale(conn, handle, fx);
             return None;
         };
         self.cur = Some(key);
@@ -1139,6 +1153,7 @@ impl ShardCore {
                 shard: self.cfg.shard,
                 key,
                 generation: e.generation,
+                game_id: e.header.game_id,
             },
         });
     }
@@ -1172,6 +1187,7 @@ impl ShardCore {
                 shard: self.cfg.shard,
                 key,
                 generation,
+                game_id: id,
             },
         )
     }
@@ -1207,6 +1223,7 @@ impl ShardCore {
             end_gate: None,
             create_mark: 0,
             last_move_cs: now,
+            frozen: false,
         })
     }
 
@@ -1420,7 +1437,22 @@ impl ShardCore {
 
     // ---- commands --------------------------------------------------------------------
 
+    /// `err busy` for a game command while the shard drains. No result may be created then:
+    /// its `end` frame could not be delivered before the sockets close.
+    fn busy(&mut self, conn: ConnRef, handle: GameHandle, fx: &mut Effects) {
+        let Some(key) = self.find(handle) else {
+            self.stale(conn, handle, fx);
+            return;
+        };
+        let gid = self.games[key as usize].gid;
+        self.err_to(conn, Some(&gid), ErrCode::Busy, fx);
+    }
+
     fn on_move(&mut self, now: u64, m: MoveIn, fx: &mut Effects) {
+        if self.draining {
+            self.busy(m.conn, m.game, fx);
+            return;
+        }
         let Some((key, color)) = self.resolve_player(m.conn, m.game, fx) else {
             return;
         };
@@ -1463,7 +1495,7 @@ impl ShardCore {
         action: Action,
         fx: &mut Effects,
     ) {
-        if action == Action::Flag {
+        if action == Action::Flag && !self.draining {
             self.flag_claims.push((conn, game));
             return;
         }
@@ -1487,6 +1519,10 @@ impl ShardCore {
         action: Action,
         fx: &mut Effects,
     ) {
+        if self.draining {
+            self.busy(conn, game, fx);
+            return;
+        }
         let Some((key, color)) = self.resolve_player(conn, game, fx) else {
             return;
         };
@@ -1517,8 +1553,12 @@ impl ShardCore {
         fx: &mut Effects,
     ) {
         let Some(&key) = self.by_id.get(&game_id) else {
-            fx.metrics.stale_handles += 1;
-            self.err_to(conn, None, ErrCode::Gone, fx);
+            if self.cfg.sub_miss_notice {
+                fx.metrics.stale_handles += 1;
+                fx.notices.push(Notice::SubMiss { conn, game_id });
+            } else {
+                self.gone(conn, game_id, fx);
+            }
             return;
         };
         self.cur = Some(key);
@@ -1585,6 +1625,7 @@ impl ShardCore {
                     shard: self.cfg.shard,
                     key,
                     generation: self.games[key as usize].generation,
+                    game_id,
                 },
             });
         }
@@ -1622,7 +1663,7 @@ impl ShardCore {
 
     fn resync(&mut self, now: u64, conn: ConnRef, game: GameHandle, v: u32, fx: &mut Effects) {
         let Some(key) = self.find(game) else {
-            self.stale(conn, fx);
+            self.stale(conn, game, fx);
             return;
         };
         self.cur = Some(key);
@@ -1643,8 +1684,9 @@ impl ShardCore {
             let gid = e.gid;
             out.err(conn, Some(&gid), ErrCode::Away);
         } else {
+            let gid = e.gid;
             out.fx.metrics.stale_handles += 1;
-            out.err(conn, None, ErrCode::Gone);
+            out.err(conn, Some(&gid), ErrCode::Gone);
         }
     }
 
@@ -1720,8 +1762,56 @@ impl ShardCore {
 
     // ---- shutdown, snapshots, panics -------------------------------------------------
 
-    fn drain(&mut self, after_ms: u32, fx: &mut Effects) {
+    /// Ends, as the flag timer would, every running game whose clock has already run out at
+    /// `now`, and answers the flag claims that were queued: a result that is due is created
+    /// before the freeze, so a player whose time was up never gets it back after the restart.
+    /// (A move of the loser stamped before the deadline but still in flight loses the race to
+    /// the drain; the flag slack, 5 cs, bounds that window.)
+    fn settle_flags(&mut self, now: u64, fx: &mut Effects) {
+        self.process_flag_claims(now, fx);
+        for key in 0..self.games.capacity() {
+            if !self
+                .games
+                .get(key)
+                .is_some_and(|e| !e.finished && e.clock.is_flagged(now))
+            {
+                continue;
+            }
+            self.cur = Some(to_key(key));
+            {
+                let Self {
+                    games,
+                    buf,
+                    seq,
+                    cfg,
+                    ..
+                } = self;
+                let e = &mut games[key];
+                if let Some(loser) = e.clock.flag(now) {
+                    fx.metrics.flags += 1;
+                    if let Ok((events, prev)) = e.apply(Cmd::Flag { loser }) {
+                        let mut out = Out { buf, fx, seq, cfg };
+                        e.publish(&mut out, now, now, events, prev);
+                    }
+                }
+            }
+            self.rearm(to_key(key));
+        }
+        self.cur = None;
+    }
+
+    fn drain(&mut self, now: u64, after_ms: u32, fx: &mut Effects) {
+        self.settle_flags(now, fx);
         self.draining = true;
+        // Freeze: a deadline that fired now would create a result (`flag`, `noStart`) whose
+        // `end` frame the closing sockets cannot carry. Recovery restores every clock to the
+        // last journaled move, so nothing the players did is lost.
+        for key in 0..self.games.capacity() {
+            if let Some(e) = self.games.get_mut(key) {
+                e.frozen = true;
+                self.rearm(to_key(key));
+            }
+        }
         let Self {
             games,
             buf,

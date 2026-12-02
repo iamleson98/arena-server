@@ -89,7 +89,9 @@ and chat are `Option<Box<..>>`, allocated on first use.
   (offers are not journaled): the server answers every reconnect with `full` and clients adopt the
   server's `v`.
 - A finished game stays in the slab 60 s (late `full`, spectators), then the slot is freed;
-  `gen` stops stale handles reaching a reused slot.
+  `gen` stops stale handles reaching a reused slot. A handle carries its game id, so a command
+  for an evicted game is answered `err gone` with `g`. A `sub` for a game the shard does not
+  hold emits `Notice::SubMiss`; the archive answer task (below, D-51) replies from the store.
 - Spectators are a lazy list per game (cap `max_spectators`, default 200). Fan-out is per
   recipient on the shard loop: the event is encoded once, every recipient gets a clone of the
   same `Bytes` through a recipient span, and a full socket queue closes that socket with a
@@ -284,9 +286,10 @@ Code: `driver.rs` (loop, error policy, shedder), `rotate.rs` (rotation passes), 
   `unready`. The admin listener answers after that: until then a probe gets no answer.
   Recovered players reconnect through the normal ticket or resume path; a game paused by the
   restart rule resumes when the side to move returns or after 30 s.
-- **Shutdown** (`Running::shutdown`, SIGTERM): `Server::shutdown` (draining, `reconnect`,
-  shards snapshot and stop) while the driver keeps writing and a backup in progress is
-  cancelled concurrently (never awaited), then the driver's final flush (retried up to
+- **Shutdown** (`Running::shutdown`, SIGTERM): the lobby stops, then `Server::shutdown`
+  (draining, `reconnect`, shards freeze their games, snapshot and stop) while the driver keeps
+  writing the snapshots and a backup in progress is cancelled concurrently (never awaited); the
+  archive answer task stops once the sockets are closed; then the driver's final flush (retried up to
   `journal.final_flush_timeout_ms`, checked between attempts: a call that never returns is
   ended by systemd's stop timeout), then a TRUNCATE checkpoint over a fresh connection, then
   exit 0. The flush reports as lost every record or ended game it could not write and every
@@ -405,7 +408,39 @@ REST in section 6):
 - **Drain.** `Server::shutdown`: stop accepting, `readyz` false, per-socket jittered `reconnect`
   (150 ms per 1000 sockets, 0.5 to 15 s), `Input::Drain` to the shards, 2 s grace, close the rest
   with 1012, wait for every `ConnGone`, `Input::Shutdown` to the shards; the caller then flushes
-  the journal buffers it gets back.
+  the journal buffers it gets back. **Games are frozen from `Input::Drain` on (D-51):** the step
+  first settles what is due (`settle_flags`: queued flag claims are answered and every running
+  clock already out of time at the step's `now` ends `outoftime`, as the flag timer would, so a
+  player whose time was up cannot get it back from the restart); then the shard answers every
+  game command (`move`, `resign`, `abort`, `draw-*`, `claim-*`, `flag`) with `err busy`
+  carrying `g` and fires no flag, first-move or abandon deadline (a paused recovered clock stays
+  paused). No new result is created during the drain: an `end` frame is gated on its journal
+  commit, which the 2 s grace does not wait for, so a result decided then could be lost to
+  the client. A result decided just before the freeze (a command stepped before `Input::Drain`,
+  or a settled flag) reaches its players by the gated `end` if the commit lands before the
+  sockets close, otherwise by the archive answer after the restart. Nothing else is lost:
+  recovery restores every clock to the last journaled move, so the drain is never charged to a
+  player. Subscribing, leaving and `resync` still work.
+- **Archive answer (D-51, `archive_answer.rs`).** A `sub` for a game no shard holds (evicted 60 s
+  after its end, or ended across a restart) makes the shard emit `Notice::SubMiss { conn,
+  game_id }` and send nothing (`ShardConfig::sub_miss_notice`, set with the store; the in-memory
+  journal answers `err gone` at once). The notice handler queues it (`archive_answer.queue`, 4096;
+  full: `err busy` with `g`, and the same for a second lookup of a socket that has one in
+  flight). One task takes `archive_answer.permits` (2) of the `store.readers` (4) reader
+  connections, reads `Reader::game_result` (status, outcome, plies, each side's last clock; no
+  moves, no rating) and sends `end` with `"arch":true` and `v = plies + 1` (clients ignore that
+  `v`), or `err gone` with `g` when the game is not archived; a failed or slow (2 s) lookup is
+  `err busy`. Every answer frees the socket's subscription slot for that game
+  (`ConnShared::release_sub`), so stale lookups never use up its 16. The permits are a
+  semaphore, not reserved connections: REST's default `api.read_concurrency` is
+  `store.readers` minus the permits (at least 1; with an API key the config requires
+  `permits < store.readers`), so stale `sub`s alone cannot take every connection, but an
+  explicit `api.read_concurrency`, the lobby's rating reads (250 ms timeout) and a backup share
+  the same pool. Any authenticated user may ask: the feed lists every archived game, friend
+  games included, and the archive answer reveals no more (status, result, plies, clocks); the
+  only limit is one lookup in flight per socket. The shard stays pure and never waits for it; the hot path reads nothing
+  from the store. Metrics `arena_archive_answer_*` (requests, hits, not found, busy, errors,
+  queue depth, in flight, lookup time histogram).
 - **Contract for slice 7b (lobby, REST).** `startup::Running` is what the binary holds: `server`
   (`shard_for`, `ctx`), `id_gen: Arc<Mutex<GameIdGen>>` (resumed past every stored id; the lobby
   is its only caller), `reader: Option<Arc<Reader>>` (REST reads; `None` only with the
@@ -460,7 +495,8 @@ validates the file and the key files and exits. Durations are in milliseconds (`
 | `lobby.rate_per_min`, `rating_timeout_ms` | 10, 250 | per-user seeks, challenges, accepts, rematch offers and accepts a minute; longest wait for a rating row |
 | `lobby.rematch_window_ms`, `rematch_ttl_ms`, `max_rematches` | 120000, 60000, 20000 | how long after a game's `End` is durable it can be rematched; life of one offer (the window must be at least the offer life); slots of all users together |
 | `api.key_file` | unset | bearer key of the REST API (at least 32 characters); unset: no `/api/v1` |
-| `api.read_concurrency`, `rate_per_s`, `rate_burst` | 0 (= `store.readers`), 50, 100 | reads in flight, authenticated requests a second |
+| `archive_answer.queue`, `permits` | 4096, 2 | `sub` lookups of archived games that may wait (full: `err busy`); lookups the task runs at once over the `store.readers` pool (1 to `store.readers`, below it when `api.key_file` is set) |
+| `api.read_concurrency`, `rate_per_s`, `rate_burst` | 0 (= `store.readers` minus `archive_answer.permits`, at least 1), 50, 100 | reads in flight, authenticated requests a second |
 | `log.level` | `info` | JSON logs on stdout |
 | `store.path` | required | database file (`<path>.lock`, `-wal`, `-shm` beside it; directory created 0700) |
 | `store.readers`, `rotation_period_ms` | 4, 20000 | read pool size, journal rotation period (D-17b; at least 1000) |
@@ -495,7 +531,9 @@ oversight.
    and the per-network handshake cap (64) stay: a CGNAT address with more than 200 returning
    players is still refused after a restart.
 3. **Seats of games that left memory count until the client unsubscribes.** The 16 subscriptions
-   of a socket are counted in its task; `Notice::Evicted` does not reach it.
+   of a socket are counted in its task; `Notice::Evicted` does not reach it. (A `sub` for such a
+   game is answered from the archive with `end` `arch`, and the client unsubscribes, as the bot
+   does.)
 4. **The per-socket handle cache holds 32 handles.** Beyond that the oldest is forgotten: a
    command for it is answered `err gone` and the client resubscribes; leaving never needs it.
 5. **Revocations are memory only.** A restart forgets them; the admin route repeats them. Persist
@@ -527,6 +565,23 @@ oversight.
 17. **Rematch slots of revoked users are not dropped** (as seeks are not today): a revoked user
     cannot connect to use theirs, and the slot ends with its window (120 s); the opponent may
     still see the user's offer until then.
+18. **The archive answer's clocks are approximate.** The archive stores each side's clock after
+    its last move only, so the `end` of an archived game shows those (0 for the side that lost
+    `outoftime`), not the clock at the instant of a resignation or an accepted draw.
+19. **The drain's freeze is not symmetric in time:** the side to move gets back the time it had
+    spent thinking when the drain began (recovery restores the clock of the last journaled
+    move) unless it was already out of time (then it loses at the drain), and an abandon window
+    or first-move window that was running is not ended. Ending games during the drain produced
+    results nobody could be told (D-51). A move stamped before its deadline but still in
+    flight when the drain settles the flag loses that race (bounded by the 5 cs flag slack).
+20. **A game leaves memory 60 s after its end, not after its `End` is durable.** If the writer
+    lags more than 60 s, a `sub` for a game that just ended can get `err gone` before the
+    archive has it. Clients retry `gone` once after a few seconds for a game they saw running
+    and treat it as final only then (PROTOCOL §4); the timer is unchanged.
+21. **Results can be looked up by any authenticated user**, friend games included, one lookup
+    in flight per socket and no other limit. Game ids are a keyed permutation
+    (`store.game_id_key`), so walking them is a guess, but a user with many sockets can still
+    probe ids; the answer reveals what the portal's feed already lists.
 
 ## 9. Operations
 

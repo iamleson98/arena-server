@@ -18,7 +18,7 @@
 //! Lock order: a registry shard lock and a user-index lock are never held together.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -71,6 +71,10 @@ pub struct ConnShared {
     reason: AtomicU8,
     wake: Notify,
     handles: Mutex<Vec<(u64, GameHandle)>>,
+    /// Games whose `sub` was answered without a seat (an archived result, `gone`, `busy`): the
+    /// socket task drops them from its subscription count before its next frame.
+    released: Mutex<Vec<u64>>,
+    has_released: AtomicBool,
     /// Every shard a game was ever bound to this socket from (never shrinks while the socket
     /// lives): the shards that must hear `ConnGone` even if the socket never wrote to them.
     bound_shards: Mutex<ShardSet>,
@@ -85,6 +89,8 @@ impl ConnShared {
             reason: AtomicU8::new(0),
             wake: Notify::new(),
             handles: Mutex::new(Vec::new()),
+            released: Mutex::new(Vec::new()),
+            has_released: AtomicBool::new(false),
             bound_shards: Mutex::new(ShardSet::default()),
             queued_bytes: AtomicUsize::new(0),
         }
@@ -157,6 +163,21 @@ impl ConnShared {
             .iter()
             .find(|(id, _)| *id == game_id)
             .map(|(_, h)| *h)
+    }
+
+    /// The `sub` for `game_id` was answered without a seat: the socket's subscription slot is
+    /// free again.
+    pub fn release_sub(&self, game_id: u64) {
+        lock(&self.released).push(game_id);
+        self.has_released.store(true, Ordering::Release);
+    }
+
+    /// The games released since the last call (no allocation when there are none).
+    pub fn take_released(&self) -> Vec<u64> {
+        if !self.has_released.swap(false, Ordering::AcqRel) {
+            return Vec::new();
+        }
+        std::mem::take(&mut *lock(&self.released))
     }
 
     pub fn forget(&self, game_id: u64) {
@@ -418,6 +439,11 @@ impl Registry {
         self.with_entry(conn, |e| e.shared.bind(game_id, handle));
     }
 
+    /// See [`ConnShared::release_sub`].
+    pub fn release_sub(&self, conn: ConnRef, game_id: u64) {
+        self.with_entry(conn, |e| e.shared.release_sub(game_id));
+    }
+
     /// The user's newest socket, the one a new game should address.
     pub fn newest_conn(&self, user: u64) -> Option<ConnRef> {
         lock(self.user_shard(user))
@@ -562,6 +588,20 @@ mod tests {
     }
 
     #[test]
+    fn released_subscriptions_are_handed_to_the_socket_once() {
+        let r = registry(4);
+        let a = r.register(1);
+        assert!(a.shared.take_released().is_empty());
+        r.release_sub(a.conn, 7);
+        r.release_sub(a.conn, 8);
+        assert_eq!(a.shared.take_released(), [7, 8]);
+        assert!(a.shared.take_released().is_empty());
+        let stale = a.conn;
+        r.remove(stale);
+        r.release_sub(stale, 9);
+    }
+
+    #[test]
     fn slots_are_reused_with_a_new_generation() {
         let r = registry(4);
         let a = r.register(1);
@@ -668,6 +708,7 @@ mod tests {
             shard,
             key,
             generation: 1,
+            game_id: 1,
         };
         r.bind(a.conn, 1, handle(5, 0));
         a.shared.forget(1);
@@ -701,6 +742,7 @@ mod tests {
                 shard: 0,
                 key: 0,
                 generation: 1,
+                game_id: 1,
             },
         );
         let newest = r.register(7);
@@ -718,6 +760,7 @@ mod tests {
                 shard: 0,
                 key: 1,
                 generation: 1,
+                game_id: 2,
             },
         );
         let fourth = r.register(7);
@@ -793,6 +836,7 @@ mod tests {
             shard: 3,
             key,
             generation: 1,
+            game_id: 10,
         };
         assert!(!a.shared.in_game());
         r.bind(a.conn, 10, h(1));
@@ -859,6 +903,7 @@ mod tests {
             shard: 1,
             key: 2,
             generation: 3,
+            game_id: 9,
         };
         sink.notice(Notice::Bound {
             conn: reg.conn,

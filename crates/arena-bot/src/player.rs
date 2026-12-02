@@ -793,7 +793,17 @@ impl Player {
         game_id: Option<&str>,
         seek_at: &mut Option<Instant>,
     ) -> Result<(), End> {
-        if let Some(id) = game_id {
+        // A `gone` that names no game while the `sub` of the current one is unanswered is the
+        // answer to that `sub` (a server that predates `g` on it): the game is gone.
+        let sub_unanswered = (code == "gone" && game_id.is_none())
+            .then(|| {
+                self.game
+                    .as_ref()
+                    .filter(|g| !g.have_full)
+                    .map(|g| g.id.clone())
+            })
+            .flatten();
+        if let Some(id) = game_id.map(str::to_owned).or(sub_unanswered) {
             let Some(game) = self.game.as_mut().filter(|g| g.id == id) else {
                 return Ok(());
             };

@@ -5,6 +5,7 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 
+use crate::archive_answer::ArchiveAnswer;
 use crate::conn::ConnCtx;
 use crate::lobby::LobbyStats;
 use crate::shard::{MOVE_BOUNDS_US, Metrics as ShardMetrics, MoveLatencyTotals, Shared};
@@ -71,12 +72,13 @@ impl Out {
 }
 
 /// The whole exposition: socket layer, game shards (summed), admission state, the lobby and,
-/// when there is a store, the driver and checkpoint series.
+/// when there is a store, the archive answer task, the driver and checkpoint series.
 pub fn render(
     ctx: &ConnCtx,
     shards: &[Arc<Shared>],
     store: Option<&StoreMetrics>,
     lobby: Option<&LobbyStats>,
+    archive: Option<&ArchiveAnswer>,
 ) -> String {
     let mut out = Out {
         text: String::with_capacity(8 * 1024),
@@ -123,6 +125,9 @@ pub fn render(
     out.series("arena_open_connections", None, a.open() as u64);
     if let Some(lobby) = lobby {
         lobby.visit(|n, l, v| out.series(n, l, v));
+    }
+    if let Some(archive) = archive {
+        archive.visit(|n, l, v| out.series(n, l, v));
     }
     if let Some(store) = store {
         store.visit(|n, l, v| out.series(n, l, v));

@@ -31,7 +31,7 @@ lobby (seeks, quick pairing, friend challenges). Chat is not in v1.
 
 | `t` | `d` | Notes |
 |---|---|---|
-| `sub` | `{"k":"game","id":"<g>"}` | Join as player (the ticket's user is one of the two) or spectator. Answered with `full`. A socket holds **at most 16** subscriptions (each is a spectator seat on that game's shard): a 17th game is answered `err capacity` with that game's id, and subscribing again to a game already held is free (a fresh `full`). Other `k` values belong to later slices and are ignored here. |
+| `sub` | `{"k":"game","id":"<g>"}` | Join as player (the ticket's user is one of the two) or spectator. Answered with `full`, or, for a game that is not in memory, with the archived result (`end` with `"arch":true`, section 3) or `err gone` carrying the game id. A socket holds **at most 16** subscriptions (each is a spectator seat on that game's shard): a 17th game is answered `err capacity` with that game's id, and subscribing again to a game already held is free (a fresh `full`). Other `k` values belong to later slices and are ignored here. |
 | `unsub` | `{"k":"game","id":"<g>"}` | Leave. A player leaving counts as gone. Always works for a game the socket subscribed to, even if the server's per-socket cache forgot its handle; leaving frees the seat (and one of the 16). A game that finished and left memory still counts until the client unsubscribes. |
 | `move` | `{"g","u":"e2e4","l"?:<lag_cs>,"v"?:<seen_v>}` | `l` is the client's lag claim in centiseconds, capped by the server at `min(claim, RTT, 100)`. `v`, if present, must not predate the last **move** event of the game (offers and other events do not make a move stale), else `err stale` plus a `full`. |
 | `resign`, `abort`, `draw-offer`, `draw-accept`, `draw-decline`, `claim-draw`, `flag`, `claim-abandon` | `{"g"}` | See section 4. |
@@ -56,17 +56,17 @@ lobby (seeks, quick pairing, friend challenges). Chat is not in v1.
 | `clock` | `{"g","c":{"w","b"},"run","ts"}` | A correction, not a ticker: sent when a recovered game's clock resumes. |
 | `offer` | `{"g","v","k":"draw","by":"w"\|"b","on":bool}` | `on:false` clears the offer of `by` (declined, or the opponent moved). |
 | `presence` | `{"g","w":bool,"b":bool,"claim"?:<secs>}` | `claim` is present while exactly one side is away in a started game: seconds until the present side may `claim-abandon` (`0` = now). |
-| `end` | `{"g","v","st","res","c":{"w","b"}}` | `st`: `mate`, `resign`, `stalemate`, `draw`, `repetition`, `fifty`, `insufficient`, `timeout`, `outoftime`, `aborted`, `noStart`, `abandon`. `res`: `1-0`, `0-1`, `1/2-1/2`, `*`. Rating changes are not pushed in v1: the writer computes them in the archive transaction and the portal reads them from `GET /api/v1/games/{id}` (`rating`). |
+| `end` | `{"g","v","st","res","c":{"w","b"}}` | `st`: `mate`, `resign`, `stalemate`, `draw`, `repetition`, `fifty`, `insufficient`, `timeout`, `outoftime`, `aborted`, `noStart`, `abandon`. `res`: `1-0`, `0-1`, `1/2-1/2`, `*`. Rating changes are not pushed in v1: the writer computes them in the archive transaction and the portal reads them from `GET /api/v1/games/{id}` (`rating`). **`"arch":true`** (extra field) marks the answer to a `sub` for a game that is no longer in memory (it ended more than 60 s ago, or while the client was away across a restart): the result is final and **its `v` must be ignored entirely**: it is the game's plies plus one, not the event count (a live `v` also counts offers and other events), so it can be lower than a `v` the client already saw; apply no gap check and no duplicate or ordering check to it, `c` holds each side's clock after its last move (the initial time before its first; 0 for the side that lost `outoftime`), and the socket takes no seat (the subscription does not count against the 16) and receives no `full` or later frame for that game. Any authenticated user may ask: the archive lists every result, friend games included, on the portal's feed (section 6); the only limit is one lookup in flight per socket. |
 | `reconnect` | `{"after_ms"}` | The server is draining: reconnect after the delay. |
 | `err` | `{"g"?,"c":"<code>","m":"<text>"}` | `c` is stable and localised by the client; `m` is English debugging text. |
 
-Error codes: `gone` (unknown, finished-and-evicted or reused game handle), `notplayer`, `over`,
+Error codes: `gone` (unknown, finished-and-evicted or reused game handle; it **always carries `g`**: for a `sub` it means the game is in neither the shards nor the archive, so a client waiting on that game gives up), `notplayer`, `over`,
 `turn`, `illegal`, `badmove` (unparsable move), `stale`, `paused` (clock paused after a restart),
 `tooearly` (resign or offer before ply 2), `offerpending`, `nooffer`, `notabortable` (ply >= 2),
 `noclaim`, `cooldown` (offered again within 20 plies of an offer that was declined),
 `notflagged`, `claimearly`, `present` (opponent is connected), `away` (the socket was marked
 away; resubscribe), `displaced` (another socket of the user took over: this one now only
-watches), `busy` (the server drains or sheds load, or a lobby cap or queue is full; retry later),
+watches), `busy` (the server drains or sheds load, or a lobby cap or queue is full, or the archive lookup of a `sub` could not be taken; it carries `g` for a game command or a `sub`; retry later),
 `capacity` (a game's spectator cap, or the socket's 16 subscriptions). Lobby codes (section 7):
 `already-playing`, `bad-time-control`, `rate-limited`, `no-such-challenge`, `no-rematch` (no open
 slot for that game: unknown, past its window, not the user's game, its end not yet durable, or
@@ -106,7 +106,24 @@ least **128 KiB** (`wire::MAX_OUTBOUND_BYTES`).
   stays paused until the side to move subscribes or **30 s** pass, then `clock` is sent. Pending
   draw offers are lost. Abandon windows start when the clock resumes, never during the pause.
 - **Finished games** stay in memory for 60 s (late `full`, spectators), then handles to them
-  answer `err gone`.
+  answer `err gone` and a `sub` is answered from the archive (`end` with `arch`, section 3;
+  `err gone` when the game is not archived either). At most one such lookup per socket is in
+  flight and the server queues a bounded number: beyond that the `sub` is answered `err busy`
+  with the game id. A game's 60 s in memory count from its end, not from the commit of its
+  result: if the store lags that long, a `sub` can get `err gone` for a game whose result is
+  about to be archived. A client that gets `gone` for a game it saw running retries the `sub`
+  once after a few seconds and treats `gone` as final only after that retry.
+- **While the server drains** (after `reconnect` was sent, until the process exits) every game
+  is frozen. First, a game whose running clock is already out of time at that instant ends
+  `outoftime` and queued `flag` claims are answered (the result reaches the players by its
+  `end` frame, or from the archive after the restart). From then on `move`, `resign`, `abort`,
+  `draw-*`, `claim-*` and `flag` are answered `err busy` carrying `g`, and the flag, first-move
+  (`noStart`) and abandon deadlines do not fire: no new result is created during the drain.
+  Reads (`sub`, `unsub`, `resync`) still work. **Clock consequence:** a clock that was running
+  keeps counting in memory but nothing ends the game on it, and after the restart every clock
+  returns to its value after the last journaled move (the rule above): the drain is never
+  charged to a player, nor is the time the side to move had already spent thinking when it
+  began (unless that side was already out of time: then it lost, as above).
 
 ## 5. Socket lifecycle (v1)
 
@@ -220,7 +237,15 @@ storm window), or when the server holds its maximum of sockets or TLS handshakes
   `N` random in 0..=spread (150 ms per 1000 sockets, between 0.5 s and 15 s), then closes the
   remaining sockets with 1012 after a 2 s grace. A client acts on the **first** `reconnect` it
   receives: it closes the socket and reconnects after `N` (game shards may repeat the frame to
-  players of live games with the maximum delay; later ones are ignored).
+  players of live games with the maximum delay; later ones are ignored). From the shards'
+  `reconnect` on, commands for a game are answered `err busy` with its `g` (section 4): do not
+  retry them on this socket, reconnect and `sub`.
+- A client that missed the end of its game (it was away more than 60 s, or the server restarted)
+  and subscribes to it gets the archived `end` with `"arch":true` (section 3), final: adopt it
+  ignoring its `v` entirely (no gap or duplicate check) and take no seat. `err gone` with `g`
+  means the server holds no such game (retry once after a few seconds for a game that just
+  ended, section 4). A client without an API key (a browser) has no other way to learn the result, so
+  it must treat `end` with `arch` like a live `end`.
 
 
 ## 6. REST API (admin listener, `crates/arena-server/src/rest.rs`)
@@ -240,8 +265,11 @@ not expose `/metrics` through it.
   `bad-user`, `bad-limit`, `bad-cursor`, `bad-query`, `bad-perf`, `bad-body`, `bad-until`), `401
   unauthorized`, `404 not-found`, `413` (body over 1 KiB), `429 rate-limited`, `503 busy` (too many
   reads in flight, or the store busy) or `full` (deny list full), `500 internal`.
-- **Bounded reads.** At most `api.read_concurrency` (default `store.readers`) reads run at once; a
-  request waits one second for a slot, then `503 busy`.
+- **Bounded reads.** At most `api.read_concurrency` (default `store.readers` minus
+  `archive_answer.permits`, at least 1; with an API key the permits must be below
+  `store.readers`) reads run at once. These are semaphores over one pool of `store.readers`
+  connections, which the archive answer of a `sub`, the lobby's rating reads and a backup also
+  use: a request may still wait for a connection; a request waits one second for a slot, then `503 busy`.
 - **Validation.** User ids are canonical decimal strings in `1..=9007199254740991`; game ids are
   8 base62 characters; query strings accept only the listed keys (each once) and values of
   letters, digits and `. _ : -`; `limit` is `1..=200` (default 50).
@@ -257,7 +285,7 @@ not expose `/metrics` through it.
 | `GET /api/v1/games/{id}.pgn` | The game as PGN with `[%clk]` comments (`application/x-chess-pgn`). Players are named by user id. |
 | `GET /api/v1/users/{user}/games?after=&limit=` | `{"games":[<summary>],"next":"<cursor>"}` newest first; the summary is the game object without `moves` and `clk`. `next` (`<end_ms>.<game id>`) is present when the page is full; pass it as `after`. |
 | `GET /api/v1/users/{user}/rating/{perf}` | `{"user","perf","perf_name","rating","rd","provisional","games","last_ms"}`; `perf` is a name (`ultrabullet`, `bullet`, `blitz`, `rapid`, `classical`) or its code (1 to 5). `404` for a user without a rating row in that perf. |
-| `GET /api/v1/feed?after_seq=&limit=` | `{"games":[<summary>],"next_seq":n}`: games in the order their archive transaction committed (`seq`), after `after_seq` (default 0). Continue with `next_seq` (the last `seq`, or `after_seq` when the page is empty). Not game ids: they are ordered by creation and a long game would be missed. |
+| `GET /api/v1/feed?after_seq=&limit=` | `{"games":[<summary>],"next_seq":n}`: games in the order their archive transaction committed (`seq`), after `after_seq` (default 0). Continue with `next_seq` (the last `seq`, or `after_seq` when the page is empty). Not game ids: they are ordered by creation and a long game would be missed. Every archived game is listed, friend games included (no filter). |
 | `GET /api/v1/live` | Counts only: `{"games","sockets","seeks","pools","challenges","shedding","ready"}`. |
 | `GET /api/v1/live/games?limit=&after=` | Games in progress: `{"games":[{"id","w","b","init","inc","rated","ply","last_move_age_ms"}],"next":"<id>"\|null}` by ascending game id (creation order); `limit` is `1..=200` (default 50, else `bad-limit`); `after` is the `next` of the previous page (`bad-cursor`); `next` is the last id of a full page. Served from the shards' own snapshots, never from the store (no read slot is taken): each shard republishes at most once a second and only after a change, so a row is up to about a second old (`Cache-Control: max-age=1`). A game is listed only once its `Create` is committed and drops out as soon as its result is decided. Ids are ordered by creation second only, and each shard republishes on its own 1 s schedule, so a paging walk can miss games started in its last ~2 s; restart from the beginning to refresh. |
 | `POST /api/v1/revoke` | Body `{"user":"<id>","until_ms":<unix ms in the future>}`. Denies the user's tickets and resume tokens (4403) until then and closes their live sockets with 4403: `{"user","until_ms","closed"}`. |

@@ -637,6 +637,10 @@ impl Live<'_> {
         recv_cs: u64,
     ) -> Result<(), CloseReason> {
         let frame = parse_client(text).map_err(|_| CloseReason::BadFrame)?;
+        // Subscriptions answered without a seat (an archived result, `gone`, `busy`) do not count.
+        for released in self.shared.take_released() {
+            self.subs.retain(|&g| g != released);
+        }
         let routed = {
             let ctx = RouteCtx {
                 conn: self.conn,
@@ -877,6 +881,7 @@ mod tests {
                 shard,
                 key: 3,
                 generation: 4,
+                game_id: 7,
             })
         }
     }
@@ -1227,6 +1232,7 @@ mod tests {
                 shard: 2,
                 key: 0,
                 generation: 1,
+                game_id: 9,
             },
         );
         assert_eq!(ctx.registry.len(), 1);

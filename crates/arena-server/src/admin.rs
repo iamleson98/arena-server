@@ -38,7 +38,11 @@ pub fn app(running: &Running, config: &Config, key: Option<ApiKey>) -> Router {
             shards: running.server.journals(),
             key,
             cfg: config.api.clone(),
-            readers: config.store.readers,
+            readers: config
+                .store
+                .readers
+                .saturating_sub(u32::try_from(config.archive_answer.permits).unwrap_or(u32::MAX))
+                .max(1),
         })),
         _ => base,
     }

@@ -202,6 +202,10 @@ pub struct EndRec {
     pub moves: String,
     /// The view learned of the end from a `full`, not an `end` frame.
     pub via_full: bool,
+    /// The view learned of the end from an archived result (`end` with `arch`): it carries no
+    /// moves, so they are not compared.
+    #[serde(default)]
+    pub arch: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -302,7 +306,9 @@ impl GameRec {
         match &self.end {
             None => self.end = Some(end),
             Some(first) => {
-                if first.st != end.st || first.res != end.res || first.moves != end.moves {
+                // An archived result has no moves to compare.
+                let moves_differ = !first.arch && !end.arch && first.moves != end.moves;
+                if first.st != end.st || first.res != end.res || moves_differ {
                     out.push(
                         Violation::new(
                             'c',
@@ -525,6 +531,7 @@ impl Ledger {
                 plies: moves.len() as u32,
                 moves: full.moves.clone(),
                 via_full: true,
+                arch: false,
             };
             rec.set_end(end, rx.user, found);
         }
@@ -604,7 +611,33 @@ impl Ledger {
         );
     }
 
+    /// An `end` with `arch`: the answer to a `sub` for a game that left memory. It is final and
+    /// its `v` is not an event count, so there is no gap check, and the socket had no seat.
+    fn on_arch_end(&mut self, rx: Rx, e: &EndFrame, found: &mut Vec<Violation>) {
+        let Some(rec) = self.games.get_mut(&e.g) else {
+            return;
+        };
+        if let Some(view) = rec.views.get_mut(&rx.user) {
+            view.ended = true;
+        }
+        let end = EndRec {
+            st: e.st.clone(),
+            res: e.res.clone(),
+            v: e.v,
+            epoch: rx.epoch,
+            recv_ms: rx.now_ms,
+            plies: e.v.saturating_sub(1),
+            moves: String::new(),
+            via_full: false,
+            arch: true,
+        };
+        rec.set_end(end, rx.user, found);
+    }
+
     fn on_end(&mut self, rx: Rx, e: &EndFrame, found: &mut Vec<Violation>) {
+        if e.arch {
+            return self.on_arch_end(rx, e, found);
+        }
         let Some(rec) = self.games.get_mut(&e.g) else {
             return;
         };
@@ -636,6 +669,7 @@ impl Ledger {
             plies,
             moves: rec.moves_at(rx.epoch, plies),
             via_full: false,
+            arch: false,
         };
         rec.set_end(end, rx.user, found);
     }
@@ -759,6 +793,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_archived_end_is_not_checked_against_the_event_sequence() {
+        let rx = Rx {
+            user: 1,
+            epoch: 0,
+            now_ms: 10,
+        };
+        let mut ledger = Ledger::new();
+        ledger.start(rx, "0000000a", Side::White);
+        let full: Frame = serde_json::from_str(
+            r#"{"t":"full","d":{"g":"0000000a","v":30,"rated":true,"w":{"u":"p1","r":1500,"on":true},"b":{"u":"p2","r":1500,"on":true},"moves":"","c":{"w":100,"b":100,"init":100,"inc":0,"run":null,"ts":1},"st":"started","res":"*","off":null,"spec":0}}"#,
+        )
+        .unwrap();
+        ledger.frame(rx, &full);
+        // The archived end counts plies plus one: lower than a `v` the view already saw.
+        let end: Frame = serde_json::from_str(
+            r#"{"t":"end","d":{"g":"0000000a","v":26,"st":"resign","res":"1-0","c":{"w":5,"b":6},"arch":true}}"#,
+        )
+        .unwrap();
+        ledger.frame(rx, &end);
+        ledger.frame(rx, &end);
+        assert_eq!(ledger.violations().1, 0, "{:?}", ledger.violations().0);
+        let rec = ledger.drain().pop().unwrap();
+        let end = rec.end.unwrap();
+        assert!(end.arch && end.v == 26 && end.st == "resign");
+    }
+
+    #[test]
     fn epochs_follow_the_kills_by_time() {
         let ack = |first_ms| Ack {
             epoch: 0,
@@ -779,6 +840,7 @@ mod tests {
             plies: 1,
             moves: "e2e4".to_owned(),
             via_full: false,
+            arch: false,
         });
         let kills = [Kill::at(1_000, false), Kill::at(2_000, true)];
         let mut recs = [rec];

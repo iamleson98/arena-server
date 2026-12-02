@@ -758,6 +758,173 @@ async fn a_graceful_stop_flushes_every_buffer_and_empties_the_wal() {
     );
 }
 
+/// A game ends, the server stops gracefully and starts again: a client that missed the `end`
+/// (or any user) asks with `sub` and is answered from the archive, with the documented `arch`
+/// frame, instead of `err gone`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn after_a_graceful_restart_sub_for_a_finished_game_gets_the_archived_end() {
+    let world = World::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db = db_path(&dir);
+    let rt = server_runtime();
+    let first = world.start(&rt, &db, |_| {}).await;
+    let mut alice = world.login(&first, 1001, "alice").await;
+    let mut bob = world.login(&first, 1002, "bob").await;
+    let id = next_id(&first);
+    let gid = id.to_base62();
+    let unarchived = next_id(&first).to_base62();
+    create_game(&first, id, (1001, "alice"), (1002, "bob")).await;
+    alice.recv_until("start").await;
+    bob.recv_until("start").await;
+    for (ply, uci) in MATE.into_iter().enumerate() {
+        let mover = if ply % 2 == 0 { &mut alice } else { &mut bob };
+        mover.play(&gid, uci).await;
+        alice.recv_until("move").await;
+        bob.recv_until("move").await;
+    }
+    let live_end = alice.recv_until("end").await;
+    drop((alice, bob));
+    let archived = first
+        .reader
+        .clone()
+        .unwrap()
+        .game(id.get())
+        .await
+        .unwrap()
+        .expect("archived");
+    first.shutdown().await;
+    drop(rt);
+
+    let rt = server_runtime();
+    let second = world.start(&rt, &db, |_| {}).await;
+    // The game is not in memory any more; a player and an outsider ask.
+    for (user, name) in [(1001, "alice"), (1003, "carol")] {
+        let mut client = world.login(&second, user, name).await;
+        client
+            .send(json!({"t": "sub", "d": {"k": "game", "id": gid}}))
+            .await;
+        let end = client.recv_until("end").await;
+        let d = &end["d"];
+        assert_eq!(
+            (d["g"].as_str(), d["v"].as_u64(), d["arch"].as_bool()),
+            (Some(gid.as_str()), Some(5), Some(true))
+        );
+        assert_eq!(
+            (d["st"].as_str(), d["res"].as_str()),
+            (Some("mate"), Some("0-1"))
+        );
+        assert_eq!(
+            (d["c"]["w"].as_u64(), d["c"]["b"].as_u64()),
+            (
+                Some(u64::from(archived.clk_cs[2])),
+                Some(u64::from(archived.clk_cs[3]))
+            )
+        );
+        assert_eq!(
+            d["c"], live_end["d"]["c"],
+            "the live end showed the same clocks"
+        );
+
+        // A game the archive does not hold is `gone`, with its id.
+        client
+            .send(json!({"t": "sub", "d": {"k": "game", "id": unarchived}}))
+            .await;
+        let gone = client.recv_until("err").await;
+        assert_eq!(
+            (gone["d"]["c"].as_str(), gone["d"]["g"].as_str()),
+            (Some("gone"), Some(unarchived.as_str()))
+        );
+    }
+    // Answers without a seat do not use up the socket's 16 subscriptions.
+    let mut carol = world.login(&second, 1003, "carol").await;
+    for _ in 0..20 {
+        let missing = next_id(&second).to_base62();
+        carol
+            .send(json!({"t": "sub", "d": {"k": "game", "id": missing}}))
+            .await;
+        let answer = carol.recv_until("err").await;
+        assert_eq!(answer["d"]["c"], "gone", "{answer}");
+    }
+    let archive = second.archive.clone().unwrap();
+    let mut hits = 0;
+    archive.visit(|name, _, value| {
+        if name == "arena_archive_answer_hits_total" {
+            hits = value;
+        }
+    });
+    assert_eq!(hits, 2);
+    second.shutdown().await;
+}
+
+/// A draw accepted during the drain would be a result whose `end` frame the closing sockets
+/// cannot carry. The shard freezes its games: the command is `busy`, the game is not ended, and
+/// after the restart it is still live.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_draw_accepted_during_the_drain_is_busy_and_the_game_survives_the_restart() {
+    let world = World::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db = db_path(&dir);
+    let rt = server_runtime();
+    let first = world
+        .start(&rt, &db, |c| c.limits.shutdown_grace_ms = 5_000)
+        .await;
+    let mut alice = world.login(&first, 1001, "alice").await;
+    let mut bob = world.login(&first, 1002, "bob").await;
+    let id = next_id(&first);
+    let gid = id.to_base62();
+    create_game(&first, id, (1001, "alice"), (1002, "bob")).await;
+    alice.recv_until("start").await;
+    bob.recv_until("start").await;
+    for (ply, uci) in MATE[..2].iter().enumerate() {
+        let mover = if ply % 2 == 0 { &mut alice } else { &mut bob };
+        mover.play(&gid, uci).await;
+        alice.recv_until("move").await;
+        bob.recv_until("move").await;
+    }
+    alice
+        .send(json!({"t": "draw-offer", "d": {"g": gid}}))
+        .await;
+    bob.recv_until("offer").await;
+    settled(&first).await;
+
+    let stopping = tokio::spawn(first.shutdown());
+    // The socket layer's `reconnect` comes first, the game shard's (the drain has begun) second.
+    bob.recv_until("reconnect").await;
+    bob.recv_until("reconnect").await;
+    bob.send(json!({"t": "draw-accept", "d": {"g": gid}})).await;
+    let refused = bob.recv_until("err").await;
+    assert_eq!(
+        (refused["d"]["c"].as_str(), refused["d"]["g"].as_str()),
+        (Some("busy"), Some(gid.as_str()))
+    );
+    bob.play(&gid, "d7d5").await;
+    assert_eq!(bob.recv_until("err").await["d"]["c"], "busy");
+    assert!(bob.quiet_for(Duration::from_millis(300), "end").await);
+    drop((alice, bob));
+    let report = stopping.await.unwrap();
+    assert_eq!(report.lost_records, 0, "{report:?}");
+    drop(rt);
+
+    let rt = server_runtime();
+    let second = world.start(&rt, &db, |_| {}).await;
+    assert!(
+        second
+            .reader
+            .clone()
+            .unwrap()
+            .game(id.get())
+            .await
+            .unwrap()
+            .is_none(),
+        "no result was created"
+    );
+    let mut bob = world.login(&second, 1002, "bob").await;
+    let full = bob.sub(&gid).await;
+    assert_eq!(full["d"]["st"], "started");
+    assert_eq!(full["d"]["moves"], "f2f3 e7e5");
+    second.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn quarantined_items_are_counted_and_never_block_the_journal() {
     let world = World::new();

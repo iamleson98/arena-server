@@ -1717,3 +1717,234 @@ fn a_recovered_game_is_listed_without_a_create_mark() {
     );
     assert_eq!(core.live_rows(0).len(), 1);
 }
+
+fn gid_text(game_id: u64) -> String {
+    String::from_utf8(GameId::new(game_id).unwrap().encode().to_vec()).unwrap()
+}
+
+#[test]
+fn a_subscribe_miss_and_a_stale_handle_answer_gone_with_the_game_id() {
+    let mut core = ShardCore::new(ShardConfig::default());
+    let fx = core.step(
+        0,
+        Input::Subscribe {
+            conn: S1,
+            game_id: 9,
+            user: None,
+        },
+    );
+    let frames = frames_to(&fx, S1);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(
+        (frames[0]["d"]["c"].as_str(), frames[0]["d"]["g"].as_str()),
+        (Some("gone"), Some(gid_text(9).as_str()))
+    );
+
+    // A game that finished and left memory: its old handle is answered `gone` with its `g`.
+    let h = new_game(&mut core, 1, 18_000, 0);
+    core.step(1, act(WC, h, Action::Abort));
+    core.step(1 + 6_000, Input::Tick);
+    assert!(core.handle_of(1).is_none(), "evicted");
+    for input in [
+        mv(WC, h, "e2e4", 6_100),
+        act(WC, h, Action::Resign),
+        Input::Resync {
+            conn: WC,
+            game: h,
+            v: 0,
+        },
+    ] {
+        let fx = core.step(6_100, input);
+        let frames = frames_to(&fx, WC);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(
+            (frames[0]["d"]["c"].as_str(), frames[0]["d"]["g"].as_str()),
+            (Some("gone"), Some(gid_text(1).as_str()))
+        );
+    }
+}
+
+#[test]
+fn a_subscribe_miss_is_a_notice_when_the_archive_answers() {
+    let mut core = ShardCore::new(ShardConfig {
+        sub_miss_notice: true,
+        ..ShardConfig::default()
+    });
+    let fx = core.step(
+        0,
+        Input::Subscribe {
+            conn: S1,
+            game_id: 9,
+            user: None,
+        },
+    );
+    assert!(fx.frames.is_empty(), "the answer is the archive's");
+    assert!(matches!(
+        fx.notices.as_slice(),
+        [Notice::SubMiss { conn, game_id: 9 }] if *conn == S1
+    ));
+}
+
+#[test]
+fn a_draining_shard_refuses_every_game_command_with_busy_and_the_game_id() {
+    let mut core = ShardCore::new(ShardConfig::default());
+    let h = new_game(&mut core, 1, 18_000, 0);
+    let t = play(&mut core, h, &OPENING, 10);
+    core.step(t, act(WC, h, Action::DrawOffer));
+    let seq = core.journal_seq();
+    core.step(t + 1, Input::Drain { after_ms: 100 });
+
+    let commands = [
+        (BC, act(BC, h, Action::DrawAccept)),
+        (WC, mv(WC, h, "d2d4", t + 2)),
+        (WC, act(WC, h, Action::Resign)),
+        (WC, act(WC, h, Action::DrawDecline)),
+        (WC, act(WC, h, Action::ClaimDraw)),
+        (WC, act(WC, h, Action::ClaimAbandon)),
+        (WC, act(WC, h, Action::Abort)),
+        (WC, act(WC, h, Action::Flag)),
+    ];
+    // Even a flag claim and a claim against a clock that long ran out.
+    let late = t + 40_000;
+    for (conn, input) in commands {
+        let fx = core.step(late, input);
+        let fx_tick = core.step(late, Input::Tick);
+        let frames: Vec<Value> = frames_to(&fx, conn)
+            .into_iter()
+            .chain(frames_to(&fx_tick, conn))
+            .collect();
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        assert_eq!(
+            (frames[0]["d"]["c"].as_str(), frames[0]["d"]["g"].as_str()),
+            (Some("busy"), Some(gid_text(1).as_str()))
+        );
+        assert!(fx.journal.is_empty() && fx_tick.journal.is_empty());
+    }
+    assert_eq!(core.journal_seq(), seq, "nothing was journaled");
+    let view = core.view(h).unwrap();
+    assert!(!view.finished);
+    assert_eq!(view.game.draw_offer(), Some(Color::White), "offer stays");
+}
+
+#[test]
+fn a_draining_shard_does_not_fire_flag_first_move_or_abandon_deadlines() {
+    let mut core = ShardCore::new(ShardConfig::default());
+    // One game under way (the flag and abandon timers run) and one that nobody has moved in.
+    let started = new_game(&mut core, 1, 18_000, 0);
+    let t = play(&mut core, started, &OPENING, 10);
+    let fresh = new_game(&mut core, 2, 18_000, 0);
+    core.step(t, Input::Drain { after_ms: 0 });
+    // The black player's socket drops during the drain: its abandon window starts.
+    core.step(t + 1, Input::ConnGone { conn: BC });
+
+    // Well past the flag deadline (5 min), the abandon window and the 30 s first-move window.
+    let late = t + 100_000;
+    let fx = core.step(late, Input::Tick);
+    assert!(fx.ended.is_empty() && fx.journal.is_empty(), "no result");
+    assert!(
+        !fx.frames
+            .iter()
+            .any(|f| std::str::from_utf8(&f.bytes).is_ok_and(|s| s.contains("\"end\""))),
+        "no end frame"
+    );
+    assert!(!core.view(started).unwrap().finished);
+    assert!(!core.view(fresh).unwrap().finished);
+    assert!(core.view(started).unwrap().clock.running().is_some());
+    assert_eq!(fx.next_wake, None, "nothing is armed");
+
+    // The snapshot holds the clocks of the last journaled move, not the time that passed.
+    let before = {
+        let v = core.view(started).unwrap();
+        (
+            v.clock.remaining(Color::White),
+            v.clock.remaining(Color::Black),
+        )
+    };
+    let fx = core.step(late + 1, Input::Shutdown);
+    let snaps: Vec<_> = fx
+        .journal
+        .iter()
+        .filter_map(|r| match r {
+            JournalRec::Snapshot(s) if s.header.game_id == 1 => Some(s.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(snaps.len(), 1);
+    let snap = &snaps[0];
+    assert_eq!(snap.clk_cs.len(), 2);
+    assert_eq!(
+        (
+            i32::try_from(snap.white_cs).unwrap(),
+            i32::try_from(snap.black_cs).unwrap()
+        ),
+        before
+    );
+    assert_eq!(snap.white_cs, snap.clk_cs[0]);
+    assert_eq!(snap.black_cs, snap.clk_cs[1]);
+    assert_eq!(snap.status, Status::Started);
+}
+
+#[test]
+fn a_draining_shard_leaves_a_recovered_clock_paused_when_the_side_to_move_subscribes() {
+    let (tail, _) = four_ply_journal();
+    let mut core = ShardCore::new(ShardConfig::default());
+    let handle = recovered(&core.step(0, recover_input(header_only_snapshot(1, 6_000, 100), tail)));
+    core.step(5, Input::Drain { after_ms: 0 });
+    let fx = core.step(
+        6,
+        Input::Subscribe {
+            conn: WC,
+            game_id: 1,
+            user: Some(WHITE_ID),
+        },
+    );
+    assert_eq!(kinds(&fx, WC), ["full", "presence"]);
+    assert_eq!(core.view(handle).unwrap().clock.running(), None);
+    // The 30 s pause does not end it either.
+    core.step(5_000, Input::Tick);
+    assert_eq!(core.view(handle).unwrap().clock.running(), None);
+}
+
+#[test]
+fn a_drain_ends_a_game_whose_clock_ran_out_and_freezes_the_others() {
+    let mut core = ShardCore::new(ShardConfig::default());
+    let short = new_game(&mut core, 1, 1_000, 0);
+    let long = new_game(&mut core, 2, 18_000, 0);
+    let t = play(&mut core, short, &OPENING, 10);
+    play(&mut core, long, &OPENING, 10);
+    // White is on move; its deadline has passed but its flag timer (5 cs later) has not fired.
+    let deadline = core.view(short).unwrap().clock.flag_deadline_cs().unwrap();
+    assert!(deadline > t);
+    let now = deadline + 1;
+    let fx = core.step(now, Input::Drain { after_ms: 100 });
+    assert_eq!(fx.ended.len(), 1);
+    assert_eq!(fx.ended[0].status, Status::OutOfTime);
+    assert_eq!(fx.ended[0].outcome, Outcome::Black);
+    let kinds = kinds(&fx, WC);
+    assert_eq!(
+        kinds,
+        ["end", "reconnect"],
+        "the result goes out before the drain frame"
+    );
+    assert!(core.view(short).unwrap().finished);
+    assert!(!core.view(long).unwrap().finished);
+    // The other game is frozen: later in time it is still running.
+    let fx = core.step(now + 100_000, Input::Tick);
+    assert!(fx.ended.is_empty());
+    assert!(!core.view(long).unwrap().finished);
+}
+
+#[test]
+fn a_drain_answers_a_queued_flag_claim_before_it_freezes() {
+    let mut core = ShardCore::new(ShardConfig::default());
+    let h = new_game(&mut core, 1, 1_000, 0);
+    play(&mut core, h, &OPENING, 10);
+    let deadline = core.view(h).unwrap().clock.flag_deadline_cs().unwrap();
+    // Black claims the flag once it is due; the claim waits for the next tick, the drain comes first.
+    let due = deadline + 10;
+    core.step(due, act(BC, h, Action::Flag));
+    let fx = core.step(due, Input::Drain { after_ms: 0 });
+    assert_eq!(fx.ended.len(), 1);
+    assert_eq!(fx.ended[0].status, Status::OutOfTime);
+    assert!(err_code(&fx, BC).is_none());
+}

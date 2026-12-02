@@ -23,7 +23,7 @@ pub use checkpoint::{
 };
 pub use config::{CheckpointConfig, PAGE_SIZE, StoreConfig};
 pub use error::{ErrorClass, StoreError};
-pub use reader::{ArchivedGame, GameCursor, GameSummary, MAX_PAGE, Reader};
+pub use reader::{ArchivedGame, GameCursor, GameEnd, GameSummary, MAX_PAGE, Reader};
 pub use recovery::{RecoveredGame, Recovery, RecoveryStats};
 pub use rotation::{RotationBegun, RotationFinished, Rotator};
 pub use schema::SCHEMA_VERSION;

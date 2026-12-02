@@ -588,6 +588,7 @@ impl Sim {
                 self.handles.remove(game_id);
             }
             Notice::Ended { .. } => {}
+            Notice::SubMiss { .. } => self.fail("the sim never asks for an archived game"),
             Notice::EndDurable { .. } => self.fail("EndDurable must travel gated"),
             Notice::CreateRefused { game_id, why } => {
                 self.fail(&format!("create of {game_id} refused: {why:?}"));

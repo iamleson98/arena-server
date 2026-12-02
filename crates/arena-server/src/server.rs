@@ -89,20 +89,30 @@ impl Server {
         notices: NoticeHandler,
         live: Arc<dyn LiveGames>,
     ) -> std::io::Result<Self> {
-        let mut server =
-            Self::start_shards(config, auth, tls, notices, live, &Supervisor::detached())?;
+        let mut server = Self::start_shards(
+            config,
+            auth,
+            tls,
+            notices,
+            live,
+            false,
+            &Supervisor::detached(),
+        )?;
         server.serve(listener)?;
         Ok(server)
     }
 
     /// Spawns the shard runners and the sweepers; the server accepts nothing until
-    /// [`Server::serve`]. The store recovers games into the shards in between.
+    /// [`Server::serve`]. The store recovers games into the shards in between. With
+    /// `sub_miss_notice` a `sub` for a game a shard does not hold is passed to `notices` as
+    /// [`Notice::SubMiss`](crate::shard::Notice::SubMiss) instead of being answered `err gone`.
     pub fn start_shards(
         config: &Config,
         auth: Arc<Auth>,
         tls: Arc<TlsState>,
         notices: NoticeHandler,
         live: Arc<dyn LiveGames>,
+        sub_miss_notice: bool,
         supervisor: &Supervisor,
     ) -> std::io::Result<Self> {
         let limits = config.limits.clone();
@@ -130,6 +140,7 @@ impl Server {
                 max_games: config.shards.max_games,
                 max_spectators: config.shards.max_spectators,
                 wall_base_ms,
+                sub_miss_notice,
                 ..ShardConfig::default()
             });
             let sink = RegistrySink::new(Arc::clone(&registry), Arc::clone(&notices));

@@ -131,7 +131,8 @@ pub struct RestDeps {
     pub shards: Vec<Arc<Shared>>,
     pub key: ApiKey,
     pub cfg: ApiSection,
-    /// Size of the reader pool (`store.readers`): the default of `api.read_concurrency`.
+    /// Reader connections left for the API (`store.readers` minus the archive answer's
+    /// permits): the default of `api.read_concurrency`.
     pub readers: u32,
 }
 
@@ -441,7 +442,7 @@ struct GameJson {
 }
 
 /// The `end` frame's status names (`docs/PROTOCOL.md` §3).
-fn status_name(status: Status) -> &'static str {
+pub(crate) fn status_name(status: Status) -> &'static str {
     match status {
         Status::Created => "created",
         Status::Started => "started",
@@ -461,7 +462,7 @@ fn status_name(status: Status) -> &'static str {
     }
 }
 
-fn result_token(outcome: Outcome) -> &'static str {
+pub(crate) fn result_token(outcome: Outcome) -> &'static str {
     match outcome {
         Outcome::None => "*",
         Outcome::White => "1-0",

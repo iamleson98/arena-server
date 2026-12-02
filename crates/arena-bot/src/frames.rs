@@ -114,6 +114,10 @@ pub struct EndFrame {
     pub st: String,
     pub res: String,
     pub c: Clocks,
+    /// The result of an archived game, the answer to a `sub` for a game that left memory: final,
+    /// `v` is the plies plus one (no gap check) and the sender holds no seat.
+    #[serde(default)]
+    pub arch: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -243,6 +247,16 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(f, Frame::Move(m) if m.v == 3 && m.c.b == 99));
+        let f: Frame = serde_json::from_str(
+            r#"{"t":"end","d":{"g":"0000000a","v":8,"st":"resign","res":"1-0","c":{"w":1,"b":2},"arch":true}}"#,
+        )
+        .unwrap();
+        assert!(matches!(f, Frame::End(e) if e.arch && e.v == 8));
+        let f: Frame = serde_json::from_str(
+            r#"{"t":"end","d":{"g":"0000000a","v":8,"st":"resign","res":"1-0","c":{"w":1,"b":2}}}"#,
+        )
+        .unwrap();
+        assert!(matches!(f, Frame::End(e) if !e.arch));
         let f: Frame = serde_json::from_str(r#"{"t":"seek-ok","d":{"id":1}}"#).unwrap();
         assert!(matches!(f, Frame::SeekOk(_)));
         // A frame type the protocol does not list is a parse error, which the run reports.

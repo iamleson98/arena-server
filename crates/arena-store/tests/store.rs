@@ -3,7 +3,7 @@
 mod common;
 
 use arena_core::{
-    codec::{CodecError, JournalRec, Outcome},
+    codec::{CodecError, JournalRec, Outcome, Status},
     glicko2::RATING_FLOOR,
 };
 use arena_store::{
@@ -101,6 +101,52 @@ async fn batch_round_trip() {
     assert_eq!(read.summary.plies, 16);
     assert!(store.reader.game(101).await.unwrap().is_none());
     assert_eq!(store.writer.stats().batches, 1);
+}
+
+#[tokio::test]
+async fn game_result_reads_status_outcome_plies_and_each_sides_last_clock() {
+    let (_dir, _cfg, mut store) = open().await;
+    let full = ended(300, 1, 2, Outcome::White, 1_800_000_100_000);
+    let mut one = ended(301, 1, 2, Outcome::Black, 1_800_000_100_001);
+    one.moves.truncate(1);
+    one.clk_cs.truncate(1);
+    let mut none = ended(302, 1, 2, Outcome::None, 1_800_000_100_002);
+    none.moves.clear();
+    none.clk_cs.clear();
+    none.status = Status::NoStart;
+    store
+        .writer
+        .write_batch(&[], &[full.clone(), one.clone(), none])
+        .await
+        .unwrap();
+
+    let end = store.reader.game_result(300).await.unwrap().unwrap();
+    assert_eq!(
+        (end.status, end.outcome, end.plies),
+        (Status::Resign, Outcome::White, 16)
+    );
+    // Ply 15 is white's last move, ply 16 black's.
+    assert_eq!(
+        (end.white_cs, end.black_cs),
+        (full.clk_cs[14], full.clk_cs[15])
+    );
+
+    let end = store.reader.game_result(301).await.unwrap().unwrap();
+    assert_eq!((end.plies, end.outcome), (1, Outcome::Black));
+    assert_eq!((end.white_cs, end.black_cs), (one.clk_cs[0], 18_000));
+
+    let end = store.reader.game_result(302).await.unwrap().unwrap();
+    assert_eq!(
+        (
+            end.status,
+            end.outcome,
+            end.plies,
+            end.white_cs,
+            end.black_cs
+        ),
+        (Status::NoStart, Outcome::None, 0, 18_000, 18_000)
+    );
+    assert!(store.reader.game_result(303).await.unwrap().is_none());
 }
 
 #[tokio::test]

@@ -789,7 +789,7 @@ pub fn check_game(rec: &GameRec, arch: &Archived, kills: &[Kill], opts: &Opts) -
             }
         },
     }
-    if let Some(end) = &rec.end {
+    if let Some(end) = rec.end.as_ref().filter(|end| !end.arch) {
         let archived = arch.moves.join(" ");
         if end.moves != archived {
             bad(

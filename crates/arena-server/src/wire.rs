@@ -568,6 +568,36 @@ pub fn write_end(
     white_cs: u32,
     black_cs: u32,
 ) {
+    end_fields(buf, gid, v, status, result, white_cs, black_cs);
+    close(buf);
+}
+
+/// `end` of an archived game, the answer to a `sub` for a game that left memory. The same
+/// fields plus `"arch":true`: the end is final, `v` is the game's plies plus one (not an event
+/// count), the client adopts it without a gap check and takes no seat.
+pub fn write_end_arch(
+    buf: &mut BytesMut,
+    gid: &[u8; 8],
+    v: u32,
+    status: &str,
+    result: &str,
+    white_cs: u32,
+    black_cs: u32,
+) {
+    end_fields(buf, gid, v, status, result, white_cs, black_cs);
+    buf.put_slice(b",\"arch\":true");
+    close(buf);
+}
+
+fn end_fields(
+    buf: &mut BytesMut,
+    gid: &[u8; 8],
+    v: u32,
+    status: &str,
+    result: &str,
+    white_cs: u32,
+    black_cs: u32,
+) {
     open(buf, "end");
     put_gid(buf, gid);
     buf.put_slice(b",\"v\":");
@@ -578,7 +608,6 @@ pub fn write_end(
     put_json_str(buf, result);
     buf.put_u8(b',');
     put_clock_pair(buf, white_cs, black_cs);
-    close(buf);
 }
 
 /// `offer`: a draw offer was made (`on`) or cleared by `by`'s opponent or a move.
@@ -1254,6 +1283,13 @@ mod tests {
         buf.clear();
         write_end(&mut buf, gid, 9, "mate", "1-0", 10, 0);
         assert_eq!(json(&buf)["d"]["res"], "1-0");
+        assert!(json(&buf)["d"].get("arch").is_none());
+        buf.clear();
+        write_end_arch(&mut buf, gid, 10, "resign", "0-1", 7, 8);
+        assert_eq!(
+            std::str::from_utf8(&buf).unwrap(),
+            "{\"t\":\"end\",\"d\":{\"g\":\"0000000a\",\"v\":10,\"st\":\"resign\",\"res\":\"0-1\",\"c\":{\"w\":7,\"b\":8},\"arch\":true}}"
+        );
         buf.clear();
         write_offer(&mut buf, gid, 4, Color::Black, false);
         let v = json(&buf);

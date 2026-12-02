@@ -4,6 +4,7 @@
 
 pub mod admin;
 pub mod admission;
+pub mod archive_answer;
 pub mod auth;
 pub mod backup;
 pub mod bucket;

@@ -11,8 +11,8 @@
 //! 5. start the journal driver: the recovery's snapshots and the aborted games (refused or
 //!    failed recoveries arrive as `Ended` plus an `End` record) go through the normal path;
 //!    wait until all of it is durable;
-//! 6. only then the lobby, rotation, the TRUNCATE checkpoints, the backup timer and the
-//!    listener start, and the server becomes ready. The lobby's index of users in a live game
+//! 6. only then the lobby, the archive answer task (`sub` for a game that left memory), rotation,
+//!    the TRUNCATE checkpoints, the backup timer and the listener start, and the server becomes ready. The lobby's index of users in a live game
 //!    ([`LiveSet`]) is filled with the recovered games before any of this, so a recovered player
 //!    is refused a second game and admitted while the server sheds. Recovered players come back through the normal ticket or resume
 //!    path.
@@ -20,8 +20,10 @@
 //! # Stop ([`Running::shutdown`])
 //!
 //! The lobby stops first (no game is created during a drain), then `Server::shutdown` (drain,
-//! `reconnect` frames, shards snapshot and stop) runs while the driver keeps writing and a backup
-//! in progress is cancelled (never awaited), then the driver's final flush of every buffer and a
+//! `reconnect` frames, shards freeze their games and snapshot them, then stop) runs while the
+//! driver keeps writing the snapshots and a backup in progress is cancelled (never awaited);
+//! the archive answer task keeps answering until the sockets are closed and stops right after
+//! (a `sub` it can no longer take is answered `err busy`). Then the driver's final flush of every buffer and a
 //! TRUNCATE checkpoint. Anything the flush could not write (records, ended games, buffered
 //! records) is reported in [`ShutdownReport::lost_records`] and the binary exits non-zero.
 //!
@@ -44,6 +46,7 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep};
 
+use crate::archive_answer::{self, ArchiveAnswer, ArchiveTask};
 use crate::auth::Auth;
 use crate::backup::{self, BackupHandle, BackupParams, StoreCopier};
 use crate::config::{Config, ConfigError};
@@ -135,6 +138,9 @@ pub struct Running {
     pub live: Arc<LiveSet>,
     /// Lobby gauges and counters.
     pub lobby_stats: Arc<LobbyStats>,
+    /// The archive answer's queue and counters; `None` with the in-memory journal (a `sub` for
+    /// a game that is not in memory is answered `err gone` at once).
+    pub archive: Option<Arc<ArchiveAnswer>>,
     /// The read side of the store (REST, profiles); `None` with the in-memory journal.
     pub reader: Option<Arc<Reader>>,
     /// Driver, rotation, backup and checkpoint series; `None` with the in-memory journal.
@@ -143,6 +149,7 @@ pub struct Running {
     supervisor: Supervisor,
     journal: Journal,
     lobby: LobbyTask,
+    archive_task: Option<ArchiveTask>,
 }
 
 /// What a stop left undone (all zero and `true` on a clean stop).
@@ -167,7 +174,16 @@ impl Running {
         let shards = self.server.journals();
         let store = self.store_metrics.clone();
         let lobby = Arc::clone(&self.lobby_stats);
-        Arc::new(move || expose::render(&ctx, &shards, store.as_deref(), Some(&lobby)))
+        let archive = self.archive.clone();
+        Arc::new(move || {
+            expose::render(
+                &ctx,
+                &shards,
+                store.as_deref(),
+                Some(&lobby),
+                archive.as_deref(),
+            )
+        })
     }
 
     /// Orderly stop; see the module docs.
@@ -177,6 +193,7 @@ impl Running {
             journal,
             supervisor,
             lobby,
+            archive_task,
             ..
         } = self;
         supervisor.begin_shutdown();
@@ -195,9 +212,13 @@ impl Running {
         let mut run = run;
         run.watchdog.abort();
         run.disk_gauge.abort();
-        // The driver keeps writing while the server drains: the shards' last snapshots and the
-        // `end` frames waiting for their commit. A backup copy in progress is cancelled, not
-        // awaited: it must not delay the stop (the next copy removes its `.partial`).
+        // The driver keeps writing while the server drains: the shards' last snapshots, and the
+        // `End` of a game whose result was decided before its shard froze (a command stepped
+        // before `Input::Drain`, or a flag settled by it: the socket layer's `reconnect` goes out
+        // before the shards drain). Its `end` frame is released when that commit lands, if the
+        // socket is still open; otherwise the archive answers the client's next `sub`. A backup
+        // copy in progress is cancelled, not awaited: it must not delay the stop (the next copy
+        // removes its `.partial`).
         let backup = run.backup.take();
         let stop_backup = async {
             if let Some(backup) = backup {
@@ -205,6 +226,9 @@ impl Running {
             }
         };
         let _ = tokio::join!(stop_backup, server.shutdown());
+        if let Some(task) = archive_task {
+            task.stop().await;
+        }
         match run.driver.stop().await {
             Ok(exit) => {
                 report.lost_records = exit.lost_records;
@@ -228,6 +252,9 @@ impl Running {
         self.supervisor.begin_shutdown();
         self.server.ctx.admission.set_unready(true);
         self.lobby.abort();
+        if let Some(task) = &self.archive_task {
+            task.abort();
+        }
         if let Journal::Store(run) = self.journal {
             let _ = tokio::time::timeout(budget, run.driver.stop()).await;
         }
@@ -300,6 +327,7 @@ pub fn start_memory(config: &Config, params: StartParams) -> Result<Running, Sta
         params.tls,
         Arc::clone(&parts.notices),
         Arc::clone(&live) as Arc<dyn LiveGames>,
+        false,
         &supervisor,
     )?;
     let double = CommitDouble::spawn(server.journals(), Duration::from_millis(5));
@@ -311,12 +339,14 @@ pub fn start_memory(config: &Config, params: StartParams) -> Result<Running, Sta
         id_gen,
         live,
         lobby_stats: stats,
+        archive: None,
         reader: None,
         store_metrics: None,
         failures,
         supervisor,
         journal: Journal::Memory(double),
         lobby,
+        archive_task: None,
     })
 }
 
@@ -355,7 +385,8 @@ pub async fn recover_and_start(
     );
 
     let outcomes = Arc::new(AtomicUsize::new(0));
-    let parts = LobbyParts::new(config, params.notices);
+    let (archive, archive_rx) = ArchiveAnswer::new(config.archive_answer.queue);
+    let parts = LobbyParts::new(config, archive.notice_handler(params.notices));
     let (live, stats) = (Arc::clone(&parts.live), Arc::clone(&parts.stats));
     let notices = counting(Arc::clone(&parts.notices), Arc::clone(&outcomes));
     let mut server = Server::start_shards(
@@ -364,9 +395,11 @@ pub async fn recover_and_start(
         params.tls,
         notices,
         Arc::clone(&live) as Arc<dyn LiveGames>,
+        true,
         &supervisor,
     )?;
     server.ctx.admission.set_unready(true);
+    archive.attach(Arc::clone(&server.ctx.registry) as Arc<dyn archive_answer::Frames>);
 
     let metrics = StoreMetrics::new(checkpointer.stats());
     let recovered = recovery.games.len();
@@ -441,6 +474,13 @@ pub async fn recover_and_start(
         None => None,
     };
 
+    let archive_task = archive_answer::spawn(
+        Arc::clone(&reader),
+        Arc::clone(&archive),
+        archive_rx,
+        config.archive_answer.permits,
+        supervisor.guard("archive-answer"),
+    );
     let id_gen = Arc::new(Mutex::new(id_gen));
     let lobby = parts.spawn(
         config,
@@ -462,6 +502,7 @@ pub async fn recover_and_start(
         id_gen,
         live,
         lobby_stats: stats,
+        archive: Some(archive),
         reader: Some(reader),
         store_metrics: Some(metrics),
         failures,
@@ -475,6 +516,7 @@ pub async fn recover_and_start(
             disk_gauge,
         })),
         lobby,
+        archive_task: Some(archive_task),
     })
 }
 

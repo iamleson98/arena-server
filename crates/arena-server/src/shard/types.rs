@@ -51,6 +51,8 @@ pub struct GameHandle {
     pub shard: u16,
     pub key: u32,
     pub generation: u32,
+    /// The game's id, so a command for an evicted game is answered `err gone` with its `g`.
+    pub game_id: u64,
 }
 
 fn mix64(mut x: u64) -> u64 {
@@ -289,6 +291,13 @@ pub enum Notice {
         game_id: u64,
         handle: GameHandle,
     },
+    /// A `sub` named a game this shard does not hold (never created, or finished and evicted)
+    /// and [`ShardConfig::sub_miss_notice`] is set: the shard sent nothing, whoever handles the
+    /// notice answers `conn` (the archive answer task: `end` with `arch`, else `err gone`).
+    SubMiss {
+        conn: ConnRef,
+        game_id: u64,
+    },
     /// The game's `End` record is committed: its two players may rematch. Always travels as a
     /// [`GatedNotice`] on the `End` record, never directly, so a rematch's `Create` can never
     /// commit before this game's `End` (a crash would recover two live games for one pair).
@@ -460,6 +469,9 @@ pub struct ShardConfig {
     pub flag_slack_cs: u64,
     /// Wall-clock milliseconds at monotonic zero, to turn centiseconds into `ts`/`recv_ms`.
     pub wall_base_ms: u64,
+    /// A `sub` for a game the shard does not hold emits [`Notice::SubMiss`] instead of
+    /// answering `err gone`: the archive may know the result.
+    pub sub_miss_notice: bool,
 }
 
 impl Default for ShardConfig {
@@ -472,6 +484,7 @@ impl Default for ShardConfig {
             recovery_pause_cs: 3_000,
             flag_slack_cs: FLAG_DRAIN_SLACK_CS,
             wall_base_ms: 0,
+            sub_miss_notice: false,
         }
     }
 }

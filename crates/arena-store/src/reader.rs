@@ -41,6 +41,10 @@ const SELECT_GAME: &str = concat!(
     ", g.archive FROM game g WHERE g.id = ?"
 );
 
+/// The result of one archived game, nothing else: what a late `sub` is answered with.
+const SELECT_END: &str =
+    "SELECT status, outcome, plies, initial_cs, archive FROM game WHERE id = ?";
+
 /// Newest first; the cursor is the last `(ended_ms, game_id)` of the previous page.
 const SELECT_USER_GAMES: &str = concat!(
     "SELECT ",
@@ -84,6 +88,18 @@ impl GameSummary {
             game_id: self.header.game_id,
         }
     }
+}
+
+/// The result of an archived game, without its moves and rating (see [`Reader::game_result`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GameEnd {
+    pub status: Status,
+    pub outcome: Outcome,
+    pub plies: u32,
+    /// Each side's clock after its last move (the initial time while it has not moved), in
+    /// centiseconds. Time spent after that move is not archived.
+    pub white_cs: u32,
+    pub black_cs: u32,
 }
 
 /// An archived game with its decoded moves and clocks.
@@ -217,6 +233,38 @@ impl Reader {
             summary: summary(&row)?,
             moves,
             clk_cs,
+        }))
+    }
+
+    /// The result of an archived game: status, outcome, plies and each side's last clock; `None`
+    /// when the game is not archived. Cheaper than [`Reader::game`]: one column set, no
+    /// summary, no rating.
+    pub async fn game_result(&self, id: u64) -> Result<Option<GameEnd>, StoreError> {
+        let Some(row) = sqlx::query(SELECT_END)
+            .bind(to_i64(id, "game id")?)
+            .fetch_optional(&self.pool)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let initial: u32 = small(row.try_get(3)?, "initial_cs")?;
+        let (_, clk_cs) = decode_archive(row.try_get::<&[u8], _>(4)?)?;
+        let plies: u32 = small(row.try_get(2)?, "plies")?;
+        // `clk_cs[i]` is the mover's clock after ply `i + 1`: white moves at even indices.
+        let last = |parity: usize| {
+            clk_cs
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(i, _)| i % 2 == parity)
+                .map_or(initial, |(_, &cs)| cs)
+        };
+        Ok(Some(GameEnd {
+            status: status_from_i64(row.try_get(0)?)?,
+            outcome: outcome_from_i64(row.try_get(1)?)?,
+            plies,
+            white_cs: last(0),
+            black_cs: last(1),
         }))
     }
 

@@ -44,6 +44,7 @@ pub struct Config {
     pub journal: JournalSection,
     pub backup: BackupSection,
     pub lobby: LobbySection,
+    pub archive_answer: ArchiveAnswerSection,
     pub api: ApiSection,
     pub log: Log,
     pub dev: Dev,
@@ -309,6 +310,18 @@ pub struct LobbySection {
     pub max_rematches: usize,
 }
 
+/// The answer to a `sub` for a game that is no longer in memory: its archived result
+/// (`docs/ARCHITECTURE.md` §5, `docs/PROTOCOL.md` §3 `end` with `arch`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ArchiveAnswerSection {
+    /// Lookups that may wait for the task; a full queue answers `err busy` with the game id.
+    pub queue: usize,
+    /// Reader connections the task uses at once, taken out of `store.readers`: the REST API's
+    /// default `api.read_concurrency` is what remains (at least 1).
+    pub permits: usize,
+}
+
 /// The authenticated REST API of the portal on the admin listener (`docs/PROTOCOL.md` §6).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -316,7 +329,7 @@ pub struct ApiSection {
     /// File with the bearer key (at least 32 characters, for example `openssl rand -hex 32`),
     /// read at start. Unset: no `/api/v1` routes are served.
     pub key_file: Option<PathBuf>,
-    /// Reads running at once; 0 means `store.readers` (the size of the reader pool).
+    /// Reads running at once; 0 means `store.readers` minus `archive_answer.permits` (at least 1).
     pub read_concurrency: usize,
     /// Authenticated requests per second, and the burst.
     pub rate_per_s: u32,
@@ -490,6 +503,15 @@ impl Default for LobbySection {
     }
 }
 
+impl Default for ArchiveAnswerSection {
+    fn default() -> Self {
+        Self {
+            queue: 4_096,
+            permits: 2,
+        }
+    }
+}
+
 impl Default for ApiSection {
     fn default() -> Self {
         Self {
@@ -602,6 +624,7 @@ impl Config {
         let s = &self.store;
         let lobby = &self.lobby;
         let api = &self.api;
+        let archive = &self.archive_answer;
         let checks: &[(bool, &str)] = &[
             (
                 (1..=1024).contains(&self.shards.count),
@@ -757,6 +780,14 @@ impl Config {
                     && lobby.rematch_window_ms >= lobby.rematch_ttl_ms
                     && lobby.max_rematches >= 1,
                 "lobby.rematch_ttl_ms must be at least 1000, rematch_window_ms at least rematch_ttl_ms, and max_rematches at least 1",
+            ),
+            (
+                archive.queue >= 1 && (1..=s.readers as usize).contains(&archive.permits),
+                "archive_answer.queue must be at least 1 and archive_answer.permits 1..=store.readers",
+            ),
+            (
+                api.key_file.is_none() || archive.permits < s.readers as usize,
+                "archive_answer.permits must be below store.readers while api.key_file is set: the REST API needs a reader connection of its own",
             ),
             (
                 api.rate_per_s >= 1 && api.rate_burst >= 1 && api.read_concurrency <= 1_024,
@@ -1004,6 +1035,10 @@ mod tests {
             (l.rematch_window_ms, l.rematch_ttl_ms, l.max_rematches),
             (120_000, 60_000, 20_000)
         );
+        assert_eq!(
+            (c.archive_answer.queue, c.archive_answer.permits),
+            (4_096, 2)
+        );
         assert!(c.api.key_file.is_none(), "no REST API without a key");
         for (key, value) in [
             ("ARENA__LOBBY__WAVE_AT", "1"),
@@ -1015,6 +1050,9 @@ mod tests {
             ("ARENA__LOBBY__REMATCH_TTL_MS", "10"),
             ("ARENA__LOBBY__REMATCH_WINDOW_MS", "1000"),
             ("ARENA__LOBBY__MAX_REMATCHES", "0"),
+            ("ARENA__ARCHIVE_ANSWER__QUEUE", "0"),
+            ("ARENA__ARCHIVE_ANSWER__PERMITS", "0"),
+            ("ARENA__ARCHIVE_ANSWER__PERMITS", "5"),
             ("ARENA__API__RATE_PER_S", "0"),
             ("ARENA__API__READ_CONCURRENCY", "5000"),
         ] {
@@ -1024,6 +1062,28 @@ mod tests {
                 "{key}={value}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn the_archive_answer_leaves_a_reader_connection_to_the_rest_api() {
+        let all = [
+            ("ARENA__STORE__READERS", "4"),
+            ("ARENA__ARCHIVE_ANSWER__PERMITS", "4"),
+        ];
+        // Without an API key nothing reads for REST: all of them may go to the archive answer.
+        assert!(Config::load(None, env(&all)).is_ok());
+        let with_key = [all[0], all[1], ("ARENA__API__KEY_FILE", "/run/api.key")];
+        let err = Config::load(None, env(&with_key)).unwrap_err();
+        let ConfigError::Invalid(message) = err else {
+            panic!("expected Invalid");
+        };
+        assert!(message.contains("archive_answer.permits") && message.contains("store.readers"));
+        let fewer = [
+            ("ARENA__ARCHIVE_ANSWER__PERMITS", "3"),
+            with_key[0],
+            with_key[2],
+        ];
+        assert!(Config::load(None, env(&fewer)).is_ok());
     }
 
     #[test]
