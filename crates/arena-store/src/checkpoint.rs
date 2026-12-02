@@ -5,7 +5,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
     },
 };
 
@@ -33,6 +33,32 @@ pub struct CheckpointStats {
     failures: AtomicU64,
     wal_bytes: AtomicU64,
     peak_wal_bytes: AtomicU64,
+    /// Live [`TruncatePause`] guards.
+    pauses: AtomicU32,
+    /// Ticks where the WAL was over the limit but a pause held the TRUNCATE back.
+    deferred: AtomicU64,
+}
+
+/// While a guard lives no TRUNCATE runs (PASSIVE checkpoints continue), so the WAL is not reset
+/// under a backup or another long reader. Dropping the guard resumes it.
+#[derive(Debug)]
+pub struct TruncatePause {
+    stats: Arc<CheckpointStats>,
+}
+
+impl TruncatePause {
+    fn new(stats: &Arc<CheckpointStats>) -> Self {
+        stats.pauses.fetch_add(1, Ordering::AcqRel);
+        Self {
+            stats: Arc::clone(stats),
+        }
+    }
+}
+
+impl Drop for TruncatePause {
+    fn drop(&mut self) {
+        self.stats.pauses.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl CheckpointStats {
@@ -61,6 +87,11 @@ impl CheckpointStats {
     pub fn peak_wal_bytes(&self) -> u64 {
         self.peak_wal_bytes.load(Ordering::Relaxed)
     }
+
+    /// Ticks where a TRUNCATE was due but a [`TruncatePause`] held it back.
+    pub fn deferred(&self) -> u64 {
+        self.deferred.load(Ordering::Relaxed)
+    }
 }
 
 pub struct Checkpointer {
@@ -86,6 +117,12 @@ impl Checkpointer {
         Arc::clone(&self.stats)
     }
 
+    /// Holds TRUNCATE back until the guard is dropped (see [`TruncatePause`]); works before
+    /// and after [`spawn`](Self::spawn) (use [`CheckpointHandle::pause_truncate`] after).
+    pub fn pause_truncate(&self) -> TruncatePause {
+        TruncatePause::new(&self.stats)
+    }
+
     /// Samples the WAL size; runs TRUNCATE when it is over the limit, else PASSIVE when
     /// `passive_due`. Returns what ran.
     pub async fn tick(&mut self, passive_due: bool) -> Result<Option<CheckpointKind>, StoreError> {
@@ -94,7 +131,12 @@ impl Checkpointer {
             .map_or(0, |m| m.len());
         self.stats.wal_bytes.store(size, Ordering::Relaxed);
         self.stats.peak_wal_bytes.fetch_max(size, Ordering::Relaxed);
-        let kind = if size > self.cfg.truncate_above_bytes {
+        let truncate_due = size > self.cfg.truncate_above_bytes;
+        let paused = self.stats.pauses.load(Ordering::Acquire) > 0;
+        if truncate_due && paused {
+            self.stats.deferred.fetch_add(1, Ordering::Relaxed);
+        }
+        let kind = if truncate_due && !paused {
             CheckpointKind::Truncate
         } else if passive_due {
             CheckpointKind::Passive
@@ -105,10 +147,23 @@ impl Checkpointer {
             CheckpointKind::Passive => (PASSIVE, &self.stats.passive),
             CheckpointKind::Truncate => (TRUNCATE, &self.stats.truncate),
         };
-        let row = sqlx::query(sql).fetch_one(&mut self.conn).await?;
-        counter.fetch_add(1, Ordering::Relaxed);
-        if row.try_get::<i64, _>(0)? != 0 {
-            self.stats.busy.fetch_add(1, Ordering::Relaxed);
+        // A busy TRUNCATE (readers still on the old WAL after `truncate_busy_timeout`) is only
+        // counted: the next tick tries again, and the writer was blocked for that timeout at
+        // most.
+        match sqlx::query(sql).fetch_one(&mut self.conn).await {
+            Ok(row) => {
+                counter.fetch_add(1, Ordering::Relaxed);
+                if row.try_get::<i64, _>(0)? != 0 {
+                    self.stats.busy.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Err(e) => {
+                let e = StoreError::from(e);
+                if !e.is_busy() {
+                    return Err(e);
+                }
+                self.stats.busy.fetch_add(1, Ordering::Relaxed);
+            }
         }
         Ok(Some(kind))
     }
@@ -155,6 +210,11 @@ pub struct CheckpointHandle {
 impl CheckpointHandle {
     pub fn stats(&self) -> &Arc<CheckpointStats> {
         &self.stats
+    }
+
+    /// Holds TRUNCATE back until the guard is dropped (see [`TruncatePause`]).
+    pub fn pause_truncate(&self) -> TruncatePause {
+        TruncatePause::new(&self.stats)
     }
 
     /// Stops the task and waits for it.

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use arena_core::codec::JournalRec;
 use arena_store::{CheckpointConfig, Store, StoreConfig, Writer};
-use common::{config, mv};
+use common::{close, config, mv, probe};
 
 const BATCHES: u64 = 1500;
 const PER_BATCH: u64 = 200;
@@ -23,6 +23,7 @@ fn small_limit(mut cfg: StoreConfig) -> StoreConfig {
         sample_every: Duration::from_millis(10),
         passive_every: Duration::from_millis(100),
         truncate_above_bytes: LIMIT,
+        truncate_busy_timeout: Duration::from_millis(20),
     };
     cfg
 }
@@ -84,4 +85,82 @@ async fn without_the_checkpointer_the_wal_grows_past_that_bound() {
         len > 4 * LIMIT,
         "WAL only {len} bytes: the bound above proves nothing"
     );
+}
+
+#[tokio::test]
+async fn a_long_reader_does_not_stall_the_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = config(dir.path());
+    cfg.checkpoint = CheckpointConfig {
+        truncate_above_bytes: 64 * 1024,
+        ..CheckpointConfig::default()
+    };
+    let store = Store::open(&cfg).await.unwrap();
+    let mut writer = store.writer;
+    writer.write_batch(&batch(0), &[]).await.unwrap();
+
+    // A reader that sits on an old WAL snapshot for the whole run: every TRUNCATE finds it.
+    let mut reader = probe(&cfg).await;
+    sqlx::query("BEGIN").execute(&mut reader).await.unwrap();
+    sqlx::query("SELECT COUNT(*) FROM journal_0")
+        .fetch_one(&mut reader)
+        .await
+        .unwrap();
+
+    let handle = store.checkpointer.spawn();
+    let stats = handle.stats().clone();
+    let started = std::time::Instant::now();
+    let mut worst = Duration::ZERO;
+    let mut n = 1;
+    while started.elapsed() < Duration::from_millis(1500) {
+        let info = writer.write_batch(&batch(n), &[]).await.unwrap();
+        worst = worst.max(info.latency);
+        n += 1;
+        tokio::time::sleep(Duration::from_millis(3)).await;
+    }
+    handle.shutdown().await;
+    sqlx::query("ROLLBACK").execute(&mut reader).await.unwrap();
+    close(reader).await;
+
+    eprintln!(
+        "{n} batches, worst commit {worst:?}, truncate busy {}",
+        stats.busy()
+    );
+    assert!(stats.busy() > 0, "a TRUNCATE must have hit the reader");
+    assert!(
+        worst < Duration::from_millis(300),
+        "writer stalled {worst:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_pause_holds_truncate_back_until_the_guard_drops() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = small_limit(config(dir.path()));
+    let mut store = Store::open(&cfg).await.unwrap();
+    for n in 0..BATCHES / 3 {
+        store.writer.write_batch(&batch(n), &[]).await.unwrap();
+    }
+    assert!(wal_len(&cfg) > LIMIT);
+
+    let pause = store.checkpointer.pause_truncate();
+    let second = store.checkpointer.pause_truncate();
+    assert_eq!(store.checkpointer.tick(false).await.unwrap(), None);
+    assert_eq!(
+        store.checkpointer.tick(true).await.unwrap(),
+        Some(arena_store::CheckpointKind::Passive)
+    );
+    drop(pause);
+    assert_eq!(
+        store.checkpointer.tick(false).await.unwrap(),
+        None,
+        "one guard left"
+    );
+    drop(second);
+    assert_eq!(
+        store.checkpointer.tick(false).await.unwrap(),
+        Some(arena_store::CheckpointKind::Truncate)
+    );
+    let stats = store.checkpointer.stats();
+    assert_eq!((stats.deferred(), stats.truncate()), (3, 1));
 }

@@ -1,6 +1,8 @@
 //! The read side: a pool of `query_only` connections. Every query is a constant with bound
 //! parameters.
 
+use std::{path::PathBuf, time::Duration};
+
 use arena_core::{
     codec::{CreateRec, Outcome, Status, decode_archive},
     glicko2::{Rating, RatingChange},
@@ -9,10 +11,11 @@ use sqlx::{Row, SqlitePool, sqlite::SqlitePoolOptions, sqlite::SqliteRow};
 
 use crate::{
     archive::{SELECT_RATING, rating_from_row},
+    checkpoint::TruncatePause,
     config::StoreConfig,
     conn,
     error::StoreError,
-    pgn,
+    files, pgn,
     recovery::{self, Recovery},
     types::{
         RATING_APPLIED, RATING_FAILED, RATING_UNRATED, RatingOutcome, from_i64, outcome_from_i64,
@@ -27,7 +30,8 @@ macro_rules! summary_columns {
     () => {
         "g.id, g.white, g.black, g.initial_cs, g.increment_cs, g.rated, g.perf, g.flags, \
          g.source_id, g.start_ms, g.end_ms, g.status, g.outcome, g.plies, g.rating_state, \
-         g.white_before, g.white_rd, g.white_delta, g.black_before, g.black_rd, g.black_delta"
+         g.white_before, g.white_rd, g.white_delta, g.black_before, g.black_rd, g.black_delta, \
+         g.feed_seq"
     };
 }
 
@@ -49,7 +53,7 @@ const SELECT_USER_GAMES: &str = concat!(
 const SELECT_FEED: &str = concat!(
     "SELECT ",
     summary_columns!(),
-    " FROM game g WHERE g.id > ? ORDER BY g.id LIMIT ?"
+    " FROM game g WHERE g.feed_seq > ? ORDER BY g.feed_seq LIMIT ?"
 );
 
 /// Position in a user's game list: the last item of the previous page.
@@ -68,6 +72,8 @@ pub struct GameSummary {
     pub end_ms: u64,
     pub plies: u32,
     pub rating: RatingOutcome,
+    /// Commit order of the archive transaction: the position in [`Reader::feed`].
+    pub feed_seq: u64,
 }
 
 impl GameSummary {
@@ -137,12 +143,15 @@ fn summary(row: &SqliteRow) -> Result<GameSummary, StoreError> {
         end_ms: get(10, "end_ms")?,
         plies: small(row.try_get(13)?, "plies")?,
         rating,
+        feed_seq: get(21, "feed seq")?,
     })
 }
 
 #[derive(Clone)]
 pub struct Reader {
     pub(crate) pool: SqlitePool,
+    path: PathBuf,
+    busy_timeout: Duration,
 }
 
 impl Reader {
@@ -153,7 +162,45 @@ impl Reader {
             .acquire_timeout(cfg.reader_busy_timeout)
             .connect_with(conn::reader(cfg))
             .await?;
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            path: cfg.path.clone(),
+            busy_timeout: cfg.reader_busy_timeout,
+        })
+    }
+
+    /// Writes a consistent copy of the database to the new file `dest` (`VACUUM INTO` on a
+    /// dedicated read-only connection: it fails on the `query_only` pool). Writes continue
+    /// meanwhile; the copy holds every game committed before the call. The file is created
+    /// with mode 0600 and must not exist. The `pause` guard (from
+    /// [`Checkpointer::pause_truncate`](crate::Checkpointer::pause_truncate)) keeps the WAL from
+    /// being reset under the copy; hold it until this returns.
+    pub async fn backup_to(
+        &self,
+        dest: &std::path::Path,
+        _pause: &TruncatePause,
+    ) -> Result<(), StoreError> {
+        use sqlx::{ConnectOptions, Connection};
+        let dest_str = dest.to_str().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "backup path is not utf-8")
+        })?;
+        files::create_private(dest, true)?;
+        let result = async {
+            let mut conn = conn::backup(&self.path, self.busy_timeout)
+                .connect()
+                .await?;
+            let done = sqlx::query("VACUUM INTO ?")
+                .bind(dest_str)
+                .execute(&mut conn)
+                .await;
+            let _ = conn.close().await;
+            done.map(drop)
+        }
+        .await;
+        if result.is_err() {
+            let _ = std::fs::remove_file(dest);
+        }
+        Ok(result?)
     }
 
     /// An archived game with its moves and clocks.
@@ -165,7 +212,7 @@ impl Reader {
         else {
             return Ok(None);
         };
-        let (moves, clk_cs) = decode_archive(row.try_get::<&[u8], _>(21)?)?;
+        let (moves, clk_cs) = decode_archive(row.try_get::<&[u8], _>(22)?)?;
         Ok(Some(ArchivedGame {
             summary: summary(&row)?,
             moves,
@@ -197,11 +244,13 @@ impl Reader {
             .collect()
     }
 
-    /// Games with an id greater than `after`, ascending (ids are time ordered), at most
-    /// `limit` (capped at [`MAX_PAGE`]). Continue with the last id.
-    pub async fn feed(&self, after: u64, limit: u32) -> Result<Vec<GameSummary>, StoreError> {
+    /// Games archived after feed sequence `after_seq` (0 for the start), in commit order, at
+    /// most `limit` (capped at [`MAX_PAGE`]). Continue with the last [`GameSummary::feed_seq`].
+    /// Game ids are ordered by creation, not by end, so they cannot be the cursor: a game that
+    /// ends later never appears behind a cursor that already passed it.
+    pub async fn feed(&self, after_seq: u64, limit: u32) -> Result<Vec<GameSummary>, StoreError> {
         sqlx::query(SELECT_FEED)
-            .bind(to_i64(after, "game id")?)
+            .bind(to_i64(after_seq, "feed seq")?)
             .bind(i64::from(limit.min(MAX_PAGE)))
             .fetch_all(&self.pool)
             .await?

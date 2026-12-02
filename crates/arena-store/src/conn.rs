@@ -1,6 +1,6 @@
 //! Connection options: the pragmas of ARCHITECTURE section 6, per connection role.
 
-use std::path::Path;
+use std::{path::Path, time::Duration};
 
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous};
 
@@ -29,8 +29,16 @@ pub(crate) fn writer(cfg: &StoreConfig) -> SqliteConnectOptions {
 /// The checkpoint connection: its own connection, never auto-checkpoints either.
 pub(crate) fn checkpointer(cfg: &StoreConfig) -> SqliteConnectOptions {
     base(&cfg.path)
-        .busy_timeout(cfg.writer_busy_timeout)
+        .busy_timeout(cfg.checkpoint.truncate_busy_timeout)
         .pragma("wal_autocheckpoint", "0")
+}
+
+/// A dedicated read-only connection for `VACUUM INTO` (it fails on a `query_only` one).
+pub(crate) fn backup(path: &Path, busy_timeout: Duration) -> SqliteConnectOptions {
+    SqliteConnectOptions::new()
+        .filename(path)
+        .read_only(true)
+        .busy_timeout(busy_timeout)
 }
 
 /// Read pool connections: `query_only`, 512 MiB mmap.

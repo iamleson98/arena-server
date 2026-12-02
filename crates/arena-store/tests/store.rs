@@ -2,9 +2,14 @@
 
 mod common;
 
-use arena_core::{codec::Outcome, glicko2::RATING_FLOOR};
-use arena_store::{GameCursor, RatingOutcome, Store, StoreConfig, StoreError, Writer};
-use common::{close, config, count, create, end_rec, ended, moves, probe};
+use arena_core::{
+    codec::{CodecError, JournalRec, Outcome},
+    glicko2::RATING_FLOOR,
+};
+use arena_store::{
+    GameCursor, QuarantineReason, RatingOutcome, Store, StoreConfig, StoreError, Writer,
+};
+use common::{close, config, count, create, end_rec, ended, header, moves, probe, snapshot};
 
 async fn open() -> (tempfile::TempDir, StoreConfig, Store) {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -305,7 +310,9 @@ async fn busy_is_retried_a_bounded_number_of_times() {
         .unwrap();
     let records = [create(1, 1, 2)];
     match store.writer.write_batch(&records, &[]).await {
-        Err(StoreError::Busy { retries: 3 }) => {}
+        Err(e @ StoreError::Busy { retries: 3 }) => {
+            assert_eq!(e.class(), arena_store::ErrorClass::Retriable);
+        }
         other => panic!("expected Busy after 3 retries, got {other:?}"),
     }
     assert_eq!(
@@ -395,19 +402,208 @@ async fn user_games_page_newest_first_with_a_stable_cursor() {
 }
 
 #[tokio::test]
-async fn feed_continues_after_an_id() {
+async fn the_feed_pages_by_commit_order_and_never_misses_a_game() {
     let (_dir, _cfg, mut store) = open().await;
-    for id in [10u64, 20, 30, 40, 50] {
-        let game = ended(id, 1, 2, Outcome::Draw, 1_800_000_000_000 + id);
-        store.writer.write_batch(&[], &[game]).await.unwrap();
-    }
-    let ids = |page: Vec<arena_store::GameSummary>| -> Vec<u64> {
-        page.iter().map(|g| g.header.game_id).collect()
+    let seqs = |page: &[arena_store::GameSummary]| -> Vec<(u64, u64)> {
+        page.iter()
+            .map(|g| (g.header.game_id, g.feed_seq))
+            .collect()
     };
-    assert_eq!(ids(store.reader.feed(0, 3).await.unwrap()), [10, 20, 30]);
-    assert_eq!(ids(store.reader.feed(30, 3).await.unwrap()), [40, 50]);
-    assert_eq!(ids(store.reader.feed(25, 1).await.unwrap()), [30]);
-    assert!(store.reader.feed(50, 3).await.unwrap().is_empty());
+    // Game 100 is created first but the short game 200 ends first.
+    let short = ended(200, 1, 2, Outcome::Draw, 1_800_000_010_000);
+    store.writer.write_batch(&[], &[short]).await.unwrap();
+    let first = store.reader.feed(0, 10).await.unwrap();
+    assert_eq!(seqs(&first), [(200, 1)]);
+    let cursor = first.last().unwrap().feed_seq;
+
+    // The older id ends later, behind a cursor that already passed it by id.
+    let long = ended(100, 3, 4, Outcome::White, 1_800_000_020_000);
+    store
+        .writer
+        .write_batch(&[], std::slice::from_ref(&long))
+        .await
+        .unwrap();
+    let second = store.reader.feed(cursor, 10).await.unwrap();
+    assert_eq!(seqs(&second), [(100, 2)]);
+
+    // A replay neither duplicates nor renumbers; both games appear once, in commit order.
+    store.writer.write_batch(&[], &[long]).await.unwrap();
+    let all = store.reader.feed(0, 10).await.unwrap();
+    assert_eq!(seqs(&all), [(200, 1), (100, 2)]);
+    assert!(store.reader.feed(2, 10).await.unwrap().is_empty());
+
+    // Paging: one game per page walks the whole feed.
+    let page = store.reader.feed(0, 1).await.unwrap();
+    assert_eq!(seqs(&page), [(200, 1)]);
+    let page = store.reader.feed(page[0].feed_seq, 1).await.unwrap();
+    assert_eq!(seqs(&page), [(100, 2)]);
+}
+
+#[tokio::test]
+async fn a_rolled_back_batch_does_not_burn_feed_numbers() {
+    let (_dir, cfg, mut store) = open().await;
+    let mut p = probe(&cfg).await;
+    sqlx::query(
+        "CREATE TRIGGER inject BEFORE INSERT ON user_game BEGIN SELECT RAISE(ABORT, 'injected'); END",
+    )
+    .execute(&mut p)
+    .await
+    .unwrap();
+    let game = ended(7, 1, 2, Outcome::Draw, 1_800_000_000_000);
+    assert!(
+        store
+            .writer
+            .write_batch(&[], std::slice::from_ref(&game))
+            .await
+            .is_err()
+    );
+    sqlx::query("DROP TRIGGER inject")
+        .execute(&mut p)
+        .await
+        .unwrap();
+    close(p).await;
+    store.writer.write_batch(&[], &[game]).await.unwrap();
+    let page = store.reader.feed(0, 10).await.unwrap();
+    assert_eq!(page.iter().map(|g| g.feed_seq).collect::<Vec<_>>(), [1]);
+}
+
+fn batch_ids(items: &[arena_store::Quarantined]) -> Vec<(u64, bool)> {
+    items.iter().map(|q| (q.game_id, q.ended)).collect()
+}
+
+#[tokio::test]
+async fn a_bad_ended_game_is_set_aside_and_the_rest_commits() {
+    let (_dir, cfg, mut store) = open().await;
+    let end_ms = 1_800_000_000_000;
+    let good_a = ended(10, 1, 2, Outcome::White, end_ms);
+    let mut bad_user = ended(11, 1, 2, Outcome::White, end_ms);
+    bad_user.header.white = i64::MAX as u64 + 1;
+    let mut too_long = ended(12, 3, 4, Outcome::Draw, end_ms);
+    too_long.moves = vec![0x1234; arena_core::codec::MAX_PLIES + 1];
+    too_long.clk_cs = vec![1000; arena_core::codec::MAX_PLIES + 1];
+    let mut mismatched = ended(13, 3, 4, Outcome::Draw, end_ms);
+    mismatched.clk_cs.pop();
+    let good_b = ended(14, 5, 6, Outcome::Black, end_ms);
+    let mut records = vec![create(10, 1, 2)];
+    records.extend(moves(10, 1, 2));
+
+    let info = store
+        .writer
+        .write_batch(&records, &[good_a, bad_user, too_long, mismatched, good_b])
+        .await
+        .unwrap();
+    assert_eq!((info.records, info.archived), (3, 2));
+    assert_eq!(
+        batch_ids(&info.quarantined),
+        [(11, true), (12, true), (13, true)]
+    );
+    assert_eq!(
+        info.quarantined[0].reason,
+        QuarantineReason::OutOfRange("user id")
+    );
+    assert_eq!(
+        info.quarantined[1].reason,
+        QuarantineReason::Codec(CodecError::TooLarge)
+    );
+    assert_eq!(
+        info.quarantined[2].reason,
+        QuarantineReason::Codec(CodecError::LengthMismatch)
+    );
+    assert_eq!(store.writer.stats().quarantined, 3);
+    assert_eq!(store.writer.stats().batches, 1);
+
+    let mut p = probe(&cfg).await;
+    assert_eq!(count(&mut p, "SELECT COUNT(*) FROM game").await, 2);
+    assert_eq!(count(&mut p, "SELECT COUNT(*) FROM journal_0").await, 3);
+    assert_eq!(count(&mut p, "SELECT COUNT(*) FROM user_game").await, 4);
+    // Only the committed games raised the id high-water mark.
+    assert_eq!(
+        count(&mut p, "SELECT value FROM meta WHERE key = 'id_high_water'").await,
+        14
+    );
+    close(p).await;
+    assert!(store.reader.game(11).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_bad_record_in_the_middle_of_a_good_batch_is_set_aside() {
+    let (_dir, cfg, mut store) = open().await;
+    let mut huge = match snapshot(5, 1, 2, 2) {
+        JournalRec::Snapshot(s) => s,
+        _ => unreachable!(),
+    };
+    huge.moves = vec![0x1234; arena_core::codec::MAX_PLIES + 1];
+    huge.clk_cs = vec![1000; arena_core::codec::MAX_PLIES + 1];
+    let mut absurd_user = header(6, 1, 2, true);
+    absurd_user.black = u64::MAX;
+    let mut records = vec![create(1, 1, 2)];
+    records.push(JournalRec::Snapshot(huge));
+    records.extend(moves(1, 1, 2));
+    records.push(JournalRec::Create(absurd_user));
+    records.push(JournalRec::Move(arena_core::codec::MoveRec {
+        game_id: u64::MAX,
+        ply: 1,
+        packed_move: 0,
+        clk_after_cs: 0,
+        recv_ms: 0,
+    }));
+    records.push(end_rec(1, Outcome::Draw, 1_800_000_000_000));
+
+    let info = store.writer.write_batch(&records, &[]).await.unwrap();
+    assert_eq!(info.records, 4);
+    assert_eq!(
+        batch_ids(&info.quarantined),
+        [(5, false), (6, false), (u64::MAX, false)]
+    );
+    assert_eq!(
+        info.quarantined[0].reason,
+        QuarantineReason::Codec(CodecError::TooLarge)
+    );
+    assert_eq!(
+        info.quarantined[1].reason,
+        QuarantineReason::OutOfRange("user id")
+    );
+    assert_eq!(
+        info.quarantined[2].reason,
+        QuarantineReason::OutOfRange("game id")
+    );
+    let mut p = probe(&cfg).await;
+    assert_eq!(count(&mut p, "SELECT COUNT(*) FROM journal_0").await, 4);
+    assert_eq!(
+        count(&mut p, "SELECT value FROM meta WHERE key = 'id_high_water'").await,
+        1
+    );
+    close(p).await;
+    // What was journaled is intact: the journal replays without a damaged row.
+    let rec = store.reader.recover().await.unwrap();
+    assert_eq!(rec.stats.bad_rows, 0);
+}
+
+#[tokio::test]
+async fn a_batch_of_only_bad_items_writes_nothing_and_is_not_an_error() {
+    let (_dir, cfg, mut store) = open().await;
+    let mut bad = ended(1, 1, 2, Outcome::White, 1_800_000_000_000);
+    bad.header.source_id = u64::MAX;
+    let info = store.writer.write_batch(&[], &[bad]).await.unwrap();
+    assert_eq!(
+        (info.records, info.archived, info.quarantined.len()),
+        (0, 0, 1)
+    );
+    assert_eq!(store.writer.stats().batches, 0);
+    let mut p = probe(&cfg).await;
+    assert_eq!(count(&mut p, "SELECT COUNT(*) FROM game").await, 0);
+    close(p).await;
+}
+
+#[test]
+fn errors_are_classified_for_the_drivers_policy() {
+    use arena_store::ErrorClass::{Fatal, Poison, Retriable};
+    assert_eq!(StoreError::Busy { retries: 3 }.class(), Retriable);
+    assert_eq!(StoreError::Codec(CodecError::TooLarge).class(), Poison);
+    assert_eq!(StoreError::OutOfRange("user id").class(), Poison);
+    assert_eq!(StoreError::Locked.class(), Fatal);
+    assert_eq!(StoreError::Corrupt("x").class(), Fatal);
+    assert_eq!(StoreError::NoRotationPending.class(), Fatal);
 }
 
 #[tokio::test]

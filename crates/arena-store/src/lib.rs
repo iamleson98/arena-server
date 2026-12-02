@@ -8,22 +8,26 @@ mod checkpoint;
 mod config;
 mod conn;
 mod error;
+mod files;
 mod pgn;
 mod reader;
 mod recovery;
 mod rotation;
 mod schema;
 mod types;
+mod validate;
 mod writer;
 
-pub use checkpoint::{CheckpointHandle, CheckpointKind, CheckpointStats, Checkpointer};
+pub use checkpoint::{
+    CheckpointHandle, CheckpointKind, CheckpointStats, Checkpointer, TruncatePause,
+};
 pub use config::{CheckpointConfig, PAGE_SIZE, StoreConfig};
-pub use error::StoreError;
+pub use error::{ErrorClass, StoreError};
 pub use reader::{ArchivedGame, GameCursor, GameSummary, MAX_PAGE, Reader};
 pub use recovery::{RecoveredGame, Recovery, RecoveryStats};
 pub use rotation::{RotationBegun, RotationFinished, Rotator};
 pub use schema::SCHEMA_VERSION;
-pub use types::{CommitInfo, EndedGame, RatingOutcome, WriterStats};
+pub use types::{CommitInfo, EndedGame, QuarantineReason, Quarantined, RatingOutcome, WriterStats};
 pub use writer::Writer;
 
 /// All four handles of one database.
@@ -35,7 +39,8 @@ pub struct Store {
 
 impl Store {
     /// Opens the database (creating and migrating it first), then the read pool and the
-    /// checkpoint connection.
+    /// checkpoint connection. [`StoreError::Locked`] when another `Store` or process has it
+    /// open (the lock lives in the [`Writer`]; keep the writer alive).
     pub async fn open(cfg: &StoreConfig) -> Result<Self, StoreError> {
         let writer = Writer::open(cfg).await?;
         let reader = Reader::open(cfg).await?;
@@ -45,6 +50,15 @@ impl Store {
             reader,
             checkpointer,
         })
+    }
+
+    /// A consistent backup of the database at `dest` (see [`Reader::backup_to`]), with TRUNCATE
+    /// checkpoints held back meanwhile. Needs the whole `Store`; after moving the checkpointer
+    /// into [`Checkpointer::spawn`] call [`Reader::backup_to`] with
+    /// [`CheckpointHandle::pause_truncate`] instead.
+    pub async fn backup_to(&self, dest: &std::path::Path) -> Result<(), StoreError> {
+        let pause = self.checkpointer.pause_truncate();
+        self.reader.backup_to(dest, &pause).await
     }
 }
 

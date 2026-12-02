@@ -8,11 +8,14 @@ CREATE TABLE meta(
 -- active_journal: 0 or 1, the journal table records are appended to.
 -- rotating: 1 between begin_rotation and finish_rotation (the other table still holds data).
 -- id_high_water: largest game id ever journaled or archived (for GameIdGen::resume).
+-- feed_seq: last `game.feed_seq` handed out; bumped inside the writer transaction that archives
+-- a game (single writer, so commit order equals seq order).
 INSERT INTO meta(key, value) VALUES
     ('schema_version', 0),
     ('active_journal', 0),
     ('rotating', 0),
-    ('id_high_water', 0);
+    ('id_high_water', 0),
+    ('feed_seq', 0);
 
 -- Append-only journal, two rotating tables, no secondary index. kind: 1 Create, 2 Move,
 -- 3 Snapshot, 4 End (the codec tags); ply: the move's ply, the snapshot's move count, else 0.
@@ -33,6 +36,8 @@ CREATE TABLE journal_1(
 
 -- One row per finished game. rating_state: 0 unrated, 1 applied, 2 failed (RatingError or
 -- self play); the six rating columns are NULL unless the state is 1. archive: codec archive blob.
+-- feed_seq: commit order of the archive transactions, the cursor of the portal feed (game ids are
+-- ordered by creation, not by end, so they cannot be).
 CREATE TABLE game(
     id INTEGER PRIMARY KEY,
     white INTEGER NOT NULL,
@@ -55,7 +60,8 @@ CREATE TABLE game(
     black_before INTEGER,
     black_rd INTEGER,
     black_delta INTEGER,
-    archive BLOB NOT NULL
+    archive BLOB NOT NULL,
+    feed_seq INTEGER NOT NULL UNIQUE
 );
 
 CREATE TABLE user_game(

@@ -2,10 +2,13 @@
 //!
 //! Both journal tables are read in `seq` order, the inactive one first (it holds the older
 //! records; it is empty unless a rotation was interrupted). Per game the newest `Snapshot`
-//! replaces everything before it, `Move` records after it are the tail (deduplicated by ply),
-//! and a `Create` alone gives a header-only snapshot. A game with an `End` record is not live:
-//! if its archive row is missing it is reported in [`Recovery::needs_archive`] so the writer can
-//! repair it (`write_batch(&[], &needs_archive)`).
+//! replaces everything before it unless it is behind the game as already reconstructed (a
+//! replayed or reordered snapshot never rolls a game back), `Move` records after it are the
+//! tail (deduplicated by ply), and a `Create` alone gives a header-only snapshot. A game that
+//! has an archive row is never live, whatever its journal rows say (an `End` that does not
+//! decode included). A game with an `End` record and no archive row is reported in
+//! [`Recovery::needs_archive`] so the writer can repair it (`write_batch(&[],
+//! &needs_archive)`).
 
 use std::collections::HashMap;
 
@@ -53,8 +56,10 @@ pub struct RecoveryStats {
     pub orphans: u64,
     /// Games whose tail had a gap in the plies; the tail stops at the gap.
     pub gaps: u64,
-    /// Ended games whose archive row exists already.
+    /// Games with an archive row (ended and archived): never live.
     pub archived: u64,
+    /// `Snapshot` records ignored because they were behind the reconstructed game.
+    pub stale_snapshots: u64,
     /// Ended games without an archive row and without enough data to build one.
     pub unrepairable: u64,
 }
@@ -83,18 +88,38 @@ struct Acc {
 }
 
 impl Acc {
-    fn apply(&mut self, rec: JournalRec) {
+    /// False when the record was a `Snapshot` behind the reconstructed game and was ignored.
+    fn apply(&mut self, rec: JournalRec) -> bool {
         match rec {
             JournalRec::Create(c) => {
                 self.header.get_or_insert(c);
             }
             JournalRec::Snapshot(s) => {
+                if s.moves.len() < self.ply() {
+                    return false;
+                }
                 self.snapshot = Some(s);
                 self.tail.clear();
             }
             JournalRec::Move(m) => self.tail.push(m),
             JournalRec::End(e) => self.end = Some(e),
         }
+        true
+    }
+
+    /// The ply the game has reached so far: the base snapshot plus the contiguous tail.
+    fn ply(&self) -> usize {
+        let base = self.snapshot.as_ref().map_or(0, |s| s.moves.len());
+        let mut expected = base + 1;
+        for rec in &self.tail {
+            let ply = rec.ply as usize;
+            if ply == expected {
+                expected += 1;
+            } else if ply > expected {
+                break;
+            }
+        }
+        expected - 1
     }
 
     /// The base snapshot (or a header-only one) with its cleaned tail and whether the tail had
@@ -202,7 +227,9 @@ pub(crate) async fn recover(pool: &SqlitePool) -> Result<Recovery, StoreError> {
                     continue;
                 };
                 max_id = max_id.max(rec.game_id());
-                accs.entry(rec.game_id()).or_default().apply(rec);
+                if !accs.entry(rec.game_id()).or_default().apply(rec) {
+                    stats.stale_snapshots += 1;
+                }
             }
         }
     }
@@ -213,29 +240,28 @@ pub(crate) async fn recover(pool: &SqlitePool) -> Result<Recovery, StoreError> {
     let mut needs_archive = Vec::new();
     for id in ids {
         let (base, end) = accs.remove(&id).unwrap_or_default().into_parts();
-        let Some(end) = end else {
-            match base {
-                Some((snapshot, tail, gap)) => {
-                    stats.gaps += u64::from(gap);
-                    games.push(RecoveredGame { snapshot, tail });
-                }
-                None => stats.orphans += 1,
-            }
-            continue;
-        };
+        // Every candidate is checked, with or without a decodable End.
         let archived = sqlx::query(GAME_EXISTS)
             .bind(i64::try_from(id).map_err(|_| StoreError::OutOfRange("game id"))?)
             .fetch_optional(&mut *tx)
             .await?
             .is_some();
-        match (archived, base) {
-            (true, _) => stats.archived += 1,
-            (false, Some((base, tail, gap))) => {
+        if archived {
+            stats.archived += 1;
+            continue;
+        }
+        match (base, end) {
+            (Some((snapshot, tail, gap)), None) => {
+                stats.gaps += u64::from(gap);
+                games.push(RecoveredGame { snapshot, tail });
+            }
+            (None, None) => stats.orphans += 1,
+            (Some((base, tail, gap)), Some(end)) => {
                 stats.gaps += u64::from(gap);
                 needs_archive.push(ended_game(base, tail, &end));
             }
             // The End survived but the Create and Snapshot were rotated away: nothing to archive.
-            (false, None) => stats.unrepairable += 1,
+            (None, Some(_)) => stats.unrepairable += 1,
         }
     }
     tx.commit().await?;

@@ -1,11 +1,12 @@
 //! The single writer connection: one `BEGIN IMMEDIATE` transaction per batch.
 
 use std::{
+    fs::File,
     sync::LazyLock,
     time::{Duration, Instant},
 };
 
-use arena_core::codec::{JournalRec, encode_archive};
+use arena_core::codec::JournalRec;
 use sqlx::{Connection, SqliteConnection};
 
 use crate::{
@@ -13,10 +14,13 @@ use crate::{
     config::StoreConfig,
     conn,
     error::StoreError,
+    files,
     schema::{self, JOURNAL_TABLES, META_ACTIVE, META_ROTATING, meta_value},
     types::{
-        CommitInfo, EndedGame, KIND_CREATE, KIND_END, KIND_MOVE, KIND_SNAPSHOT, WriterStats, to_i64,
+        CommitInfo, EndedGame, KIND_CREATE, KIND_END, KIND_MOVE, KIND_SNAPSHOT, QuarantineReason,
+        Quarantined, WriterStats,
     },
+    validate,
 };
 
 /// Rows per multi-row insert, largest first (D-17).
@@ -46,6 +50,9 @@ struct Row {
 
 pub struct Writer {
     pub(crate) conn: SqliteConnection,
+    cfg: StoreConfig,
+    /// The `<db>.lock` advisory lock: one writer (one instance) per database.
+    _lock: File,
     pub(crate) active: usize,
     pub(crate) rotating: bool,
     busy_retries: u32,
@@ -56,19 +63,19 @@ pub struct Writer {
 }
 
 impl Writer {
-    /// Opens (creating it if needed) the database, applies pending migrations and reads the
-    /// active journal table.
+    /// Opens (creating it if needed, with private permissions) the database, takes the instance
+    /// lock ([`StoreError::Locked`] when held), applies pending migrations and reads the active
+    /// journal table.
     pub async fn open(cfg: &StoreConfig) -> Result<Self, StoreError> {
         use sqlx::ConnectOptions;
+        let lock = files::prepare(&cfg.path)?;
         let mut conn = conn::writer(cfg).connect().await?;
         schema::migrate(&mut conn).await?;
-        let active = usize::try_from(meta_value(&mut conn, META_ACTIVE).await?)
-            .ok()
-            .filter(|a| *a < 2)
-            .ok_or(StoreError::Corrupt("active journal"))?;
-        let rotating = meta_value(&mut conn, META_ROTATING).await? == 1;
+        let (active, rotating) = load_state(&mut conn).await?;
         Ok(Self {
             conn,
+            cfg: cfg.clone(),
+            _lock: lock,
             active,
             rotating,
             busy_retries: cfg.busy_retries,
@@ -94,15 +101,35 @@ impl Writer {
         self.stats
     }
 
+    /// Replaces the connection with a fresh one and reloads the rotation state from the
+    /// database. For the driver's I/O-failure policy (see [`ErrorClass`](crate::ErrorClass)):
+    /// call it after repeated retriable failures. On `Err` the old connection is kept.
+    pub async fn reopen(&mut self) -> Result<(), StoreError> {
+        use sqlx::ConnectOptions;
+        let mut conn = conn::writer(&self.cfg).connect().await?;
+        let (active, rotating) = load_state(&mut conn).await?;
+        drop(std::mem::replace(&mut self.conn, conn));
+        self.active = active;
+        self.rotating = rotating;
+        self.stats.reopens += 1;
+        Ok(())
+    }
+
     /// Commits `records` (appended to the active journal table) and the archive transaction of
     /// every game in `ended` as ONE transaction. It never appends an `End` record of its own:
     /// the shard's stream already carries it.
     ///
+    /// Every item is validated before `BEGIN` (codec encoding, id and user ranges, archive
+    /// size). An item that can never be stored is set aside and returned in
+    /// [`CommitInfo::quarantined`]; the rest of the batch commits. Such errors are never
+    /// retried and never returned as `Err`.
+    ///
     /// Idempotent for the archive part: an ended game whose `game` row exists is ignored (not
     /// rated again). Journal records are appended again on a replay; recovery tolerates the
     /// duplicates. On `Err` nothing of the batch is visible and the caller may resend the same
-    /// batch. SQLITE_BUSY is retried a bounded number of times (`StoreConfig::busy_retries`),
-    /// each time after the rollback.
+    /// batch (see [`StoreError::class`]). SQLITE_BUSY is retried a bounded number of times
+    /// (`StoreConfig::busy_retries`), each time after the rollback; FULL and IOERR are not
+    /// retried here.
     pub async fn write_batch(
         &mut self,
         records: &[JournalRec],
@@ -111,17 +138,37 @@ impl Writer {
         if records.is_empty() && ended.is_empty() {
             return Ok(CommitInfo::default());
         }
-        self.encode(records)?;
-        let archives = ended
+        let mut quarantined = Vec::new();
+        let create_high_water = self.encode(records, &mut quarantined);
+        let mut accepted = Vec::with_capacity(ended.len());
+        for game in ended {
+            match validate::ended(game) {
+                Ok(archive) => accepted.push((game, archive)),
+                Err(reason) => quarantined.push(Quarantined {
+                    game_id: game.header.game_id,
+                    reason,
+                    ended: true,
+                }),
+            }
+        }
+        self.stats.quarantined += quarantined.len() as u64;
+        if self.rows.is_empty() && accepted.is_empty() {
+            return Ok(CommitInfo {
+                quarantined,
+                ..CommitInfo::default()
+            });
+        }
+        // Validated ids fit i64.
+        let high_water = accepted
             .iter()
-            .map(|e| encode_archive(&e.moves, &e.clk_cs))
-            .collect::<Result<Vec<_>, _>>()?;
-        let high_water = high_water(records, ended)?;
+            .filter_map(|(g, _)| i64::try_from(g.header.game_id).ok())
+            .chain(create_high_water)
+            .max();
 
         let begun = Instant::now();
         let mut retries = 0;
         let mut info = loop {
-            match self.commit_once(ended, &archives, high_water).await {
+            match self.commit_once(&accepted, high_water).await {
                 Ok(info) => break info,
                 Err(e) if e.is_busy() => {
                     if retries >= self.busy_retries {
@@ -135,6 +182,7 @@ impl Writer {
         };
         info.latency = begun.elapsed();
         info.retries = retries;
+        info.quarantined = quarantined;
         self.stats.batches += 1;
         self.stats.records += info.records as u64;
         self.stats.archived += info.archived as u64;
@@ -144,38 +192,53 @@ impl Writer {
         Ok(info)
     }
 
-    /// Encodes every record into the scratch buffer (one allocation reused across batches).
-    fn encode(&mut self, records: &[JournalRec]) -> Result<(), StoreError> {
+    /// Encodes every valid record into the scratch buffer (one allocation reused across
+    /// batches); an invalid one is pushed to `quarantined`. Returns the largest `Create` id.
+    fn encode(
+        &mut self,
+        records: &[JournalRec],
+        quarantined: &mut Vec<Quarantined>,
+    ) -> Option<i64> {
         self.rows.clear();
         self.scratch.clear();
+        let mut create_high_water = None;
         for rec in records {
             let start = self.scratch.len();
-            rec.encode(&mut self.scratch)?;
-            let (kind, ply) = match rec {
-                JournalRec::Create(_) => (KIND_CREATE, 0),
-                JournalRec::Move(m) => (KIND_MOVE, i64::from(m.ply)),
-                JournalRec::Snapshot(s) => (
-                    KIND_SNAPSHOT,
-                    i64::try_from(s.moves.len()).map_err(|_| StoreError::OutOfRange("plies"))?,
-                ),
-                JournalRec::End(_) => (KIND_END, 0),
+            let encoded = validate::record(rec)
+                .and_then(|()| rec.encode(&mut self.scratch).map_err(Into::into))
+                .and_then(|()| row_columns(rec));
+            let (kind, ply) = match encoded {
+                Ok(columns) => columns,
+                Err(reason) => {
+                    self.scratch.truncate(start);
+                    quarantined.push(Quarantined {
+                        game_id: rec.game_id(),
+                        reason,
+                        ended: false,
+                    });
+                    continue;
+                }
             };
+            // Validated: the id fits.
+            let game_id = i64::try_from(rec.game_id()).unwrap_or(i64::MAX);
+            if matches!(rec, JournalRec::Create(_)) {
+                create_high_water = create_high_water.max(Some(game_id));
+            }
             self.rows.push(Row {
-                game_id: to_i64(rec.game_id(), "game id")?,
+                game_id,
                 kind,
                 ply,
                 start,
                 end: self.scratch.len(),
             });
         }
-        Ok(())
+        create_high_water
     }
 
     /// One attempt: the whole batch in one transaction, rolled back on any error.
     async fn commit_once(
         &mut self,
-        ended: &[EndedGame],
-        archives: &[Vec<u8>],
+        ended: &[(&EndedGame, Vec<u8>)],
         high_water: Option<i64>,
     ) -> Result<CommitInfo, StoreError> {
         let mut tx = self.conn.begin_with("BEGIN IMMEDIATE").await?;
@@ -185,7 +248,7 @@ impl Writer {
                 ..CommitInfo::default()
             };
             insert_journal(&mut tx, self.active, &self.rows, &self.scratch).await?;
-            for (game, archive) in ended.iter().zip(archives) {
+            for (game, archive) in ended {
                 match archive_game(&mut tx, game, archive).await? {
                     Archived::New { rating_failed } => {
                         info.archived += 1;
@@ -216,19 +279,27 @@ impl Writer {
     }
 }
 
-/// Largest game id of the batch's `Create` records and ended games (they raise the id
-/// high-water mark that `GameIdGen::resume` needs).
-fn high_water(records: &[JournalRec], ended: &[EndedGame]) -> Result<Option<i64>, StoreError> {
-    let creates = records.iter().filter_map(|r| match r {
-        JournalRec::Create(c) => Some(c.game_id),
-        _ => None,
-    });
-    let archived = ended.iter().map(|e| e.header.game_id);
-    creates
-        .chain(archived)
-        .max()
-        .map(|id| to_i64(id, "game id"))
-        .transpose()
+/// The `(kind, ply)` columns of a record.
+fn row_columns(rec: &JournalRec) -> Result<(i64, i64), QuarantineReason> {
+    Ok(match rec {
+        JournalRec::Create(_) => (KIND_CREATE, 0),
+        JournalRec::Move(m) => (KIND_MOVE, i64::from(m.ply)),
+        JournalRec::Snapshot(s) => (
+            KIND_SNAPSHOT,
+            i64::try_from(s.moves.len()).map_err(|_| QuarantineReason::OutOfRange("plies"))?,
+        ),
+        JournalRec::End(_) => (KIND_END, 0),
+    })
+}
+
+/// The rotation state as stored: `(active table, rotating)`.
+async fn load_state(conn: &mut SqliteConnection) -> Result<(usize, bool), StoreError> {
+    let active = usize::try_from(meta_value(conn, META_ACTIVE).await?)
+        .ok()
+        .filter(|a| *a < 2)
+        .ok_or(StoreError::Corrupt("active journal"))?;
+    let rotating = meta_value(conn, META_ROTATING).await? == 1;
+    Ok((active, rotating))
 }
 
 fn chunk_rows(left: usize) -> usize {
@@ -267,7 +338,10 @@ async fn insert_journal(
 
 #[cfg(test)]
 mod tests {
+    use arena_core::codec::MoveRec;
+
     use super::*;
+    use crate::error::ErrorClass;
 
     #[test]
     fn chunks_are_256_64_16_1() {
@@ -281,5 +355,61 @@ mod tests {
         assert_eq!(sizes.iter().sum::<usize>(), 2048 + 64 + 17);
         assert!(sizes.iter().all(|s| CHUNKS.contains(s)));
         assert_eq!(sizes[..8], [256; 8]);
+    }
+
+    fn moves(n: u32) -> Vec<JournalRec> {
+        (1..=n)
+            .map(|ply| {
+                JournalRec::Move(MoveRec {
+                    game_id: 1,
+                    ply,
+                    packed_move: 0x1234,
+                    clk_after_cs: 1000,
+                    recv_ms: 0,
+                })
+            })
+            .collect()
+    }
+
+    /// A full disk is retriable and loses nothing; `reopen` rebuilds the connection (here: one
+    /// without the injected size cap) and the writer carries on with the stored rotation state.
+    #[tokio::test]
+    async fn a_full_disk_is_retriable_and_reopen_gives_a_fresh_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = StoreConfig::new(dir.path().join("arena.db"));
+        let mut writer = Writer::open(&cfg).await.unwrap();
+        writer.write_batch(&moves(10), &[]).await.unwrap();
+        writer.begin_rotation().await.unwrap();
+
+        // Fault injection: the database may not grow any more on this connection.
+        let pages: i64 = sqlx::query_scalar("PRAGMA page_count")
+            .fetch_one(&mut writer.conn)
+            .await
+            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "PRAGMA max_page_count = {pages}"
+        )))
+        .fetch_all(&mut writer.conn)
+        .await
+        .unwrap();
+        let err = writer.write_batch(&moves(3000), &[]).await.unwrap_err();
+        assert_eq!(err.class(), ErrorClass::Retriable, "{err:?}");
+        assert!(!err.is_busy(), "FULL is not retried inside write_batch");
+        assert_eq!(
+            writer.stats().batches,
+            1,
+            "nothing of the failed batch counted"
+        );
+
+        writer.reopen().await.unwrap();
+        assert_eq!(writer.stats().reopens, 1);
+        assert!(writer.rotation_pending() && writer.active_table() == 1);
+        let info = writer.write_batch(&moves(3000), &[]).await.unwrap();
+        assert_eq!(info.records, 3000);
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM journal_1")
+            .fetch_one(&mut writer.conn)
+            .await
+            .unwrap();
+        assert_eq!(rows, 3000, "the failed attempt left no rows behind");
     }
 }

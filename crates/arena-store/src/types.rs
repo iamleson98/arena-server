@@ -1,9 +1,10 @@
 //! Plain types shared by the writer, recovery and the read side.
 
 use arena_core::{
-    codec::{CreateRec, Outcome, Status},
+    codec::{CodecError, CreateRec, Outcome, Status},
     glicko2::RatingChange,
 };
+use thiserror::Error;
 
 use crate::error::StoreError;
 
@@ -29,8 +30,29 @@ pub struct EndedGame {
     pub rating_hints: [i16; 2],
 }
 
+/// Why one item of a batch can never be stored. Retrying it cannot help.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum QuarantineReason {
+    #[error("codec: {0}")]
+    Codec(#[from] CodecError),
+    /// An id, user or time that does not fit SQLite's signed 64-bit integer.
+    #[error("value out of range for {0}")]
+    OutOfRange(&'static str),
+}
+
+/// An item `write_batch` set aside instead of failing the batch: the rest of the batch was
+/// committed. Log it, count it, never resend it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Quarantined {
+    pub game_id: u64,
+    pub reason: QuarantineReason,
+    /// True for an [`EndedGame`] (never archived, never rated); false for a journal record
+    /// (never journaled).
+    pub ended: bool,
+}
+
 /// What a batch did, for the caller's metrics.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CommitInfo {
     /// Wall time from `BEGIN IMMEDIATE` to `COMMIT` returned, retries included.
     pub latency: std::time::Duration,
@@ -45,6 +67,8 @@ pub struct CommitInfo {
     pub rating_failures: usize,
     /// SQLITE_BUSY retries before the commit succeeded.
     pub retries: u32,
+    /// Items set aside because they can never be stored (not part of `records`/`archived`).
+    pub quarantined: Vec<Quarantined>,
 }
 
 /// Running totals of one writer.
@@ -56,6 +80,10 @@ pub struct WriterStats {
     pub replayed: u64,
     pub rating_failures: u64,
     pub busy_retries: u64,
+    /// Items set aside by `write_batch` (see [`Quarantined`]).
+    pub quarantined: u64,
+    /// `Writer::reopen` calls that succeeded.
+    pub reopens: u64,
     pub rotations_begun: u64,
     pub rotations_finished: u64,
 }

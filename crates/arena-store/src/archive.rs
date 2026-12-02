@@ -17,8 +17,13 @@ pub(crate) const GAME_EXISTS: &str = "SELECT 1 FROM game WHERE id = ?";
 
 const INSERT_GAME: &str = "INSERT INTO game(id, white, black, initial_cs, increment_cs, rated, perf, \
     flags, source_id, start_ms, end_ms, status, outcome, plies, rating_state, white_before, \
-    white_rd, white_delta, black_before, black_rd, black_delta, archive) \
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
+    white_rd, white_delta, black_before, black_rd, black_delta, archive, feed_seq) \
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
+
+/// The next feed sequence number. It runs inside the writer's transaction, so a rollback gives
+/// the number back and commit order equals seq order.
+const NEXT_FEED_SEQ: &str =
+    "UPDATE meta SET value = value + 1 WHERE key = 'feed_seq' RETURNING value";
 
 /// `OR IGNORE`: a game against oneself would repeat the primary key and must not fail the batch.
 const INSERT_USER_GAMES: &str =
@@ -177,6 +182,9 @@ pub(crate) async fn archive_game(
     let end_ms = to_i64(ended.end_ms, "end_ms")?;
     let perf = i64::from(h.perf);
     let plan = plan(conn, ended, white, black).await?;
+    let feed_seq: i64 = sqlx::query_scalar(NEXT_FEED_SEQ)
+        .fetch_one(&mut *conn)
+        .await?;
     let (state, white_cols, black_cols) = match &plan {
         Plan::Unrated => (RATING_UNRATED, [None; 3], [None; 3]),
         Plan::Failed => (RATING_FAILED, [None; 3], [None; 3]),
@@ -209,6 +217,7 @@ pub(crate) async fn archive_game(
         .bind(black_cols[1])
         .bind(black_cols[2])
         .bind(archive)
+        .bind(feed_seq)
         .execute(&mut *conn)
         .await?;
     sqlx::query(INSERT_USER_GAMES)

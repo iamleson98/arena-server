@@ -330,3 +330,64 @@ async fn cold_open_with_40k_live_games() {
     assert_eq!(rec.max_game_id.map(GameId::get), Some(GAMES));
     assert!(elapsed < Duration::from_secs(30), "{elapsed:?}");
 }
+
+#[tokio::test]
+async fn a_stale_or_replayed_snapshot_never_rolls_a_game_back() {
+    let (_dir, _cfg, mut store) = open().await;
+    // Game 30: snapshot at ply 4, moves 5 and 6, then a replayed older snapshot (ply 3).
+    let mut records = vec![create(30, 1, 2)];
+    records.extend(moves(30, 1, 4));
+    records.push(snapshot(30, 1, 2, 4));
+    records.extend(moves(30, 5, 6));
+    records.push(snapshot(30, 1, 2, 3));
+    // Game 31: no snapshot yet, moves 1..5, then a reordered snapshot at ply 3.
+    records.push(create(31, 3, 4));
+    records.extend(moves(31, 1, 5));
+    records.push(snapshot(31, 3, 4, 3));
+    // Game 32: a snapshot at exactly the reconstructed ply is accepted and replaces the tail.
+    records.push(create(32, 5, 6));
+    records.extend(moves(32, 1, 3));
+    records.push(snapshot(32, 5, 6, 3));
+    store.writer.write_batch(&records, &[]).await.unwrap();
+
+    let rec = store.reader.recover().await.unwrap();
+    assert_eq!(rec.stats.stale_snapshots, 2);
+    let a = by_id(&rec, 30);
+    assert_eq!((a.snapshot.moves.len(), tail_plies(a)), (4, vec![5, 6]));
+    let b = by_id(&rec, 31);
+    assert_eq!(
+        (b.snapshot.moves.len(), tail_plies(b)),
+        (0, vec![1, 2, 3, 4, 5])
+    );
+    let c = by_id(&rec, 32);
+    assert_eq!((c.snapshot.moves.len(), tail_plies(c)), (3, vec![]));
+}
+
+#[tokio::test]
+async fn an_archived_game_is_never_resurrected_even_if_its_end_row_is_damaged() {
+    let (_dir, cfg, mut store) = open().await;
+    let end_ms = 1_800_000_100_000;
+    let mut records = vec![create(20, 1, 2), create(21, 3, 4)];
+    records.extend(moves(20, 1, 3));
+    records.push(end_rec(20, Outcome::White, end_ms));
+    records.extend(moves(22, 1, 2)); // an orphan whose game row exists (header rotated away)
+    let archived = [
+        ended(20, 1, 2, Outcome::White, end_ms),
+        ended(22, 5, 6, Outcome::Draw, end_ms),
+    ];
+    store.writer.write_batch(&records, &archived).await.unwrap();
+
+    let mut p = probe(&cfg).await;
+    sqlx::query("UPDATE journal_0 SET payload = x'ffffff' WHERE game_id = 20 AND kind = 4")
+        .execute(&mut p)
+        .await
+        .unwrap();
+    close(p).await;
+
+    let rec = store.reader.recover().await.unwrap();
+    assert_eq!(rec.stats.bad_rows, 1);
+    let live: Vec<u64> = rec.games.iter().map(|g| g.snapshot.game_id()).collect();
+    assert_eq!(live, [21], "game 20 is archived and must stay finished");
+    assert!(rec.needs_archive.is_empty());
+    assert_eq!((rec.stats.archived, rec.stats.orphans), (2, 0));
+}
