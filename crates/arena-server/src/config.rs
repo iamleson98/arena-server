@@ -211,6 +211,10 @@ pub struct StoreSection {
     pub checkpoint_truncate_above_mb: u64,
     /// Busy timeout of a TRUNCATE: the longest it can stall the writer (D-23).
     pub checkpoint_truncate_busy_ms: u64,
+    /// Watchdog periods (each at least 10 s) in a row in which the checkpoint task failed and
+    /// completed no PASSIVE or TRUNCATE before the process fails fast (systemd restarts it). A
+    /// period in which nothing at all was counted fails at once: the task is gone.
+    pub checkpoint_failed_periods: u32,
     /// Key of the game id permutation (`GameIdGen`). Any value; keep it for the life of the
     /// database so ids stay unpredictable in the same way. Changing it is safe (ids stay unique).
     pub game_id_key: u32,
@@ -240,6 +244,14 @@ pub struct JournalSection {
     pub rotation_spread_ms: u64,
     /// Pause between snapshot steps of a rotation pass.
     pub rotation_step_ms: u64,
+    /// Most journal records one transaction writes. After an outage the buffers hold seconds of
+    /// records; they are written in slices of this size so no transaction (and no writer stall)
+    /// grows with the backlog.
+    pub max_batch_records: usize,
+    /// Rotation attempts (failed passes or failed store calls of the rotation itself) in a row
+    /// after which new games are shed and an error is logged. Fewer failures only raise
+    /// `arena_rotation_pending_seconds`.
+    pub rotation_escalate_after: u32,
 }
 
 /// Periodic online backups into a directory on this box; copying them off the box is a cron
@@ -249,10 +261,19 @@ pub struct JournalSection {
 pub struct BackupSection {
     /// Backup directory (created 0700). Unset: no backups.
     pub dir: Option<PathBuf>,
+    /// Seconds between copies, at least [`MIN_BACKUP_INTERVAL_S`]: a copy reads the whole
+    /// database.
     pub interval_s: u64,
     /// Newest backups kept.
     pub keep: u32,
+    /// Free bytes that must remain on the backup directory's filesystem after a copy of twice
+    /// the database (and WAL) size. Below that the copy is skipped and counted as failed, so a
+    /// backup can never fill the disk the database lives on.
+    pub min_free_bytes: u64,
 }
+
+/// Shortest `backup.interval_s`.
+pub const MIN_BACKUP_INTERVAL_S: u64 = 300;
 
 /// The lobby: quick pairing, seeks and friend challenges (`docs/ARCHITECTURE.md` §7).
 #[derive(Debug, Clone, Deserialize)]
@@ -406,6 +427,7 @@ impl Default for StoreSection {
             checkpoint_passive_ms: 1_000,
             checkpoint_truncate_above_mb: 64,
             checkpoint_truncate_busy_ms: 20,
+            checkpoint_failed_periods: 6,
             game_id_key: 0x5eed_1d17,
         }
     }
@@ -424,6 +446,8 @@ impl Default for JournalSection {
             final_flush_timeout_ms: 10_000,
             rotation_spread_ms: 5_000,
             rotation_step_ms: 100,
+            max_batch_records: 50_000,
+            rotation_escalate_after: 5,
         }
     }
 }
@@ -434,6 +458,7 @@ impl Default for BackupSection {
             dir: None,
             interval_s: 3_600,
             keep: 24,
+            min_free_bytes: 1 << 30,
         }
     }
 }
@@ -667,7 +692,8 @@ impl Config {
                 s.checkpoint_sample_ms >= 1
                     && s.checkpoint_passive_ms >= s.checkpoint_sample_ms
                     && s.checkpoint_truncate_busy_ms >= 1
-                    && s.checkpoint_truncate_above_mb >= 1,
+                    && s.checkpoint_truncate_above_mb >= 1
+                    && s.checkpoint_failed_periods >= 1,
                 "store checkpoint intervals and limits must be at least 1, and checkpoint_passive_ms at least checkpoint_sample_ms",
             ),
             (
@@ -685,8 +711,10 @@ impl Config {
             (
                 j.reopen_after_failures >= 1
                     && j.not_ready_after_ms >= 1
-                    && j.final_flush_timeout_ms >= 1,
-                "journal.reopen_after_failures, not_ready_after_ms and final_flush_timeout_ms must be at least 1",
+                    && j.final_flush_timeout_ms >= 1
+                    && j.rotation_escalate_after >= 1
+                    && j.max_batch_records >= 1,
+                "journal.reopen_after_failures, not_ready_after_ms, final_flush_timeout_ms, rotation_escalate_after and max_batch_records must be at least 1",
             ),
             (
                 j.rotation_spread_ms >= 1
@@ -695,8 +723,8 @@ impl Config {
                 "journal.rotation_spread_ms must be 1..=half of store.rotation_period_ms, and rotation_step_ms at least 1",
             ),
             (
-                self.backup.interval_s >= 1 && self.backup.keep >= 1,
-                "backup.interval_s and backup.keep must be at least 1",
+                self.backup.interval_s >= MIN_BACKUP_INTERVAL_S && self.backup.keep >= 1,
+                "backup.interval_s must be at least 300 and backup.keep at least 1",
             ),
             (
                 lobby.queue >= 1
@@ -870,6 +898,10 @@ mod tests {
             ("ARENA__AUTH__REVOCATION_CAP", "0"),
             ("ARENA__AUTH__CLOCK_SKEW_MS", "60000"),
             ("ARENA__LOG__LEVEL", "chatty"),
+            ("ARENA__BACKUP__INTERVAL_S", "299"),
+            ("ARENA__JOURNAL__MAX_BATCH_RECORDS", "0"),
+            ("ARENA__JOURNAL__ROTATION_ESCALATE_AFTER", "0"),
+            ("ARENA__STORE__CHECKPOINT_FAILED_PERIODS", "0"),
         ];
         for (key, value) in cases {
             let err = Config::load(None, env(&[(key, value)])).unwrap_err();
@@ -933,6 +965,13 @@ mod tests {
         assert_eq!(c.journal.shed_sockets_age_ms, 2_000);
         assert_eq!(c.journal.not_ready_after_ms, 30_000);
         assert_eq!(c.journal.reopen_after_failures, 5);
+        assert_eq!(c.journal.max_batch_records, 50_000);
+        assert_eq!(c.journal.rotation_escalate_after, 5);
+        assert_eq!(c.store.checkpoint_failed_periods, 6);
+        assert_eq!(
+            (c.backup.interval_s, c.backup.min_free_bytes),
+            (3_600, 1 << 30)
+        );
         assert!(c.validate_store_path().is_err(), "the path has no default");
         let sc = c.store_config();
         assert_eq!(sc.rotation_period.as_secs(), 20);

@@ -25,6 +25,7 @@ hyper = { workspace = true, features = ["http1", "server"] }
 hyper-util = { workspace = true, features = ["tokio", "service"] }
 pasetors = { workspace = true, features = ["v4"] }
 rand.workspace = true
+rustix = { workspace = true, features = ["fs", "std"] }
 rustls = { workspace = true, features = ["aws_lc_rs", "std", "tls12", "prefer-post-quantum"] }
 serde.workspace = true
 serde_json.workspace = true

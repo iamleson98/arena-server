@@ -75,8 +75,9 @@ impl World {
         config.limits.new_conn_per_s = 10_000;
         config.limits.new_conn_burst = 10_000;
         config.store.path = db.to_owned();
-        tweak(&mut config);
         config.validate().unwrap();
+        // After the validation: a test may set what production refuses (a backup every second).
+        tweak(&mut config);
         config
     }
 
@@ -621,6 +622,82 @@ async fn journal_age_sheds_games_then_sockets_and_clears_when_written() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_lobby_refuses_seeks_while_the_journal_sheds_new_games() {
+    let world = World::new();
+    let dir = tempfile::tempdir().unwrap();
+    let rt = server_runtime();
+    // A slow tick: records wait in the buffers, so `journal_age` passes the games threshold
+    // without any failure; the sockets threshold is out of reach so carol can log in.
+    let running = world
+        .start(&rt, &db_path(&dir), |c| {
+            c.journal.tick_ms = 1_000;
+            c.journal.shed_games_age_ms = 50;
+            c.journal.shed_sockets_age_ms = 60_000;
+        })
+        .await;
+    let admission = Arc::clone(&running.server.ctx.admission);
+    let mut carol = world.login(&running, 1003, "carol").await;
+    create_game(&running, next_id(&running), (1001, "alice"), (1002, "bob")).await;
+    eventually("games shed", || admission.is_shedding_games()).await;
+    carol
+        .send(json!({"t": "seek", "d": {"t": 300, "i": 0, "rated": false}}))
+        .await;
+    assert_eq!(carol.recv_until("err").await["d"]["c"], "busy");
+    eventually("shedding cleared", || !admission.is_shedding_games()).await;
+    carol
+        .send(json!({"t": "seek", "d": {"t": 300, "i": 0, "rated": false}}))
+        .await;
+    carol.recv_until("seek-ok").await;
+    drop(carol);
+    running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_during_an_outage_reports_the_records_it_could_not_write() {
+    let world = World::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db = db_path(&dir);
+    let rt = server_runtime();
+    let running = world
+        .start(&rt, &db, |c| {
+            c.store.writer_busy_timeout_ms = 5;
+            c.store.busy_retries = 1;
+            c.store.busy_backoff_ms = 1;
+            c.journal.backoff_initial_ms = 10;
+            c.journal.backoff_cap_ms = 50;
+            c.journal.final_flush_timeout_ms = 300;
+        })
+        .await;
+    let m = running.store_metrics.clone().unwrap();
+    let mut alice = world.login(&running, 1001, "alice").await;
+    let mut bob = world.login(&running, 1002, "bob").await;
+    let id = next_id(&running);
+    let gid = id.to_base62();
+    create_game(&running, id, (1001, "alice"), (1002, "bob")).await;
+    alice.recv_until("start").await;
+    bob.recv_until("start").await;
+    let mut lock = lock_database(&db).await;
+    alice.play(&gid, MATE[0]).await;
+    alice.recv_until("move").await;
+    bob.play(&gid, MATE[1]).await;
+    bob.recv_until("move").await;
+    eventually("the store is failing", || {
+        m.commit_failures_total.load(Ordering::Relaxed) >= 1
+    })
+    .await;
+    drop((alice, bob));
+    let report = running.shutdown().await;
+    assert!(report.lost_records > 0, "{report:?}");
+    // The binary turns this into a non-zero exit (`main`: lost_records > 0).
+    sqlx::query("ROLLBACK").execute(&mut lock).await.unwrap();
+    drop(lock);
+    assert!(
+        Store::open(&StoreConfig::new(&db)).await.is_ok(),
+        "the database was released"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_graceful_stop_flushes_every_buffer_and_empties_the_wal() {
     let world = World::new();
     let dir = tempfile::tempdir().unwrap();
@@ -722,6 +799,7 @@ async fn backups_are_written_pruned_and_valid() {
                 c.backup.dir = Some(backups);
                 c.backup.interval_s = 1;
                 c.backup.keep = 1;
+                c.backup.min_free_bytes = 1 << 20;
             })
             .await
     };
@@ -742,6 +820,7 @@ async fn backups_are_written_pruned_and_valid() {
             .starts_with(b"SQLite format 3\0")
     );
     assert_eq!(m.backup_failures_total.load(Ordering::Relaxed), 0);
+    assert!(m.disk_free_bytes.load(Ordering::Relaxed) > 0);
     running.shutdown().await;
 }
 

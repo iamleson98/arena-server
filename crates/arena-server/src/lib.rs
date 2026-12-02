@@ -16,6 +16,7 @@ pub mod fdlimit;
 pub mod journal_double;
 pub mod lobby;
 pub mod metrics;
+pub mod notify;
 pub mod registry;
 pub mod reload;
 pub mod rest;
@@ -24,6 +25,8 @@ pub mod serve;
 pub mod server;
 pub mod shard;
 pub mod startup;
+#[cfg(test)]
+mod store_double;
 pub mod store_metrics;
 pub mod supervisor;
 pub mod tls;

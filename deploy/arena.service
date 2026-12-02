@@ -9,7 +9,13 @@ StartLimitIntervalSec=300
 StartLimitBurst=5
 
 [Service]
-Type=simple
+# The binary sends READY=1 after recovery is complete and the listeners are open
+# (src/notify.rs), so `systemctl start/restart` returns when the server accepts players.
+Type=notify
+NotifyAccess=main
+# Recovery waits up to 120 s for the shards and 60 s for the start-up records (startup.rs);
+# the default 90 s would kill a slow but healthy start.
+TimeoutStartSec=300
 User=arena
 Group=arena
 ExecStart=/usr/local/bin/arena --config /etc/arena/arena.toml
@@ -22,9 +28,11 @@ Restart=always
 RestartSec=2
 
 # SIGTERM = graceful: not ready, `reconnect` to every client, shards snapshot, final journal
-# flush, TRUNCATE checkpoint, exit 0. That is about 10 s at the goal size; the budget covers a
+# flush, TRUNCATE checkpoint, exit 0. How long that takes at the goal size has NOT been
+# measured (docs/CAPACITY.md, "To measure on the VPS"); the budget is sized from the limits: a
 # 10 s final flush (journal.final_flush_timeout_ms) on top of the 2 s drain grace and the 5 s
-# socket close. After 45 s systemd sends SIGKILL and the next start recovers from the journal.
+# socket close. A backup copy in progress is cancelled, it never delays the stop. After 45 s
+# systemd sends SIGKILL and the next start recovers from the journal.
 KillSignal=SIGTERM
 TimeoutStopSec=45
 
@@ -46,6 +54,8 @@ ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
 PrivateDevices=true
+# Only /proc/<pid> is visible (the binary reads /proc/self/limits).
+ProcSubset=pid
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectKernelLogs=true
@@ -59,6 +69,9 @@ RestrictSUIDSGID=true
 LockPersonality=true
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
+# MemoryDenyWriteExecute=yes is left out on purpose: jemalloc, aws-lc and the tokio runtime
+# should not need writable+executable mappings, but that has not been run on Linux. Try it on
+# the first deploy (RUNBOOK section 1) and add it if the server starts and serves.
 
 [Install]
 WantedBy=multi-user.target

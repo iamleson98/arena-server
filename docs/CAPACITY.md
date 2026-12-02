@@ -376,3 +376,20 @@ capacity equals its length, so N queued frames pin the sum of their sizes. With 
 a queued frame pinned a whole 16 KiB block, so a slow socket holding about 128 frames pinned
 about 2 MiB (arithmetic, not measured). Not measured: the cost of the allocator calls under real
 load (jemalloc, 6 cores), which a soak at the D-20 goal size would show.
+
+## To measure on the VPS (not measured; nothing here is a claim)
+
+Record each with the command, box, date and numbers.
+
+- The worst-case `VACUUM INTO` time (`backup.rs`, `Reader::backup_to`) at the expected database size
+  (the archive after a season, plus both journal tables), with the writer at the goal load: how long
+  it takes, how long TRUNCATE stays paused and how large the WAL grows meanwhile, and its effect on
+  `journal_age`.
+- The graceful shutdown duration (`TimeoutStopSec=45` is sized from limits, not measured) at
+  the goal size: drain, snapshots, final flush, TRUNCATE.
+- The start-up recovery time against the journal size (`TimeoutStartSec=300` is a bound, not a
+  measurement).
+- Catch-up after an outage: records per second written in slices of `journal.max_batch_records`
+  and the slice's commit time.
+- Free space needed by a backup against the real `VACUUM INTO` output size (the 2x rule is a margin).
+

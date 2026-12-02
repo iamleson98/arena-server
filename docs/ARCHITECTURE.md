@@ -178,9 +178,12 @@ and chat are `Option<Box<..>>`, allocated on first use.
 - Quarantine: before `BEGIN` the writer validates every record and ended game (codec encoding,
   archive size, ids and users within SQLite's i64). An item that can never be stored is set aside
   and returned in `CommitInfo.quarantined` (`game_id`, reason, record or ended game); the rest of
-  the batch commits. A quarantined ended game is never archived, rated or listed; its `End`
-  journal record still exists, so recovery reports it again. Codec and range errors are never
-  retried and never come back as `Err`.
+  the batch commits. A quarantined ended game is never archived, rated or listed. Its `End`
+  journal record stays until the next rotation deletes it, so a restart before that may report
+  it; afterwards nothing does: the log line, `arena_store_quarantined_*` and `CommitInfo` at the
+  time are the only report (D-31). Codec and range errors are never retried and never come back
+  as `Err`. A quarantined journal record (not an ended game) while a rotation pass runs fails
+  that pass (6.1).
 - Errors: `StoreError::class()` is `Retriable` (BUSY after the bounded retries, FULL, IOERR, a dead
   connection), `Fatal` (corruption, read-only or missing file, newer schema, `Locked`) or `Poison`
   (codec or range). The driver owns the policy (disk-full alarm, back-off, when to give up);
@@ -222,15 +225,18 @@ Code: `driver.rs` (loop, error policy, shedder), `rotate.rs` (rotation passes), 
 (`recover_and_start`, `Running::shutdown`), `supervisor.rs`, `backup.rs`, `store_metrics.rs`,
 `expose.rs`. Runbook: `docs/RUNBOOK.md`.
 
-- **One task owns the `Writer`.** Every `journal.tick_ms` (10 ms) or when a shard buffer holds
-  2048 records (`JournalBuf::set_flush_wake`) it takes every shard's buffer in shard order, maps
-  `Ended` to `EndedGame`, calls `write_batch` (one transaction) and then `commit(mark)` per shard
-  in order. The writer's calls are never inside `select!` or a timeout. A failed batch stays in
+- **One task owns the `Writer`** (through the `JournalStore` trait, so tests use a double).
+  Every `journal.tick_ms` (10 ms) or when a shard buffer holds 2048 records
+  (`JournalBuf::set_flush_wake`) it takes every shard's buffer in shard order, at most
+  `journal.max_batch_records` (50,000) records in all (`JournalBuf::take_up_to`; the `Ended`
+  entries go with the take that drains a buffer, and while records remain the driver loops at
+  once), maps `Ended` to `EndedGame`, calls `write_batch` (one transaction) and then `commit(mark)`
+  per shard in order. Marks are counts, so a partial take is safe and a backlog after an outage
+  is written in bounded slices. The writer's calls are never inside `select!` or a timeout. A failed batch stays in
   the driver and is retried before anything newer is taken; it is never dropped.
 - **Errors by `StoreError::class()`.** *Retriable*: exponential back-off (20 ms doubling to 1 s),
-  shedding on at once (`Admission::set_shed_games` and `set_shedding`), `Writer::reopen()` after
-  every 5th failure in a row, `/readyz` 503 after 30 s of continuous failure
-  (`Admission::set_unready`), everything cleared by the next commit. Running games continue in
+  shedding on at once (new games and new sockets), `Writer::reopen()` after every 5th failure in
+  a row, `/readyz` 503 after 30 s of continuous failure, everything cleared by the next commit. Running games continue in
   memory, and a move acked during an outage is durable only after the store is back: a crash in
   that window loses it, and the outage length bounds the loss. *Poison*: `write_batch`
   quarantines such items itself (`CommitInfo.quarantined`: log, `quarantined_total`); an `Err`
@@ -240,11 +246,16 @@ Code: `driver.rs` (loop, error policy, shedder), `rotate.rs` (rotation passes), 
   written or retried (`JournalBuf::pending_since`, the driver's in-flight stamp). A separate
   task evaluates it every 20 ms, so shedding reacts while the driver is inside a slow write:
   on above 250 ms / 2 s, off below half. Admission flags: `is_shedding_games()` (lobby: `err
-  busy`), `is_shedding()` (sockets), `is_unready()` (`/readyz`). Exported as
+  busy`), `is_shedding()` (sockets), `is_unready()` (`/readyz`). The shedder is the **only**
+  writer of these flags (and of `arena_store_shedding_*` and `arena_store_down`): the driver
+  states what it wants in an atomic request word (writer failing, rotation escalated, store down
+  for the grace) and the shedder combines it with the age rule every 20 ms. A `journal_age`
+  above `not_ready_after` (30 s) also sets unready (cleared below half), so a write that never
+  returns, which the driver cannot report itself, still turns `/readyz` 503. Exported as
   `arena_store_journal_age_ms`.
 - **Rotation** (`Rotation`, over arena-store's `Rotator`): a pass starts when the period is
   due and every shard's `recoveries_pending() == 0`. `begin` flips the table (or restarts a
-  pending rotation without flipping), then `Input::Snapshot { begin: true }` goes to every shard
+  pending rotation without flipping; its own schedule, no `Rotator`), then `Input::Snapshot { begin: true }` goes to every shard
   with `try_send` (the driver never waits on a shard queue), then steps every 100 ms with a limit
   of live games / (spread / step) (live = created + recovered - ended of that shard, at least 16),
   so a pass spreads over about 5 s. A shard answering `deferred` gets the begin again. The
@@ -253,7 +264,14 @@ Code: `driver.rs` (loop, error policy, shedder), `rotate.rs` (rotation passes), 
   (its pass number is above the one it had before the begin was sent) and the writer's committed
   mark has reached that shard's `seq_mark`. A failed pass (`failed`) is restarted with `begin`
   after 1 s. `arena_rotation_pending_seconds` is the alarm; above two periods a log error is
-  written each period. A rotation step that fails in the writer is a store error like any other.
+  written each period. A rotation failure is **not** a writer failure: a store error of
+  `begin_rotation`/`finish_rotation`, a failed pass, and a journal record the writer quarantined
+  while a pass runs (it may be a live game's snapshot; confirming the pass would drop the only
+  copy, so the pass fails) share one consecutive-failure counter
+  (`arena_rotation_consecutive_failures`) with their own back-off (1 s doubling to 10 s). They do
+  not touch the shedding flags; after `journal.rotation_escalate_after` (5) in a row new games
+  are shed and an error is logged, and a finished rotation resets it. A non-retriable error is
+  fatal as before.
 - **Start order** (`startup::recover_and_start`): lock and open the store (`Store::open`:
   `Locked` if another instance runs) and `Reader::recover()`; `GameIdGen::resume(key, max id)`;
   start the shards **without a listener** (`Server::start_shards`); per shard
@@ -267,20 +285,31 @@ Code: `driver.rs` (loop, error policy, shedder), `rotate.rs` (rotation passes), 
   Recovered players reconnect through the normal ticket or resume path; a game paused by the
   restart rule resumes when the side to move returns or after 30 s.
 - **Shutdown** (`Running::shutdown`, SIGTERM): `Server::shutdown` (draining, `reconnect`,
-  shards snapshot and stop) while the driver keeps writing, then the driver's final flush
-  (retried up to `journal.final_flush_timeout_ms`), then a TRUNCATE checkpoint over a fresh
-  connection, then exit 0 (non-zero when records were lost). SIGHUP re-reads the key files as
+  shards snapshot and stop) while the driver keeps writing and a backup in progress is
+  cancelled concurrently (never awaited), then the driver's final flush (retried up to
+  `journal.final_flush_timeout_ms`, checked between attempts: a call that never returns is
+  ended by systemd's stop timeout), then a TRUNCATE checkpoint over a fresh connection, then
+  exit 0. The flush reports as lost every record or ended game it could not write and every
+  record still in a shard buffer; any loss is a non-zero exit. SIGHUP re-reads the key files as
   before.
 - **Supervision**: the shard runners, sweepers, accept loop, driver, shedder and backup timer
   hold a `CoreGuard`; one that ends outside an orderly shutdown (or unwinds) reaches
   `Running::core_failure()`. The binary logs it, marks the server unready, makes one best-effort
-  flush (`emergency_stop`, 5 s) and exits non-zero: systemd restarts it and recovery runs. The
-  checkpointer lives in `arena-store` and cannot hold a guard: a watchdog treats a checkpoint
-  count that does not move for 10 s (10 passive periods) as its death.
-- **Backups**: `backup.dir` set: every `backup.interval_s` the server writes
+  flush (`emergency_stop`, 5 s, a timeout on purpose: the process exits right after, D-34) and
+  exits non-zero: systemd restarts it and recovery runs. The checkpointer lives in `arena-store`
+  and cannot hold a guard: a watchdog judges its counters every 10 s or more. Only completed
+  PASSIVE and TRUNCATE checkpoints are progress; a period with nothing counted, or
+  `store.checkpoint_failed_periods` (6) in a row with failures and none completed, fails the
+  process; busy-only periods raise `arena_checkpoint_stalled_periods` (a long reader).
+- **Backups**: `backup.dir` set: every `backup.interval_s` (at least 300) the server prunes the
+  directory to `keep - 1`, refuses the copy (counted in `arena_backup_failures_total`) unless the
+  filesystem has more than 2 x (database + WAL) + `backup.min_free_bytes` free (`statvfs`, the
+  `rustix` crate: std has none and the crate forbids `unsafe`), then writes
   `arena-YYYYMMDD-HHMMSS.db` with `VACUUM INTO` while TRUNCATE is paused, under a `.partial`
-  name and renamed when complete, and keeps the newest `backup.keep`. A second process cannot do
-  it: the server holds the database lock (D-33).
+  name, fsyncs it, renames it and fsyncs the directory. A second process cannot do it: the
+  server holds the database lock (D-33). `arena_disk_free_bytes` is sampled every 10 s.
+- **Readiness**: the unit is `Type=notify`; `notify::ready()` (`READY=1` on `$NOTIFY_SOCKET`,
+  std `UnixDatagram`) runs after recovery and the listeners, `STOPPING=1` at SIGTERM.
 - **Metrics**: `GET /metrics` on the admin listener (Prometheus text, `expose.rs`): the socket
   layer, the shards summed, admission state, and `arena_store_*`, `arena_rotation_*`,
   `arena_wal_*`, `arena_checkpoints_total`, `arena_backup*`.
@@ -423,6 +452,7 @@ validates the file and the key files and exits. Durations are in milliseconds (`
 | `store.readers`, `rotation_period_ms` | 4, 20000 | read pool size, journal rotation period (D-17b; at least 1000) |
 | `store.writer_busy_timeout_ms`, `busy_retries`, `busy_backoff_ms` | 250, 5, 10 | the writer's BUSY handling (keep the timeout below `journal.shed_games_age_ms`) |
 | `store.checkpoint_sample_ms`, `checkpoint_passive_ms`, `checkpoint_truncate_above_mb`, `checkpoint_truncate_busy_ms` | 100, 1000, 64, 20 | WAL sampling, PASSIVE interval, TRUNCATE beyond this size (D-19), TRUNCATE busy timeout (D-23) |
+| `store.checkpoint_failed_periods` | 6 | watchdog periods (10 s or more) with failing checkpoints and none completed before the process exits |
 | `store.game_id_key` | `0x5eed1d17` | key of the game id permutation; any value |
 | `journal.tick_ms` | 10 | the driver takes the shard buffers at least this often (also at 2048 records) |
 | `journal.shed_games_age_ms`, `shed_sockets_age_ms` | 250, 2000 | `journal_age` above which new games / new sockets (users without a live game) are shed |
@@ -430,8 +460,11 @@ validates the file and the key files and exits. Durations are in milliseconds (`
 | `journal.reopen_after_failures` | 5 | failed batches in a row before `Writer::reopen()` |
 | `journal.backoff_initial_ms`, `backoff_cap_ms` | 20, 1000 | retry delay after a failed batch (doubles up to the cap) |
 | `journal.final_flush_timeout_ms` | 10000 | longest the shutdown flush keeps retrying |
+| `journal.max_batch_records` | 50000 | most records one transaction writes (a backlog goes out in slices) |
+| `journal.rotation_escalate_after` | 5 | rotation failures in a row before new games are shed |
 | `journal.rotation_spread_ms`, `rotation_step_ms` | 5000, 100 | a rotation pass spreads its snapshots over about this long, in steps (spread at most half the period) |
-| `backup.dir`, `interval_s`, `keep` | unset, 3600, 24 | online backups into `dir` (unset: none), newest `keep` stay |
+| `backup.dir`, `interval_s`, `keep` | unset, 3600, 24 | online backups into `dir` (unset: none), newest `keep` stay; `interval_s` at least 300 |
+| `backup.min_free_bytes` | 1073741824 | a copy needs 2 x (database + WAL) + this free on the backup directory's filesystem, else it is skipped and counted as failed |
 | `dev.memory_journal` | `false` | run with the in-memory journal double (nothing persisted); also `--dev-memory-journal`; without either the binary uses the store |
 
 ### 8.3 Open items (known, not fixed)
@@ -485,7 +518,7 @@ Metrics (Prometheus, localhost): sockets (open, handshaking, closed by reason), 
 WAL bytes, checkpoint time, games live/finished, flags, lag compensation applied, queue-full
 closes, ticket rejects by reason, allocator resident/active. systemd: `LimitNOFILE=262144`
 (the binary checks the limit at start and refuses a `max_sockets` it cannot serve),
-`MemoryMax=10G`, `TimeoutStopSec=45`. Kernel: somaxconn and backlog 8192, `tcp_rmem`/`tcp_wmem`
+`MemoryMax=10G`, `TimeoutStopSec=45`, `Type=notify`. Kernel: somaxconn and backlog 8192, `tcp_rmem`/`tcp_wmem`
 `4096 16384 1048576`, NOTRACK on the WS port, `nr_open`. Graceful stop: stop accepting, readyz
 false, send `reconnect`, stop shards, flush writer, checkpoint TRUNCATE (6.1). `deploy/` holds
 the unit, sysctl, nftables and example config; `docs/RUNBOOK.md` the procedures. Config: TOML plus env.

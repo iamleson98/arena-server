@@ -28,6 +28,7 @@ count = 32
 path = "/var/lib/arena/arena.db"   # one instance per file (<path>.lock); directory is 0700
 rotation_period_ms = 20000         # journal rotation (D-17b)
 checkpoint_truncate_above_mb = 64  # TRUNCATE the WAL beyond this (D-19)
+checkpoint_failed_periods = 6      # watchdog periods (10 s+) of failing checkpoints before exit
 game_id_key = 1592205591           # any number; keep it for the life of the database
 
 [journal]
@@ -36,6 +37,8 @@ shed_games_age_ms = 250      # journal_age above this: new seeks and challenges 
 shed_sockets_age_ms = 2000   # above this: sockets of users without a live game get 4503
 not_ready_after_ms = 30000   # a store failing this long makes /readyz 503 (games continue)
 reopen_after_failures = 5    # failed batches in a row before the connection is rebuilt
+max_batch_records = 50000    # most records one transaction writes (a backlog goes out in slices)
+rotation_escalate_after = 5  # rotation failures in a row before new games are shed
 
 [lobby]
 seek_ttl_ms = 120000         # a seek that finds nobody leaves its pool after this long
@@ -46,8 +49,9 @@ key_file = "/etc/arena/api.key"   # openssl rand -hex 32; unset: no /api/v1 (doc
 
 [backup]
 dir = "/var/lib/arena/backups"   # copies are 0600 in a 0700 directory; unset: no backups
-interval_s = 3600
+interval_s = 3600                # at least 300
 keep = 24                        # newest copies kept; copy them off the box (scripts/backup.sh)
+min_free_bytes = 1073741824      # a copy is skipped unless 2 x database + this is free
 
 [log]
 level = "info"

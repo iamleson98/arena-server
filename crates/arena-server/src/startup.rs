@@ -20,7 +20,10 @@
 //! # Stop ([`Running::shutdown`])
 //!
 //! The lobby stops first (no game is created during a drain), then `Server::shutdown` (drain,
-//! `reconnect` frames, shards snapshot and stop) while the driver keeps writing, then the driver's final flush of every buffer and a TRUNCATE checkpoint.
+//! `reconnect` frames, shards snapshot and stop) runs while the driver keeps writing and a backup
+//! in progress is cancelled (never awaited), then the driver's final flush of every buffer and a
+//! TRUNCATE checkpoint. Anything the flush could not write (records, ended games, buffered
+//! records) is reported in [`ShutdownReport::lost_records`] and the binary exits non-zero.
 //!
 //! # Failure ([`Running::emergency_stop`])
 //!
@@ -42,7 +45,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep};
 
 use crate::auth::Auth;
-use crate::backup::{self, BackupHandle, BackupParams};
+use crate::backup::{self, BackupHandle, BackupParams, StoreCopier};
 use crate::config::{Config, ConfigError};
 use crate::conn::LiveGames;
 use crate::driver::{self, DriverConfig, DriverDeps, DriverHandle};
@@ -120,6 +123,7 @@ struct StoreRun {
     checkpoint: Arc<CheckpointHandle>,
     backup: Option<BackupHandle>,
     watchdog: JoinHandle<()>,
+    disk_gauge: JoinHandle<()>,
 }
 
 /// The running server and what the lobby and REST of slice 7b build on.
@@ -188,13 +192,19 @@ impl Running {
             }
             Journal::Store(run) => run,
         };
-        if let Some(backup) = run.backup {
-            backup.stop().await;
-        }
+        let mut run = run;
         run.watchdog.abort();
+        run.disk_gauge.abort();
         // The driver keeps writing while the server drains: the shards' last snapshots and the
-        // `end` frames waiting for their commit.
-        let _ = server.shutdown().await;
+        // `end` frames waiting for their commit. A backup copy in progress is cancelled, not
+        // awaited: it must not delay the stop (the next copy removes its `.partial`).
+        let backup = run.backup.take();
+        let stop_backup = async {
+            if let Some(backup) = backup {
+                backup.stop().await;
+            }
+        };
+        let _ = tokio::join!(stop_backup, server.shutdown());
         match run.driver.stop().await {
             Ok(exit) => {
                 report.lost_records = exit.lost_records;
@@ -210,7 +220,10 @@ impl Running {
     }
 
     /// A core task died: not ready, one best-effort flush, no drain (the process exits
-    /// non-zero right after and systemd restarts it; recovery does the rest).
+    /// non-zero right after and systemd restarts it; recovery does the rest). The flush runs
+    /// under a timeout on purpose (D-34): the process exits right after, so a driver stuck in a
+    /// store call is simply abandoned; it is the one place where a writer call may be
+    /// cancelled.
     pub async fn emergency_stop(self, budget: Duration) {
         self.supervisor.begin_shutdown();
         self.server.ctx.admission.set_unready(true);
@@ -390,17 +403,33 @@ pub async fn recover_and_start(
     let watchdog = tokio::spawn(watch_checkpointer(
         checkpoint.stats().clone(),
         store_cfg.checkpoint.passive_every,
+        config.store.checkpoint_failed_periods,
+        Arc::clone(&metrics),
         supervisor.clone(),
     ));
+    let db_dir = config
+        .store
+        .path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map_or_else(
+            || std::path::PathBuf::from("."),
+            std::path::Path::to_path_buf,
+        );
+    let disk_gauge = backup::spawn_disk_gauge(db_dir, Arc::clone(&metrics));
     let backup = match &config.backup.dir {
         Some(dir) => Some(backup::spawn(
             BackupParams {
                 dir: dir.clone(),
                 interval: Duration::from_secs(config.backup.interval_s),
                 keep: config.backup.keep as usize,
+                db_path: config.store.path.clone(),
+                min_free_bytes: config.backup.min_free_bytes,
             },
-            Arc::clone(&reader),
-            Arc::clone(&checkpoint),
+            StoreCopier {
+                reader: Arc::clone(&reader),
+                checkpoint: Arc::clone(&checkpoint),
+            },
             Arc::clone(&metrics),
             supervisor.guard("backup"),
         )?),
@@ -438,6 +467,7 @@ pub async fn recover_and_start(
             checkpoint,
             backup,
             watchdog,
+            disk_gauge,
         })),
         lobby,
     })
@@ -590,23 +620,118 @@ async fn wait_durable(server: &Server) -> Result<(), StartError> {
     }
 }
 
-/// The checkpoint task lives in `arena-store` and cannot hold a guard; it counts a checkpoint
-/// at least every `passive_every`. A count that does not move for ten of those (at least 10 s)
-/// means the task is gone: the WAL would grow without bound, so the process fails fast.
-async fn watch_checkpointer(stats: Arc<CheckpointStats>, passive_every: Duration, sup: Supervisor) {
+/// What the checkpoint watchdog saw in one period.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CheckpointSample {
+    /// Completed PASSIVE and TRUNCATE checkpoints (a busy TRUNCATE is not progress).
+    completed: u64,
+    busy: u64,
+    failures: u64,
+}
+
+impl CheckpointSample {
+    fn of(stats: &CheckpointStats) -> Self {
+        Self {
+            completed: stats.passive() + stats.truncate(),
+            busy: stats.busy(),
+            failures: stats.failures(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    Healthy,
+    /// No checkpoint completed (busy or failing) for this many periods; not yet fatal.
+    Stalled(u32),
+    /// The task is gone, or it has failed for the configured number of periods in a row.
+    Dead,
+}
+
+/// Judges the checkpoint task once per period from its counters. Only completed checkpoints are
+/// progress: a task that fails (or is held busy) on every attempt moves its counters too, and the
+/// WAL would grow without bound while it looks alive. `failed_limit` periods in a row with
+/// failures and no completed checkpoint, or a period in which nothing moved at all, are fatal;
+/// a period that is only busy raises the stall gauge (a long reader, not a dead task).
+struct CheckpointWatch {
+    last: CheckpointSample,
+    failing_periods: u32,
+    stalled_periods: u32,
+    failed_limit: u32,
+}
+
+impl CheckpointWatch {
+    fn new(first: CheckpointSample, failed_limit: u32) -> Self {
+        Self {
+            last: first,
+            failing_periods: 0,
+            stalled_periods: 0,
+            failed_limit: failed_limit.max(1),
+        }
+    }
+
+    fn observe(&mut self, now: CheckpointSample) -> Verdict {
+        let last = std::mem::replace(&mut self.last, now);
+        if now.completed > last.completed {
+            self.failing_periods = 0;
+            self.stalled_periods = 0;
+            return Verdict::Healthy;
+        }
+        if now.busy == last.busy && now.failures == last.failures {
+            return Verdict::Dead;
+        }
+        self.stalled_periods += 1;
+        if now.failures > last.failures {
+            self.failing_periods += 1;
+            if self.failing_periods >= self.failed_limit {
+                return Verdict::Dead;
+            }
+        } else {
+            self.failing_periods = 0;
+        }
+        Verdict::Stalled(self.stalled_periods)
+    }
+}
+
+/// The checkpoint task lives in `arena-store` and cannot hold a guard; it counts something at
+/// least every `passive_every`. Judged once per period of ten of those (at least 10 s) by
+/// [`CheckpointWatch`]; a dead verdict fails the process fast (the WAL would grow without bound).
+async fn watch_checkpointer(
+    stats: Arc<CheckpointStats>,
+    passive_every: Duration,
+    failed_periods: u32,
+    metrics: Arc<StoreMetrics>,
+    sup: Supervisor,
+) {
     let guard = sup.guard("checkpointer");
     let period = (passive_every * 10).max(Duration::from_secs(10));
-    let count = |s: &CheckpointStats| s.passive() + s.truncate() + s.busy() + s.failures();
-    let mut last = count(&stats);
+    let mut watch = CheckpointWatch::new(CheckpointSample::of(&stats), failed_periods);
     loop {
         sleep(period).await;
-        let now = count(&stats);
-        if now == last {
-            tracing::error!("the checkpoint task has stopped counting checkpoints");
-            drop(guard);
-            return;
+        match watch.observe(CheckpointSample::of(&stats)) {
+            Verdict::Healthy => metrics
+                .checkpoint_stalled_periods
+                .store(0, Ordering::Relaxed),
+            Verdict::Stalled(n) => {
+                metrics
+                    .checkpoint_stalled_periods
+                    .store(u64::from(n), Ordering::Relaxed);
+                tracing::error!(
+                    stalled_periods = n,
+                    wal_bytes = stats.wal_bytes(),
+                    "no checkpoint completed in the last period (a long reader, or failing \
+                     checkpoints): the WAL is growing"
+                );
+            }
+            Verdict::Dead => {
+                tracing::error!(
+                    "the checkpoint task has stopped or keeps failing without completing a \
+                     checkpoint"
+                );
+                drop(guard);
+                return;
+            }
         }
-        last = now;
     }
 }
 
@@ -628,4 +753,50 @@ async fn final_truncate(cfg: &StoreConfig) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(completed: u64, busy: u64, failures: u64) -> CheckpointSample {
+        CheckpointSample {
+            completed,
+            busy,
+            failures,
+        }
+    }
+
+    #[test]
+    fn a_completed_checkpoint_is_progress_and_a_silent_task_is_dead() {
+        let mut w = CheckpointWatch::new(sample(10, 0, 0), 3);
+        assert_eq!(w.observe(sample(20, 0, 0)), Verdict::Healthy);
+        assert_eq!(w.observe(sample(20, 0, 0)), Verdict::Dead, "nothing moved");
+    }
+
+    #[test]
+    fn failures_without_a_completed_checkpoint_are_fatal_after_the_limit() {
+        let mut w = CheckpointWatch::new(sample(10, 0, 0), 3);
+        assert_eq!(w.observe(sample(10, 0, 5)), Verdict::Stalled(1));
+        assert_eq!(w.observe(sample(10, 0, 10)), Verdict::Stalled(2));
+        assert_eq!(w.observe(sample(10, 0, 15)), Verdict::Dead);
+    }
+
+    #[test]
+    fn a_completed_checkpoint_resets_the_failure_run() {
+        let mut w = CheckpointWatch::new(sample(10, 0, 0), 3);
+        assert_eq!(w.observe(sample(10, 0, 5)), Verdict::Stalled(1));
+        assert_eq!(w.observe(sample(12, 0, 9)), Verdict::Healthy);
+        assert_eq!(w.observe(sample(12, 0, 14)), Verdict::Stalled(1));
+        assert_eq!(w.observe(sample(12, 0, 19)), Verdict::Stalled(2));
+    }
+
+    #[test]
+    fn a_busy_truncate_only_raises_the_stall_gauge() {
+        let mut w = CheckpointWatch::new(sample(10, 0, 0), 2);
+        for n in 1..=10 {
+            assert_eq!(w.observe(sample(10, n * 50, 0)), Verdict::Stalled(n as u32));
+        }
+        assert_eq!(w.observe(sample(11, 600, 0)), Verdict::Healthy);
+    }
 }

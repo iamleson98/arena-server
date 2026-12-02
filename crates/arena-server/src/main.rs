@@ -207,6 +207,7 @@ async fn serve(config: Config, args: Args) -> Result<(), BoxError> {
         "listening"
     );
 
+    arena_server::notify::ready();
     let mut hup = signal(SignalKind::hangup())?;
     let mut term = signal(SignalKind::terminate())?;
     let mut int = signal(SignalKind::interrupt())?;
@@ -231,6 +232,7 @@ async fn serve(config: Config, args: Args) -> Result<(), BoxError> {
         }
     }
 
+    arena_server::notify::stopping();
     tracing::info!("shutting down");
     let report = running.shutdown().await;
     let _ = admin_stop.send(true);

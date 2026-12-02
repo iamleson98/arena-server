@@ -179,7 +179,28 @@ impl JournalBuf {
 
     /// Takes everything appended so far.
     pub fn take(&self) -> JournalBatch {
+        self.take_up_to(usize::MAX)
+    }
+
+    /// Takes the oldest `max_records` records (all of them when fewer wait), so one transaction
+    /// stays bounded after an outage. A partial take is safe: the mark is a count, and the
+    /// writer commits the remainder in later batches in the same order. The `Ended` entries
+    /// (archive rows) go with the take that drains the records, never before the `End` records
+    /// they belong to. While records remain, `oldest` keeps its value: the buffer is still that
+    /// far behind.
+    pub fn take_up_to(&self, max_records: usize) -> JournalBatch {
         let mut state = self.lock();
+        if state.records.len() > max_records {
+            let rest = state.records.split_off(max_records);
+            let records = std::mem::replace(&mut state.records, rest);
+            state.taken += records.len() as u64;
+            return JournalBatch {
+                records,
+                ended: Vec::new(),
+                mark: state.taken,
+                oldest: state.oldest,
+            };
+        }
         let records = std::mem::take(&mut state.records);
         let ended = std::mem::take(&mut state.ended);
         state.taken += records.len() as u64;

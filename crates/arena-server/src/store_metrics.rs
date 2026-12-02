@@ -55,10 +55,18 @@ pub struct StoreMetrics {
     /// How long the last `finish_rotation` blocked the writer (gauge, ms) and what it deleted.
     pub rotation_last_stall_ms: AtomicU64,
     pub rotation_last_rows: AtomicU64,
+    /// Rotation attempts that failed in a row (gauge, 0 after a finished rotation). At the
+    /// configured limit new games are shed.
+    pub rotation_consecutive_failures: AtomicU64,
     pub backups_total: AtomicU64,
     pub backup_failures_total: AtomicU64,
     /// Unix seconds of the last successful backup (gauge, 0 before the first).
     pub backup_last_unix_s: AtomicU64,
+    /// Bytes available to the service user on the database's filesystem (gauge, sampled every
+    /// few seconds; 0 before the first sample).
+    pub disk_free_bytes: AtomicU64,
+    /// Watchdog periods in a row without a completed PASSIVE or TRUNCATE checkpoint (gauge).
+    pub checkpoint_stalled_periods: AtomicU64,
     /// Games rebuilt from the journal at start / archived by the repair of `needs_archive`.
     pub start_recovered_games: AtomicU64,
     pub start_repaired_games: AtomicU64,
@@ -93,9 +101,12 @@ impl StoreMetrics {
             rotation_pending_seconds: AtomicU64::new(0),
             rotation_last_stall_ms: AtomicU64::new(0),
             rotation_last_rows: AtomicU64::new(0),
+            rotation_consecutive_failures: AtomicU64::new(0),
             backups_total: AtomicU64::new(0),
             backup_failures_total: AtomicU64::new(0),
             backup_last_unix_s: AtomicU64::new(0),
+            disk_free_bytes: AtomicU64::new(0),
+            checkpoint_stalled_periods: AtomicU64::new(0),
             start_recovered_games: AtomicU64::new(0),
             start_repaired_games: AtomicU64::new(0),
             checkpoint,
@@ -140,7 +151,7 @@ impl StoreMetrics {
         mut f: impl FnMut(&'static str, Option<(&'static str, &'static str)>, u64),
     ) {
         let get = |c: &AtomicU64| c.load(Ordering::Relaxed);
-        let series: [(&'static str, &AtomicU64); 28] = [
+        let series: &[(&'static str, &AtomicU64)] = &[
             ("arena_store_journal_age_ms", &self.journal_age_ms),
             ("arena_store_pending_records", &self.pending_records),
             ("arena_store_batches_total", &self.batches_total),
@@ -184,14 +195,23 @@ impl StoreMetrics {
             ),
             ("arena_rotation_last_stall_ms", &self.rotation_last_stall_ms),
             ("arena_rotation_last_rows", &self.rotation_last_rows),
+            (
+                "arena_rotation_consecutive_failures",
+                &self.rotation_consecutive_failures,
+            ),
             ("arena_backups_total", &self.backups_total),
             ("arena_backup_failures_total", &self.backup_failures_total),
             ("arena_backup_last_unix_s", &self.backup_last_unix_s),
+            ("arena_disk_free_bytes", &self.disk_free_bytes),
+            (
+                "arena_checkpoint_stalled_periods",
+                &self.checkpoint_stalled_periods,
+            ),
             ("arena_start_recovered_games", &self.start_recovered_games),
             ("arena_start_repaired_games", &self.start_repaired_games),
             ("arena_store_commit_us_total", &self.commit_us_sum),
         ];
-        for (name, counter) in series {
+        for &(name, counter) in series {
             f(name, None, get(counter));
         }
         let mut cumulative = 0;

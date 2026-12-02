@@ -2,19 +2,21 @@
 //! §6).
 //!
 //! Every tick (10 ms) or when a shard buffer reaches `FLUSH_RECORDS` it takes every shard's
-//! [`JournalBuf`](crate::shard::JournalBuf) in shard order, writes the records and the batch's
-//! ended games in **one transaction** and only then publishes each shard's committed mark in
-//! order, which releases the gated `start` and `end` frames. A failed batch is kept and written
-//! again before anything newer is taken; it is never dropped. The writer is never wrapped in
-//! `select!` or a timeout: a cancelled commit would leave the connection in an unknown state.
+//! [`JournalBuf`](crate::shard::JournalBuf) in shard order (at most `max_batch_records`
+//! records, so a backlog after an outage is written in bounded slices), writes the records and
+//! the batch's ended games in **one transaction** and only then publishes each shard's committed
+//! mark in order, which releases the gated `start` and `end` frames. A failed batch is kept and
+//! written again before anything newer is taken; it is never dropped. The writer is never
+//! wrapped in `select!` or a timeout: a cancelled commit would leave the connection in an unknown
+//! state.
 //!
 //! # Error policy (by `StoreError::class`)
 //!
 //! * **Retriable** (BUSY after the writer's retries, FULL, IOERR, a dead connection): back off
-//!   (doubling, capped), shed at once (`Admission::set_shed_games` and `set_shedding`), rebuild
-//!   the connection (`Writer::reopen`) after `reopen_after_failures` failures in a row, and
-//!   after `not_ready_after` of continuous failure make `/readyz` 503. Running games continue
-//!   in memory. Everything clears when a batch commits.
+//!   (doubling, capped), request shedding (new games and sockets), rebuild the connection
+//!   (`Writer::reopen`) after `reopen_after_failures` failures in a row, and after
+//!   `not_ready_after` of continuous failure request `/readyz` 503. Running games continue in
+//!   memory. Everything clears when a batch commits.
 //! * **Poison**: the writer quarantines such items itself and never returns them as an error;
 //!   should one come back anyway, the batch is written item by item and the offending item is
 //!   set aside (log and `quarantined_total`). The shard still releases the game's `end` frame:
@@ -22,37 +24,102 @@
 //! * **Fatal** (corruption, read-only or missing file, a newer schema): the task ends with an
 //!   error; the supervisor makes the process exit non-zero and systemd restarts it.
 //!
+//! A failure of the **rotation** (`finish_rotation`, `begin_rotation`, a failed pass) is not a
+//! writer failure: it has its own counter and back-off in [`crate::rotate::Rotation`], and only
+//! after `rotation_escalate_after` failures in a row are new games shed (the journal grows
+//! meanwhile, `arena_rotation_pending_seconds` alarms).
+//!
 //! # Shedding by `journal_age`
 //!
 //! `journal_age` is the age of the oldest record that is not durable (buffered, or in the batch
 //! being written or retried). Above `shed_games_age` (250 ms) new seeks and challenges are
 //! refused; above `shed_sockets_age` (2 s) new sockets of users without a live game are
-//! refused. Both clear below half the threshold. A separate task evaluates it every 20 ms, so
-//! shedding reacts while the driver is blocked inside a slow or failing write.
+//! refused. Both clear below half the threshold. Above `not_ready_after` (30 s) `/readyz` is
+//! 503, whatever the cause: a writer that never returns from a call (a hung disk) is only seen
+//! this way. A separate task, the **only** writer of the admission flags and of the matching
+//! series, evaluates it every 20 ms, so shedding reacts while the driver is blocked inside a
+//! slow or failing write. The driver asks for shedding through an atomic request word
+//! ([`DriverShared`]).
 //!
 //! Rotation runs in the same task ([`crate::rotate`]); [`DriverHandle::enable_rotation`] turns
 //! it on once recovery is complete.
 
+use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use arena_core::codec::JournalRec;
-use arena_store::{CommitInfo, EndedGame, ErrorClass, StoreError, Writer};
+use arena_store::{
+    CommitInfo, EndedGame, ErrorClass, RotationBegun, RotationFinished, StoreError, Writer,
+};
 use thiserror::Error;
 use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{MissedTickBehavior, interval, sleep};
 
-/// How often the shedder looks at `journal_age`.
-const SHED_EVERY: Duration = Duration::from_millis(20);
-
 use crate::admission::Admission;
 use crate::config::Config;
-use crate::rotate::{Rotation, ShardLink};
+use crate::rotate::{Rotation, RotationParams, ShardLink};
 use crate::shard::Ended;
 use crate::store_metrics::StoreMetrics;
 use crate::supervisor::Supervisor;
+
+/// How often the shedder looks at `journal_age`.
+const SHED_EVERY: Duration = Duration::from_millis(20);
+
+/// What the driver needs from the store. [`Writer`] is the production implementation; the tests
+/// use a double that can fail, hang or refuse single items on demand.
+pub trait JournalStore: Send + 'static {
+    /// [`Writer::write_batch`].
+    fn write_batch<'a>(
+        &'a mut self,
+        records: &'a [JournalRec],
+        ended: &'a [EndedGame],
+    ) -> impl Future<Output = Result<CommitInfo, StoreError>> + Send + 'a;
+    /// [`Writer::reopen`].
+    fn reopen(&mut self) -> impl Future<Output = Result<(), StoreError>> + Send + '_;
+    /// [`Writer::begin_rotation`].
+    fn begin_rotation(
+        &mut self,
+    ) -> impl Future<Output = Result<RotationBegun, StoreError>> + Send + '_;
+    /// [`Writer::finish_rotation`].
+    fn finish_rotation(
+        &mut self,
+    ) -> impl Future<Output = Result<RotationFinished, StoreError>> + Send + '_;
+    /// [`Writer::rotation_pending`].
+    fn rotation_pending(&self) -> bool;
+}
+
+impl JournalStore for Writer {
+    fn write_batch<'a>(
+        &'a mut self,
+        records: &'a [JournalRec],
+        ended: &'a [EndedGame],
+    ) -> impl Future<Output = Result<CommitInfo, StoreError>> + Send + 'a {
+        Writer::write_batch(self, records, ended)
+    }
+
+    fn reopen(&mut self) -> impl Future<Output = Result<(), StoreError>> + Send + '_ {
+        Writer::reopen(self)
+    }
+
+    fn begin_rotation(
+        &mut self,
+    ) -> impl Future<Output = Result<RotationBegun, StoreError>> + Send + '_ {
+        Writer::begin_rotation(self)
+    }
+
+    fn finish_rotation(
+        &mut self,
+    ) -> impl Future<Output = Result<RotationFinished, StoreError>> + Send + '_ {
+        Writer::finish_rotation(self)
+    }
+
+    fn rotation_pending(&self) -> bool {
+        Writer::rotation_pending(self)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct DriverConfig {
@@ -67,6 +134,9 @@ pub struct DriverConfig {
     pub rotation_period: Duration,
     pub rotation_spread: Duration,
     pub rotation_step: Duration,
+    pub rotation_escalate_after: u32,
+    /// Most journal records one transaction writes.
+    pub max_batch_records: usize,
 }
 
 impl DriverConfig {
@@ -85,6 +155,8 @@ impl DriverConfig {
             rotation_period: ms(config.store.rotation_period_ms),
             rotation_spread: ms(j.rotation_spread_ms),
             rotation_step: ms(j.rotation_step_ms),
+            rotation_escalate_after: j.rotation_escalate_after,
+            max_batch_records: j.max_batch_records,
         }
     }
 }
@@ -108,29 +180,32 @@ pub enum DriverError {
 }
 
 /// What a stopped driver leaves behind.
-pub struct DriverExit {
-    pub writer: Writer,
-    /// Records that could not be written before the final flush gave up (0 on a clean stop).
+pub struct DriverExit<S = Writer> {
+    pub writer: S,
+    /// Journal records and ended games that could not be written before the final flush gave up,
+    /// including whatever still sat in the shard buffers (0 on a clean stop).
     pub lost_records: usize,
 }
 
 /// A running driver.
-pub struct DriverHandle {
+pub struct DriverHandle<S = Writer> {
     stop: Option<oneshot::Sender<()>>,
-    join: JoinHandle<Result<DriverExit, DriverError>>,
+    join: JoinHandle<Result<DriverExit<S>, DriverError>>,
     shedder: JoinHandle<()>,
     rotation: Arc<AtomicBool>,
 }
 
-impl DriverHandle {
-    /// Allows journal rotation (off until recovery has been archived, `startup`).
+impl<S> DriverHandle<S> {
+    /// Allows journal rotation (off until recovery has been archived, `startup`) and the
+    /// shedder's readiness verdict.
     pub fn enable_rotation(&self) {
         self.rotation.store(true, Ordering::Release);
     }
 
     /// Final flush of every buffer (retrying until `final_flush_timeout`), then returns the
-    /// writer.
-    pub async fn stop(mut self) -> Result<DriverExit, DriverError> {
+    /// writer. The deadline is checked between attempts: a store call that never returns is
+    /// only ended by the process manager's stop timeout.
+    pub async fn stop(mut self) -> Result<DriverExit<S>, DriverError> {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
@@ -141,7 +216,7 @@ impl DriverHandle {
 }
 
 /// Spawns the driver on the current runtime.
-pub fn spawn(writer: Writer, cfg: DriverConfig, deps: DriverDeps) -> DriverHandle {
+pub fn spawn<S: JournalStore>(writer: S, cfg: DriverConfig, deps: DriverDeps) -> DriverHandle<S> {
     let (stop, stopped) = oneshot::channel();
     let rotation = Arc::new(AtomicBool::new(false));
     let guard = deps.supervisor.guard("driver");
@@ -152,8 +227,11 @@ pub fn spawn(writer: Writer, cfg: DriverConfig, deps: DriverDeps) -> DriverHandl
         admission: Arc::clone(&deps.admission),
         metrics: Arc::clone(&deps.metrics),
         shared: Arc::clone(&shared),
+        live: Arc::clone(&rotation),
         games_on: false,
         sockets_on: false,
+        hung_on: false,
+        down_on: false,
     };
     let shed_guard = deps.supervisor.guard("shedder");
     let driver = Driver::new(writer, cfg, deps, shared, Arc::clone(&rotation));
@@ -173,25 +251,37 @@ pub fn spawn(writer: Writer, cfg: DriverConfig, deps: DriverDeps) -> DriverHandl
     }
 }
 
+/// The store is failing: shed new games and new sockets.
+const REQ_SHED: u8 = 1;
+/// The rotation keeps failing: shed new games only.
+const REQ_SHED_GAMES: u8 = 2;
+/// The store has been failing for longer than the readiness grace: `/readyz` 503.
+const REQ_DOWN: u8 = 4;
+
 /// What the driver tells the shedder.
 struct DriverShared {
     epoch: Instant,
     /// When the oldest record of the batch being written or retried was appended, as
     /// milliseconds since `epoch` plus one; 0 when no batch is in flight.
     in_flight_since_ms: AtomicU64,
-    /// The store is failing (a batch or a rotation step failed and nothing has succeeded since).
-    failing: AtomicBool,
     /// Records in the batch in flight.
     in_flight_records: AtomicU64,
+    /// What the driver asks the shedder to apply (`REQ_*` bits). The shedder is the only task
+    /// that writes the admission flags, so a request and the age rule can never undo each
+    /// other.
+    request: AtomicU8,
 }
 
 impl Default for DriverShared {
     fn default() -> Self {
+        // The epoch lies in the past: a record appended before the driver started (the
+        // recovery's snapshots) still has an age instead of being clamped to zero.
+        let now = Instant::now();
         Self {
-            epoch: Instant::now(),
+            epoch: now.checked_sub(Duration::from_secs(3_600)).unwrap_or(now),
             in_flight_since_ms: AtomicU64::new(0),
-            failing: AtomicBool::new(false),
             in_flight_records: AtomicU64::new(0),
+            request: AtomicU8::new(0),
         }
     }
 }
@@ -216,17 +306,37 @@ impl DriverShared {
             ms => Some(self.epoch + Duration::from_millis(ms - 1)),
         }
     }
+
+    fn request(&self, bit: u8, on: bool) {
+        if on {
+            self.request.fetch_or(bit, Ordering::AcqRel);
+        } else {
+            self.request.fetch_and(!bit, Ordering::AcqRel);
+        }
+    }
+
+    fn requested(&self, bit: u8) -> bool {
+        self.request.load(Ordering::Acquire) & bit != 0
+    }
 }
 
-/// Evaluates `journal_age` and sets the shedding flags (see the module docs).
+/// Evaluates `journal_age` and the driver's requests, and sets the admission flags (see the
+/// module docs).
 struct Shedder {
     cfg: DriverConfig,
     shards: Vec<ShardLink>,
     admission: Arc<Admission>,
     metrics: Arc<StoreMetrics>,
     shared: Arc<DriverShared>,
+    /// Recovery is complete (`DriverHandle::enable_rotation`): before that `/readyz` belongs to
+    /// the start-up code.
+    live: Arc<AtomicBool>,
     games_on: bool,
     sockets_on: bool,
+    /// `journal_age` is above `not_ready_after`.
+    hung_on: bool,
+    /// The shedder has set `unready` (and is the one to clear it).
+    down_on: bool,
 }
 
 impl Shedder {
@@ -264,13 +374,27 @@ impl Shedder {
         m.pending_records.store(pending, Ordering::Relaxed);
         self.games_on = hysteresis(age, self.cfg.shed_games_age, self.games_on);
         self.sockets_on = hysteresis(age, self.cfg.shed_sockets_age, self.sockets_on);
-        let failing = self.shared.failing.load(Ordering::Acquire);
-        apply_shedding(
-            &self.admission,
-            m,
-            failing || self.games_on,
-            failing || self.sockets_on,
-        );
+        self.hung_on = hysteresis(age, self.cfg.not_ready_after, self.hung_on);
+        let failing = self.shared.requested(REQ_SHED);
+        let games = failing || self.games_on || self.shared.requested(REQ_SHED_GAMES);
+        let sockets = failing || self.sockets_on;
+        apply_shedding(&self.admission, m, games, sockets);
+        let down =
+            self.live.load(Ordering::Acquire) && (self.hung_on || self.shared.requested(REQ_DOWN));
+        if down != self.down_on {
+            self.down_on = down;
+            if down {
+                tracing::error!(
+                    journal_age_ms = u64::try_from(age.as_millis()).unwrap_or(u64::MAX),
+                    "the store is not keeping up (a failing or hung write): marking the server \
+                     not ready (games continue in memory)"
+                );
+            } else {
+                tracing::info!("the store is writing again: the server is ready");
+            }
+            self.admission.set_unready(down);
+            m.store_down.store(u64::from(down), Ordering::Relaxed);
+        }
     }
 }
 
@@ -307,8 +431,30 @@ struct Prepared {
     ended_done: usize,
 }
 
-struct Driver {
-    writer: Writer,
+impl Prepared {
+    /// Items (records and ended games) not written yet.
+    fn unwritten(&self) -> usize {
+        (self.records.len() - self.records_done) + (self.ended.len() - self.ended_done)
+    }
+}
+
+/// What one look at the buffers produced.
+struct Taken {
+    batch: Option<Prepared>,
+    /// The cap was reached and records remain: take again at once.
+    more: bool,
+}
+
+/// How a write step ended.
+enum Write {
+    /// Written (or nothing to write); `more` when a capped take left records behind.
+    Done { more: bool },
+    /// The batch failed and is held for a retry (the error policy ran).
+    Failed,
+}
+
+struct Driver<S: JournalStore> {
+    writer: S,
     cfg: DriverConfig,
     deps: DriverDeps,
     rotation: Rotation,
@@ -317,6 +463,7 @@ struct Driver {
     failing_since: Option<Instant>,
     backoff: Duration,
     marked_unready: bool,
+    rotation_escalated: bool,
     shared: Arc<DriverShared>,
 }
 
@@ -332,20 +479,23 @@ fn to_ended_game(e: Ended) -> EndedGame {
     }
 }
 
-impl Driver {
+impl<S: JournalStore> Driver<S> {
     fn new(
-        writer: Writer,
+        writer: S,
         cfg: DriverConfig,
         deps: DriverDeps,
         shared: Arc<DriverShared>,
-        rotation: Arc<AtomicBool>,
+        enabled: Arc<AtomicBool>,
     ) -> Self {
         let rotation = Rotation::new(
-            &writer,
-            cfg.rotation_period,
-            cfg.rotation_spread,
-            cfg.rotation_step,
-            rotation,
+            writer.rotation_pending(),
+            RotationParams {
+                period: cfg.rotation_period,
+                spread: cfg.rotation_spread,
+                step: cfg.rotation_step,
+                escalate_after: cfg.rotation_escalate_after,
+            },
+            enabled,
         );
         Self {
             backoff: cfg.backoff_initial,
@@ -357,31 +507,43 @@ impl Driver {
             failures: 0,
             failing_since: None,
             marked_unready: false,
+            rotation_escalated: false,
             shared,
         }
     }
 
-    async fn run(mut self, mut stop: oneshot::Receiver<()>) -> Result<DriverExit, DriverError> {
+    async fn run(mut self, mut stop: oneshot::Receiver<()>) -> Result<DriverExit<S>, DriverError> {
         let mut tick = interval(self.cfg.tick);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let wake = Arc::clone(&self.deps.flush_wake);
-        loop {
+        'run: loop {
             tokio::select! {
                 _ = tick.tick() => {}
                 () = wake.notified() => {}
                 _ = &mut stop => break,
             }
-            self.step().await?;
+            // A capped take leaves records behind (a backlog after an outage): keep writing
+            // slices until it is gone, yielding between them and watching for the stop.
+            while self.step().await? {
+                if !matches!(stop.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+                    break 'run;
+                }
+                tokio::task::yield_now().await;
+            }
         }
         Ok(self.final_flush().await)
     }
 
-    /// One iteration: write what the shards produced, advance the rotation.
-    async fn step(&mut self) -> Result<(), DriverError> {
-        if self.write_pending().await? {
-            self.rotate().await?;
+    /// One iteration: write what the shards produced, advance the rotation. Returns whether
+    /// more records are waiting than one transaction may carry.
+    async fn step(&mut self) -> Result<bool, DriverError> {
+        match self.write_pending().await? {
+            Write::Done { more } => {
+                self.rotate().await?;
+                Ok(more)
+            }
+            Write::Failed => Ok(false),
         }
-        Ok(())
     }
 
     async fn rotate(&mut self) -> Result<(), DriverError> {
@@ -394,27 +556,36 @@ impl Driver {
                 Instant::now(),
             )
             .await;
-        match result {
-            Ok(()) => {
-                // Nothing is waiting to be written and the writer answered: a failure that
-                // came from the rotation itself (no batch to retry) is over.
-                if self.held.is_none() && self.failing_since.is_some() {
-                    self.recovered();
-                }
-                Ok(())
-            }
-            Err(error) => self.on_error(error, "rotation").await,
+        if let Err(error) = result {
+            return Err(self.fatal(error, "rotation"));
         }
+        let escalated = self.rotation.escalated();
+        if escalated != self.rotation_escalated {
+            self.rotation_escalated = escalated;
+            self.shared.request(REQ_SHED_GAMES, escalated);
+            if escalated {
+                tracing::error!(
+                    failures = self.rotation.failures(),
+                    "journal rotation has failed repeatedly: shedding new games until it \
+                     succeeds (running games are not affected)"
+                );
+            } else {
+                tracing::info!("journal rotation works again; new games are accepted");
+            }
+        }
+        Ok(())
     }
 
-    /// Takes every shard's buffer (when no failed batch is waiting) and writes it. Returns
-    /// whether the write went through (or there was nothing to write).
-    async fn write_pending(&mut self) -> Result<bool, DriverError> {
+    /// Takes every shard's buffer (when no failed batch is waiting) and writes it.
+    async fn write_pending(&mut self) -> Result<Write, DriverError> {
+        let mut more = false;
         if self.held.is_none() {
-            self.held = self.take_all();
+            let taken = self.take_all();
+            self.held = taken.batch;
+            more = taken.more;
         }
         let Some(mut batch) = self.held.take() else {
-            return Ok(true);
+            return Ok(Write::Done { more: false });
         };
         self.shared.publish(Some(&batch));
         match self.write_prepared(&mut batch).await {
@@ -424,17 +595,17 @@ impl Driver {
                 }
                 self.shared.publish(None);
                 self.recovered();
-                Ok(true)
+                Ok(Write::Done { more })
             }
             Err(error) => {
                 self.held = Some(batch);
                 self.on_error(error, "journal batch").await?;
-                Ok(false)
+                Ok(Write::Failed)
             }
         }
     }
 
-    fn take_all(&self) -> Option<Prepared> {
+    fn take_all(&self) -> Taken {
         let mut prepared = Prepared {
             records: Vec::new(),
             ended: Vec::new(),
@@ -444,11 +615,16 @@ impl Driver {
             records_done: 0,
             ended_done: 0,
         };
+        let mut left = self.cfg.max_batch_records.max(1);
         for (index, link) in self.deps.shards.iter().enumerate() {
-            let mut batch = link.shared.journal.take();
+            if left == 0 {
+                break;
+            }
+            let mut batch = link.shared.journal.take_up_to(left);
             if batch.records.is_empty() && batch.ended.is_empty() {
                 continue;
             }
+            left = left.saturating_sub(batch.records.len());
             prepared.records.append(&mut batch.records);
             prepared
                 .ended
@@ -459,7 +635,16 @@ impl Driver {
                 (a, b) => a.or(b),
             };
         }
-        (!prepared.marks.is_empty()).then_some(prepared)
+        let more = left == 0
+            && self
+                .deps
+                .shards
+                .iter()
+                .any(|link| link.shared.journal.pending_since().0 > 0);
+        Taken {
+            batch: (!prepared.marks.is_empty()).then_some(prepared),
+            more,
+        }
     }
 
     async fn write_prepared(&mut self, batch: &mut Prepared) -> Result<(), StoreError> {
@@ -509,13 +694,14 @@ impl Driver {
                     m.quarantined_games_total.fetch_add(1, Ordering::Relaxed);
                 }
                 tracing::error!(game_id, %error, "item quarantined: it can never be stored");
+                self.unstorable(game_id, !ended.is_empty());
                 Ok(())
             }
             Err(error) => Err(error),
         }
     }
 
-    fn book(&self, info: &CommitInfo) {
+    fn book(&mut self, info: &CommitInfo) {
         self.deps.metrics.committed(info);
         for q in &info.quarantined {
             tracing::error!(
@@ -524,6 +710,7 @@ impl Driver {
                 ended_game = q.ended,
                 "item quarantined: it can never be stored; the game's end is still released"
             );
+            self.unstorable(q.game_id, q.ended);
         }
         if info.rating_failures > 0 {
             tracing::warn!(
@@ -533,12 +720,26 @@ impl Driver {
         }
     }
 
-    /// Applies the error policy to a failed store call.
+    /// An item was set aside. A journal record (a live game's snapshot among them) that is
+    /// never stored fails the rotation pass in flight: confirming it would drop the old table,
+    /// which may hold the game's only copy.
+    fn unstorable(&mut self, game_id: u64, ended: bool) {
+        if !ended {
+            self.rotation
+                .unstorable_record(game_id, &self.deps.metrics, Instant::now());
+        }
+    }
+
+    fn fatal(&self, error: StoreError, what: &'static str) -> DriverError {
+        tracing::error!(%error, what, "fatal store error");
+        self.deps.admission.set_unready(true);
+        DriverError::Fatal(error)
+    }
+
+    /// Applies the error policy to a failed store call of the journal write.
     async fn on_error(&mut self, error: StoreError, what: &'static str) -> Result<(), DriverError> {
         if error.class() != ErrorClass::Retriable {
-            tracing::error!(%error, what, "fatal store error");
-            self.deps.admission.set_unready(true);
-            return Err(DriverError::Fatal(error));
+            return Err(self.fatal(error, what));
         }
         let m = &self.deps.metrics;
         m.commit_failures_total.fetch_add(1, Ordering::Relaxed);
@@ -548,18 +749,15 @@ impl Driver {
         let now = Instant::now();
         let since = *self.failing_since.get_or_insert(now);
         tracing::warn!(%error, what, failures = self.failures, "store call failed, will retry");
-        self.shared.failing.store(true, Ordering::Release);
-        apply_shedding(&self.deps.admission, m, true, true);
+        self.shared.request(REQ_SHED, true);
         if now.saturating_duration_since(since) >= self.cfg.not_ready_after && !self.marked_unready
         {
             tracing::error!(
                 failing_s = now.saturating_duration_since(since).as_secs(),
-                "the store has been failing continuously: marking the server not ready (games \
-                 continue in memory)"
+                "the store has been failing continuously (games continue in memory)"
             );
             self.marked_unready = true;
-            self.deps.admission.set_unready(true);
-            m.store_down.store(1, Ordering::Relaxed);
+            self.shared.request(REQ_DOWN, true);
         }
         if self
             .failures
@@ -590,7 +788,7 @@ impl Driver {
             .consecutive_failures
             .store(0, Ordering::Relaxed);
         if let Some(since) = self.failing_since.take() {
-            self.shared.failing.store(false, Ordering::Release);
+            self.shared.request(REQ_SHED, false);
             tracing::info!(
                 failed_s = since.elapsed().as_secs(),
                 "the store recovered; shedding and readiness clear"
@@ -598,18 +796,19 @@ impl Driver {
         }
         if self.marked_unready {
             self.marked_unready = false;
-            self.deps.admission.set_unready(false);
-            self.deps.metrics.store_down.store(0, Ordering::Relaxed);
+            self.shared.request(REQ_DOWN, false);
         }
     }
 
     /// Writes everything the shards still hold; keeps trying until `final_flush_timeout`.
-    async fn final_flush(mut self) -> DriverExit {
+    /// Whatever it could not write, including ended games and records still in the shard
+    /// buffers, is counted as lost.
+    async fn final_flush(mut self) -> DriverExit<S> {
         let deadline = Instant::now() + self.cfg.final_flush_timeout;
         let mut lost = 0;
         loop {
             if self.held.is_none() {
-                self.held = self.take_all();
+                self.held = self.take_all().batch;
             }
             let Some(mut batch) = self.held.take() else {
                 break;
@@ -626,8 +825,21 @@ impl Driver {
                 Err(error) => {
                     let retriable = error.class() == ErrorClass::Retriable;
                     if !retriable || Instant::now() >= deadline {
-                        lost = batch.records.len() - batch.records_done;
-                        tracing::error!(%error, lost, "final journal flush failed; the records are lost");
+                        let unwritten = batch.unwritten();
+                        let untaken: usize = self
+                            .deps
+                            .shards
+                            .iter()
+                            .map(|link| link.shared.journal.pending_since().0)
+                            .sum();
+                        lost = unwritten + untaken;
+                        tracing::error!(
+                            %error,
+                            lost,
+                            unwritten,
+                            untaken,
+                            "final journal flush failed; the records are lost"
+                        );
                         break;
                     }
                     self.held = Some(batch);
@@ -654,7 +866,15 @@ fn hysteresis(age: Duration, threshold: Duration, on: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use arena_core::codec::{CreateRec, MoveRec, Outcome, Status};
+    use tokio::sync::mpsc;
+
     use super::*;
+    use crate::config::Limits;
+    use crate::shard::Shared;
+    use crate::store_double::{Double, Mode, Script};
+    use crate::store_metrics::StoreMetrics;
+    use arena_store::CheckpointStats;
 
     #[test]
     fn shedding_turns_on_above_and_off_below_half() {
@@ -664,5 +884,319 @@ mod tests {
         assert!(hysteresis(Duration::from_millis(200), t, true));
         assert!(hysteresis(Duration::from_millis(125), t, true));
         assert!(!hysteresis(Duration::from_millis(124), t, true));
+    }
+
+    fn cfg() -> DriverConfig {
+        DriverConfig {
+            tick: Duration::from_millis(5),
+            shed_games_age: Duration::from_millis(50),
+            shed_sockets_age: Duration::from_millis(150),
+            not_ready_after: Duration::from_millis(300),
+            reopen_after_failures: 3,
+            backoff_initial: Duration::from_millis(5),
+            backoff_cap: Duration::from_millis(20),
+            final_flush_timeout: Duration::from_millis(200),
+            rotation_period: Duration::from_millis(40),
+            rotation_spread: Duration::from_millis(10),
+            rotation_step: Duration::from_millis(5),
+            rotation_escalate_after: 1_000,
+            max_batch_records: 10,
+        }
+    }
+
+    struct Rig {
+        shared: Arc<Shared>,
+        admission: Arc<Admission>,
+        metrics: Arc<StoreMetrics>,
+        script: Script,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            Self {
+                shared: Shared::new(),
+                admission: Admission::new(&Limits::default()),
+                metrics: StoreMetrics::new(Arc::new(CheckpointStats::default())),
+                script: Script::default(),
+            }
+        }
+
+        fn start(&self, cfg: DriverConfig, rotation_pending: bool) -> DriverHandle<Double> {
+            let (tx, _) = mpsc::channel(16);
+            spawn(
+                self.script.store(rotation_pending),
+                cfg,
+                DriverDeps {
+                    shards: vec![ShardLink {
+                        tx,
+                        shared: Arc::clone(&self.shared),
+                    }],
+                    admission: Arc::clone(&self.admission),
+                    metrics: Arc::clone(&self.metrics),
+                    flush_wake: Arc::new(Notify::new()),
+                    supervisor: Supervisor::detached(),
+                },
+            )
+        }
+
+        fn push_moves(&self, game: u64, count: u32) {
+            let mut records: Vec<JournalRec> = (0..count)
+                .map(|ply| {
+                    JournalRec::Move(MoveRec {
+                        game_id: game,
+                        ply,
+                        packed_move: 0,
+                        clk_after_cs: 0,
+                        recv_ms: 0,
+                    })
+                })
+                .collect();
+            self.shared.journal.append(&mut records, &mut Vec::new());
+        }
+
+        fn push_end(&self, game: u64) {
+            let header = CreateRec {
+                game_id: game,
+                white: 1,
+                black: 2,
+                initial_cs: 100,
+                increment_cs: 0,
+                rated: false,
+                perf: 1,
+                start_ms: 0,
+                flags: 0,
+                source_id: 0,
+            };
+            let ended = Ended {
+                header,
+                status: Status::Mate,
+                outcome: Outcome::White,
+                end_ms: 1,
+                moves: Vec::new(),
+                clk_cs: Vec::new(),
+                rating_hints: [0, 0],
+            };
+            self.shared
+                .journal
+                .append(&mut Vec::new(), &mut vec![ended]);
+        }
+
+        async fn until(&self, what: &str, mut ready: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !ready() {
+                assert!(Instant::now() < deadline, "timed out: {what}");
+                sleep(Duration::from_millis(5)).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_write_that_never_returns_makes_the_server_unready_after_the_grace() {
+        let rig = Rig::new();
+        rig.script.writes(Mode::Hang);
+        let handle = rig.start(cfg(), false);
+        handle.enable_rotation();
+        rig.push_moves(1, 3);
+        rig.until("games shed", || rig.admission.is_shedding_games())
+            .await;
+        assert!(rig.admission.is_ready(), "not before the grace");
+        rig.until("unready", || rig.admission.is_unready()).await;
+        assert_eq!(rig.metrics.store_down.load(Ordering::Relaxed), 1);
+        assert!(rig.admission.is_shedding(), "sockets are shed as well");
+    }
+
+    #[test]
+    fn the_shedder_clears_unready_when_the_age_falls_and_leaves_start_up_alone() {
+        let admission = Admission::new(&Limits::default());
+        let metrics = StoreMetrics::new(Arc::new(CheckpointStats::default()));
+        let shared = Arc::new(DriverShared::default());
+        let live = Arc::new(AtomicBool::new(false));
+        let mut shedder = Shedder {
+            cfg: cfg(),
+            shards: Vec::new(),
+            admission: Arc::clone(&admission),
+            metrics,
+            shared: Arc::clone(&shared),
+            live: Arc::clone(&live),
+            games_on: false,
+            sockets_on: false,
+            hung_on: false,
+            down_on: false,
+        };
+        // Start-up owns /readyz until recovery is complete.
+        admission.set_unready(true);
+        let old = Instant::now() - Duration::from_secs(1);
+        let stuck = Prepared {
+            records: Vec::new(),
+            ended: Vec::new(),
+            marks: Vec::new(),
+            oldest: Some(old),
+            isolate: false,
+            records_done: 0,
+            ended_done: 0,
+        };
+        shared.publish(Some(&stuck));
+        shedder.evaluate();
+        assert!(admission.is_unready() && !shedder.down_on);
+        admission.set_unready(false);
+        live.store(true, Ordering::Release);
+        shedder.evaluate();
+        assert!(
+            admission.is_unready(),
+            "a 1 s old write is above the 300 ms grace"
+        );
+        shared.publish(None);
+        shedder.evaluate();
+        assert!(!admission.is_unready(), "cleared once nothing is waiting");
+        assert!(!admission.is_shedding_games());
+    }
+
+    #[tokio::test]
+    async fn a_failing_rotation_alarms_but_does_not_shed_while_writes_succeed() {
+        let rig = Rig::new();
+        rig.script.begin(Mode::Busy);
+        let handle = rig.start(cfg(), true);
+        handle.enable_rotation();
+        let until = Instant::now() + Duration::from_millis(1_500);
+        let mut written = 0;
+        while Instant::now() < until {
+            rig.push_moves(1, 2);
+            written += 2;
+            assert!(!rig.admission.is_shedding_games(), "no shedding flap");
+            assert!(!rig.admission.is_shedding());
+            assert!(!rig.admission.is_unready());
+            sleep(Duration::from_millis(10)).await;
+        }
+        let failures = rig.metrics.rotation_failures_total.load(Ordering::Relaxed);
+        assert!(failures >= 2, "rotation failures counted: {failures}");
+        assert!(
+            rig.metrics
+                .rotation_consecutive_failures
+                .load(Ordering::Relaxed)
+                >= 2
+        );
+        assert_eq!(rig.metrics.commit_failures_total.load(Ordering::Relaxed), 0);
+        rig.until("written", || rig.shared.journal.committed() == written)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_rotation_that_keeps_failing_sheds_new_games_only() {
+        let rig = Rig::new();
+        rig.script.begin(Mode::Busy);
+        let mut config = cfg();
+        config.rotation_escalate_after = 2;
+        let handle = rig.start(config, true);
+        handle.enable_rotation();
+        rig.until("games shed", || rig.admission.is_shedding_games())
+            .await;
+        rig.push_moves(1, 1);
+        sleep(Duration::from_millis(100)).await;
+        assert!(!rig.admission.is_shedding(), "sockets are not shed");
+        assert!(!rig.admission.is_unready());
+    }
+
+    #[tokio::test]
+    async fn a_backlog_is_written_in_slices_of_at_most_the_cap() {
+        let rig = Rig::new();
+        rig.push_moves(1, 35);
+        let handle = rig.start(cfg(), false);
+        rig.until("all written", || rig.shared.journal.committed() == 35)
+            .await;
+        let batches = rig.script.batches();
+        assert!(
+            batches.iter().all(|&(records, _)| records <= 10),
+            "{batches:?}"
+        );
+        assert_eq!(batches.iter().map(|b| b.0).sum::<usize>(), 35);
+        assert_eq!(batches.len(), 4, "10 + 10 + 10 + 5");
+        let exit = handle.stop().await.unwrap();
+        assert_eq!(exit.lost_records, 0);
+    }
+
+    #[tokio::test]
+    async fn a_poison_refusal_of_a_batch_is_written_item_by_item() {
+        let rig = Rig::new();
+        rig.script.poison(99);
+        rig.push_moves(1, 2);
+        rig.push_moves(99, 1);
+        rig.push_moves(2, 2);
+        rig.push_end(99);
+        rig.push_end(3);
+        let handle = rig.start(cfg(), false);
+        rig.until("all committed", || rig.shared.journal.committed() == 5)
+            .await;
+        let m = &rig.metrics;
+        assert_eq!(
+            m.quarantined_total.load(Ordering::Relaxed),
+            2,
+            "a record and a game"
+        );
+        assert_eq!(m.quarantined_games_total.load(Ordering::Relaxed), 1);
+        let batches = rig.script.batches();
+        assert_eq!(
+            batches.iter().map(|b| b.0).sum::<usize>(),
+            4,
+            "the bad record is out"
+        );
+        assert_eq!(
+            batches.iter().map(|b| b.1).sum::<usize>(),
+            1,
+            "one game archived"
+        );
+        assert!(
+            batches.iter().all(|&(r, e)| r + e == 1),
+            "single items: {batches:?}"
+        );
+        assert_eq!(m.commit_failures_total.load(Ordering::Relaxed), 0);
+        assert!(!rig.admission.is_shedding_games());
+        handle.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_fatal_store_error_ends_the_driver() {
+        let rig = Rig::new();
+        rig.script.writes(Mode::Fatal);
+        rig.push_moves(1, 1);
+        let handle = rig.start(cfg(), false);
+        rig.until("unready", || rig.admission.is_unready()).await;
+        assert!(matches!(
+            handle.stop().await,
+            Err(DriverError::Fatal(StoreError::Corrupt(_)))
+        ));
+    }
+
+    #[tokio::test]
+    async fn the_final_flush_counts_ended_games_and_untaken_records_as_lost() {
+        let rig = Rig::new();
+        rig.script.writes(Mode::Busy);
+        rig.push_moves(1, 25);
+        rig.push_end(1);
+        rig.push_end(2);
+        let handle = rig.start(cfg(), false);
+        rig.until("a write was tried", || {
+            rig.script.0.write_calls.load(Ordering::SeqCst) >= 1
+        })
+        .await;
+        let exit = handle.stop().await.unwrap();
+        // 10 records held in the failed slice, 15 records and 2 ended games never taken.
+        assert_eq!(exit.lost_records, 27);
+    }
+
+    #[tokio::test]
+    async fn a_final_flush_that_succeeds_loses_nothing_after_an_outage() {
+        let rig = Rig::new();
+        rig.script.writes(Mode::Busy);
+        rig.push_moves(1, 12);
+        rig.push_end(1);
+        let handle = rig.start(cfg(), false);
+        rig.until("a write was tried", || {
+            rig.script.0.write_calls.load(Ordering::SeqCst) >= 1
+        })
+        .await;
+        rig.script.writes(Mode::Ok);
+        let exit = handle.stop().await.unwrap();
+        assert_eq!(exit.lost_records, 0);
+        assert_eq!(rig.shared.journal.committed(), 12);
     }
 }
