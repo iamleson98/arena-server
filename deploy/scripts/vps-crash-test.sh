@@ -16,8 +16,10 @@
 # Never point it at a node that serves customers.
 #
 # Both clocks are the bot host's: the kill time is read here just before the signal is sent, so
-# the true kill is a little later than T (the ssh round trip), which only makes the check more
-# lenient by that much, never stricter.
+# the true kill is later than T (the ssh round trip). The verifier does not trust T as the
+# death: it bounds the real death with the first burst of unexpected client socket closes the
+# bot recorded at or after T, and applies the loss window before that moment (--graceful stays
+# anchored at T; docs/RUNBOOK.md section 11.5).
 set -eu
 
 usage() {

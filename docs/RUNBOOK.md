@@ -463,8 +463,21 @@ kill, g) need a stop the ledger knows: the crash scenario (local) or the script 
 --defer-verify --ledger L` in the background, sends `systemctl kill -s SIGKILL arena` over ssh
 after `--crash-after-s` (`--graceful`: SIGTERM, the deploy), waits until `/readyz` answers again, lets
 the bot finish and runs `arena-bot verify --ledger L --kill-at-ms T` with the time it read just
-before the signal (the bot host's clock, like the ledger; the real kill is the ssh round trip later,
-which can only make the check more lenient). It **refuses to run without `--yes-this-is-a-test-node`**:
+before the signal (the bot host's clock, like the ledger). The real kill comes later (the ssh and
+`sudo` round trip, seconds on a far node), so T alone would be wrong in both directions: acks
+between T and the real death would count as safe although the dying server never journaled them.
+The bot therefore records, in the ledger, when each socket closed that it did not close itself
+(close frame, EOF, reset; not its own deliberate reconnects or the close at the end of the run) and
+how many sockets were open, once a second. For a SIGKILL `verify` takes as the death the first
+close of the earliest **burst** at or after T: at least `max(20, 5 % of the sockets open at T)`
+closes (never more than all of them) within 500 ms; single drops scattered around are not a death.
+It puts acks into server incarnations by that moment, excuses the loss window
+(`--loss-window-ms`, 25 ms) before it and prints `kill sent at T: the server died at D (+n ms)`. A
+move the dying server acked but lost is resent by the bot after the reconnect and archived with its
+own clock, so the ledger keeps the pre-death frame and the replayed one apart and the replayed one
+is checked against the archive. With no burst after T (or a ledger written before closes were
+recorded) T stands in for the death and `verify` says so. A `:graceful` (SIGTERM) stop is always
+anchored at T: the server closes sockets over its drain period and loses no acked move. It **refuses to run without `--yes-this-is-a-test-node`**:
 
 ```
 deploy/scripts/vps-crash-test.sh --yes-this-is-a-test-node --ssh USER@node --sudo \

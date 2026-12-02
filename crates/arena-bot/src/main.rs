@@ -14,7 +14,9 @@ use arena_bot::harness::{GenSpec, Server, generate, proc};
 use arena_bot::ledger::{Kill, assign_epochs};
 use arena_bot::report::RunReport;
 use arena_bot::rest::Api;
-use arena_bot::scenario::{RunCfg, Scenario, read_feed_baseline, read_ledger, run, verify_ledger};
+use arena_bot::scenario::{
+    RunCfg, Scenario, read_close_log, read_feed_baseline, read_ledger, run, verify_ledger,
+};
 use arena_bot::verify::Opts;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
@@ -447,7 +449,7 @@ fn parse_kill(text: &str) -> Result<Kill, String> {
     let ms = ms
         .parse::<u64>()
         .map_err(|_| format!("--kill-at-ms {text:?} is not MS or MS:graceful"))?;
-    Ok(Kill { ms, graceful })
+    Ok(Kill::at(ms, graceful))
 }
 
 async fn cmd_verify(args: VerifyArgs) -> Result<bool, String> {
@@ -458,10 +460,32 @@ async fn cmd_verify(args: VerifyArgs) -> Result<bool, String> {
         if !kills.is_empty() {
             return Err("the ledger already records server stops: --kill-at-ms is for a run that did not stop the server itself".to_owned());
         }
+        let close_log = read_close_log(&text);
         for kill in &args.kill_at_ms {
             kills.push(parse_kill(kill)?);
         }
         kills.sort_by_key(|kill| kill.ms);
+        for kill in &mut kills {
+            if kill.graceful {
+                println!(
+                    "kill sent at {}: a graceful stop loses nothing, so that moment stands",
+                    kill.ms
+                );
+                continue;
+            }
+            kill.death_ms = close_log.death_after(kill.ms);
+            match kill.death_ms {
+                Some(death) => println!(
+                    "kill sent at {}: the server died at {death} (+{} ms), the first of a burst of closes",
+                    kill.ms,
+                    death - kill.ms
+                ),
+                None => println!(
+                    "kill sent at {}: no burst of closes found after it, so that moment stands in for the death",
+                    kill.ms
+                ),
+            }
+        }
         assign_epochs(&mut recs, &kills);
     }
     let key = std::fs::read_to_string(&args.api_key_file)
@@ -671,10 +695,7 @@ mod tests {
     fn kills_are_ms_or_ms_graceful() {
         assert_eq!(
             parse_kill("1700000000123").unwrap(),
-            Kill {
-                ms: 1_700_000_000_123,
-                graceful: false
-            }
+            Kill::at(1_700_000_000_123, false)
         );
         assert!(parse_kill("5:graceful").unwrap().graceful);
         assert!(parse_kill("5:hard").is_err() && parse_kill("soon").is_err());

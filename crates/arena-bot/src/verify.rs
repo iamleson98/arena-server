@@ -31,7 +31,8 @@ const KEEP_VIOLATIONS: usize = 500;
 
 #[derive(Clone, Debug)]
 pub struct Opts {
-    /// Moves acked within this many ms before a kill may be lost (docs/RUNBOOK.md section 4).
+    /// Moves acked within this many ms before a kill's death (`Kill::bound_ms`) may be lost
+    /// (docs/RUNBOOK.md section 4).
     pub loss_window_ms: u64,
     /// Final `arena_rotation_pending_seconds` above this fails (two rotation periods).
     pub rotation_pending_max_s: f64,
@@ -137,7 +138,8 @@ fn is_draw_status(st: &str) -> bool {
 
 fn live_at_kill(rec: &GameRec, kills: &[Kill]) -> bool {
     kills.iter().enumerate().any(|(i, kill)| {
-        rec.created_ms <= kill.ms && rec.end.as_ref().is_none_or(|end| end.epoch as usize > i)
+        rec.created_ms <= kill.bound_ms()
+            && rec.end.as_ref().is_none_or(|end| end.epoch as usize > i)
     })
 }
 
@@ -807,7 +809,7 @@ pub fn check_game(rec: &GameRec, arch: &Archived, kills: &[Kill], opts: &Opts) -
             } else {
                 opts.loss_window_ms
             };
-            ack.first_ms + window > kill.ms
+            ack.first_ms + window > kill.bound_ms()
         });
         if !rec
             .sent

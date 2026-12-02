@@ -18,7 +18,7 @@ use tokio::time::{sleep, timeout};
 use crate::archive::{Archived, Metrics};
 use crate::ctx::{Ctx, PlayCfg};
 use crate::harness::Server;
-use crate::ledger::{GameRec, Kill};
+use crate::ledger::{CloseLog, GameRec, Kill};
 use crate::net::Target;
 use crate::player::Player;
 use crate::probe::ClientProbe;
@@ -202,8 +202,12 @@ impl LedgerSink {
         }
     }
 
-    fn finish(&mut self, kills: &[Kill], feed_baseline: u64) {
-        let meta = serde_json::json!({"meta": {"kills": kills, "feed_baseline": feed_baseline}});
+    fn finish(&mut self, kills: &[Kill], close_log: &CloseLog, feed_baseline: u64) {
+        let meta = serde_json::json!({"meta": {
+            "kills": kills,
+            "close_log": close_log,
+            "feed_baseline": feed_baseline,
+        }});
         let _ = writeln!(self.0, "{meta}");
         let _ = self.0.flush();
     }
@@ -350,6 +354,15 @@ pub fn read_feed_baseline(text: &str) -> u64 {
         .unwrap_or(0)
 }
 
+/// The unexpected socket closes and open-socket samples of the run (empty for a ledger without
+/// them): what dates the real death of a server stopped from outside.
+pub fn read_close_log(text: &str) -> CloseLog {
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find_map(|value| serde_json::from_value(value.get("meta")?.get("close_log")?.clone()).ok())
+        .unwrap_or_default()
+}
+
 /// Reads a ledger file (the JSON lines a run writes) back.
 pub fn read_ledger(text: &str) -> Result<(Vec<GameRec>, Vec<Kill>), String> {
     let mut recs = Vec::new();
@@ -442,9 +455,16 @@ pub async fn run(
     let progress = {
         let (ctx, stop) = (Arc::clone(&ctx), Arc::clone(&progress_stop));
         tokio::spawn(async move {
+            let mut tick = 0u64;
             while !stop.load(Relaxed) {
-                sleep(Duration::from_secs(10)).await;
+                sleep(Duration::from_secs(1)).await;
                 let s = &ctx.stats;
+                ctx.ledger()
+                    .sample_open(unix_ms(), s.open.load(Relaxed).max(0) as u64);
+                tick += 1;
+                if !tick.is_multiple_of(10) {
+                    continue;
+                }
                 log(
                     t0,
                     &format!(
@@ -481,13 +501,14 @@ pub async fn run(
     recs.extend(ctx.ledger().drain());
     verifier.set_kills(ctx.ledger().kills.clone());
     let kills = ctx.ledger().kills.clone();
+    let close_log = ctx.ledger().close_log.clone();
     let created = ctx.ledger().created();
     let (facts, verify) = if cfg.defer_verify {
         if let Some(sink) = sink.as_mut() {
             for rec in &recs {
                 sink.write(rec);
             }
-            sink.finish(&kills, cfg.verify.feed_baseline);
+            sink.finish(&kills, &close_log, cfg.verify.feed_baseline);
         }
         let facts = ServerFacts {
             metrics: api.metrics().await.unwrap_or_default(),
@@ -508,7 +529,7 @@ pub async fn run(
             (ledger.violations().0.to_vec(), ledger.violations().1)
         };
         if let Some(sink) = sink.as_mut() {
-            sink.finish(&kills, cfg.verify.feed_baseline);
+            sink.finish(&kills, &close_log, cfg.verify.feed_baseline);
         }
         let facts = fetch_facts(&api, &verifier.rating_sample(), cfg.verify.feed_baseline).await?;
         let verify = verifier.finish(&facts, (&online, online_total), created);

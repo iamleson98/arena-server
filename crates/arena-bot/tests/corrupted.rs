@@ -3,7 +3,7 @@
 
 use arena_bot::archive::{Archived, Chg, FeedItem, Metrics, RatingRow, RatingState};
 use arena_bot::frames::{Frame, Side};
-use arena_bot::ledger::{GameRec, Kill, Ledger, Rx, Violation};
+use arena_bot::ledger::{GameRec, Kill, Ledger, Rx, Violation, assign_epochs};
 use arena_bot::verify::{Opts, ServerFacts, Verifier, VerifyReport};
 use arena_core::glicko2::{Rating, Score, update_pair};
 
@@ -180,10 +180,7 @@ impl Fixture {
 }
 
 fn hard(ms: u64) -> Kill {
-    Kill {
-        ms,
-        graceful: false,
-    }
+    Kill::at(ms, false)
 }
 
 fn has(kinds: &[String], kind: &str) {
@@ -371,6 +368,143 @@ fn the_loss_window_before_a_kill() {
     );
 }
 
+/// A kill signalled at `signal` that took effect at `death`; the verifier learns it from the
+/// first socket close the bot saw.
+fn killed(signal: u64, death: u64) -> Kill {
+    Kill {
+        death_ms: Some(death),
+        ..Kill::at(signal, false)
+    }
+}
+
+/// The fool's mate, run as a deferred-verify bot sees it when a server is killed from outside:
+/// ply 2 is acked just before the real death (`first_clk` white clock), the connections drop,
+/// the recovered server shows a `full` without it and acks the resent move with 17_980.
+fn replayed_game(signal: u64, first_clk: i64) -> GameRec {
+    let mut ledger = Ledger::new();
+    for (user, side) in [(1, Side::White), (2, Side::Black)] {
+        ledger.start(rx(user, 0, T0), GAME, side);
+        ledger.frame(
+            rx(user, 0, T0),
+            &full(GAME, 0, "", (18_000, 18_000), "started", "*"),
+        );
+    }
+    let send = |ledger: &mut Ledger, ply: usize, at: u64| {
+        let (user, side) = if ply.is_multiple_of(2) {
+            (1, Side::White)
+        } else {
+            (2, Side::Black)
+        };
+        ledger.sent_move(rx(user, 0, at), GAME, side, ply as u32, MOVES[ply]);
+    };
+    let ack = |ledger: &mut Ledger, ply: usize, at: u64, c: (i64, i64)| {
+        for user in [1, 2] {
+            ledger.frame(rx(user, 0, at), &mv(GAME, ply as u32 + 1, MOVES[ply], c));
+        }
+    };
+    for (ply, clocks) in CLOCKS.iter().take(2).enumerate() {
+        send(&mut ledger, ply, T0 + 10 * ply as u64);
+        ack(&mut ledger, ply, T0 + 10 * ply as u64 + 1, *clocks);
+    }
+    send(&mut ledger, 2, signal + 2_640);
+    ack(&mut ledger, 2, signal + 2_690, (first_clk, 17_985));
+    for user in [1, 2] {
+        ledger.connection_lost(user);
+        ledger.frame(
+            rx(user, 0, signal + 5_000),
+            &full(GAME, 2, "f2f3 e7e5", (17_990, 17_985), "started", "*"),
+        );
+    }
+    send(&mut ledger, 2, signal + 7_990);
+    ack(&mut ledger, 2, signal + 8_000, CLOCKS[2]);
+    send(&mut ledger, 3, signal + 8_050);
+    ack(&mut ledger, 3, signal + 8_100, CLOCKS[3]);
+    for user in [1, 2] {
+        ledger.frame(
+            rx(user, 0, signal + 8_150),
+            &end(GAME, 5, "mate", "0-1", CLOCKS[3]),
+        );
+    }
+    assert!(
+        ledger.violations().0.is_empty(),
+        "{:?}",
+        ledger.violations()
+    );
+    ledger.drain().remove(0)
+}
+
+#[test]
+fn a_move_replayed_after_a_late_death_is_checked_against_its_own_clock() {
+    let signal = T0 + 1_000;
+    let kill = killed(signal, signal + 2_700);
+    let mut f = Fixture::clean();
+    f.rec = replayed_game(signal, 17_982);
+    assert_eq!(f.rec.acks.len(), 5, "the replayed frame is kept apart");
+    assign_epochs(std::slice::from_mut(&mut f.rec), &[kill]);
+    // The archive has the replayed move's clock: the pre-death frame is inside the loss window
+    // before the real death, the post-recovery frame matches.
+    let ok = f.run(vec![kill]);
+    assert!(ok.violations.is_empty(), "{:?}", ok.violations);
+    // The archive disagrees with the replayed frame: still a violation.
+    f.arch.as_mut().unwrap().clk[2] = 17_970;
+    let bad = f.run(vec![kill]);
+    has(
+        &bad.by_kind.keys().cloned().collect::<Vec<_>>(),
+        "clock-mismatch",
+    );
+}
+
+#[test]
+fn the_loss_window_is_anchored_at_the_death_not_the_signal() {
+    let mut f = Fixture::clean();
+    f.rec.end = None;
+    let last_ack = f.rec.acks.iter().map(|a| a.first_ms).max().unwrap();
+    let arch = f.arch.as_mut().unwrap();
+    arch.moves.truncate(3);
+    arch.clk.truncate(3);
+    arch.plies = 3;
+    arch.st = "resign".to_owned();
+    arch.res = "1-0".to_owned();
+    f.rec.actions.push(arena_bot::ledger::Action {
+        side: Side::Black,
+        kind: "resign".to_owned(),
+        at_ms: 0,
+    });
+    // Signalled 2.6 s before the last ack, dead 10 ms after it: the ack may be lost.
+    let late = killed(last_ack - 2_600, last_ack + 10);
+    let mut recs = [f.rec.clone()];
+    assign_epochs(&mut recs, &[late]);
+    f.rec = recs[0].clone();
+    let inside = f.run(vec![late]);
+    assert!(
+        !inside.by_kind.contains_key("acked-move-lost"),
+        "{:?}",
+        inside.violations
+    );
+    // Dead a second after it: the ack was safe, so the loss is a violation.
+    let early = killed(last_ack - 2_600, last_ack + 1_000);
+    let mut recs = [f.rec.clone()];
+    assign_epochs(&mut recs, &[early]);
+    f.rec = recs[0].clone();
+    let outside = f.run(vec![early]);
+    assert!(
+        outside.by_kind.contains_key("acked-move-lost"),
+        "{:?}",
+        outside.violations
+    );
+    // No close recorded: the signal time stands in, as before.
+    let unbounded = Kill::at(last_ack - 50, false);
+    let mut recs = [f.rec.clone()];
+    assign_epochs(&mut recs, &[unbounded]);
+    f.rec = recs[0].clone();
+    let fallback = f.run(vec![unbounded]);
+    assert!(
+        fallback.by_kind.contains_key("acked-move-lost"),
+        "{:?}",
+        fallback.violations
+    );
+}
+
 #[test]
 fn a_graceful_stop_has_no_loss_window() {
     let mut f = Fixture::clean();
@@ -387,10 +521,7 @@ fn a_graceful_stop_has_no_loss_window() {
         kind: "resign".to_owned(),
         at_ms: 0,
     });
-    let graceful = f.run(vec![Kill {
-        ms: last_ack + 10,
-        graceful: true,
-    }]);
+    let graceful = f.run(vec![Kill::at(last_ack + 10, true)]);
     assert!(
         graceful.by_kind.contains_key("acked-move-lost"),
         "{:?}",

@@ -79,6 +79,82 @@ impl std::fmt::Display for Violation {
 pub struct Kill {
     pub ms: u64,
     pub graceful: bool,
+    /// When the server really died, from the bot's own clock: the first socket close it saw at
+    /// or after `ms`. A stop sent from outside (`ssh` + `sudo`) takes effect seconds after `ms`;
+    /// until then the server still acked moves it never journaled. Absent: `ms` stands in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub death_ms: Option<u64>,
+}
+
+impl Kill {
+    /// A stop whose moment is `ms` (no known death).
+    pub fn at(ms: u64, graceful: bool) -> Self {
+        Self {
+            ms,
+            graceful,
+            death_ms: None,
+        }
+    }
+
+    /// The moment the server stopped for the verifier: the observed death, else `ms`.
+    pub fn bound_ms(&self) -> u64 {
+        self.death_ms.map_or(self.ms, |death| death.max(self.ms))
+    }
+}
+
+/// A burst of unexpected closes is at least this many sockets...
+const BURST_MIN: u64 = 20;
+/// ...or this share of the sockets open when the kill was sent, whichever is more (and never more
+/// than all of them), within [`BURST_WINDOW_MS`].
+const BURST_SHARE_PCT: u64 = 5;
+const BURST_WINDOW_MS: u64 = 500;
+/// How many closes and open-socket samples a ledger keeps (a run produces a few per second at
+/// most; a kill closes thousands within a few milliseconds).
+const MAX_LOG: usize = 100_000;
+
+/// What the bot saw of its sockets, enough for a later `verify --kill-at-ms T` to find when a
+/// server stopped from outside really died.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloseLog {
+    /// Bot wall clock (Unix ms) of every socket close the bot did not start itself (a close
+    /// frame, EOF, reset or read error); a deliberate reconnect or the close at the end of the
+    /// run is not here. One entry per socket, so duplicates are real.
+    #[serde(default)]
+    pub closes: Vec<u64>,
+    /// `[Unix ms, sockets open]` about once a second.
+    #[serde(default)]
+    pub open: Vec<[u64; 2]>,
+}
+
+impl CloseLog {
+    /// The moment a server stopped at `ms` really died: the first close of the earliest burst of
+    /// unexpected closes at or after `ms`. A burst is `max(20, 5 % of the sockets open at ms)`
+    /// closes (at most all that were open) within 500 ms; scattered closes of single sockets
+    /// are not a death. `None` when there is no such burst.
+    pub fn death_after(&self, ms: u64) -> Option<u64> {
+        let mut closes = self.closes.clone();
+        closes.sort_unstable();
+        let open = self
+            .open
+            .iter()
+            .rev()
+            .find(|[at, _]| *at <= ms)
+            .or(self.open.first())
+            .map(|[_, n]| *n);
+        let need = match open {
+            Some(open) => (open * BURST_SHARE_PCT)
+                .div_ceil(100)
+                .max(BURST_MIN)
+                .min(open),
+            None => BURST_MIN,
+        }
+        .max(1) as usize;
+        let from = closes.partition_point(|&close| close < ms);
+        (from..closes.len()).find_map(|i| {
+            let end = closes.partition_point(|&close| close <= closes[i] + BURST_WINDOW_MS);
+            (end - i >= need).then_some(closes[i])
+        })
+    }
 }
 
 /// A move the bot sent.
@@ -185,13 +261,11 @@ impl GameRec {
     }
 
     fn ack(&mut self, ack: Ack, user: u64, out: &mut Vec<Violation>) {
-        let existing = self
-            .acks
-            .iter_mut()
-            .rev()
-            .find(|a| a.epoch == ack.epoch && a.ply == ack.ply);
-        match existing {
-            Some(have) if have.uci != ack.uci => out.push(
+        let in_slot = |a: &Ack| a.epoch == ack.epoch && a.ply == ack.ply;
+        if let Some(have) = self.acks.iter().rev().find(|a| in_slot(a))
+            && have.uci != ack.uci
+        {
+            out.push(
                 Violation::new(
                     'b',
                     "ack-conflict",
@@ -202,7 +276,18 @@ impl GameRec {
                     ),
                 )
                 .user(user),
-            ),
+            );
+            return;
+        }
+        // A frame whose clock differs from the stored one is kept apart: after a recovery the
+        // bot resends a move the dead server acked but never journaled, and the replayed move
+        // is archived with its own clock, which the pre-death frame must not hide.
+        let same = self
+            .acks
+            .iter_mut()
+            .rev()
+            .find(|a| in_slot(a) && (a.clk.is_none() || ack.clk.is_none() || a.clk == ack.clk));
+        match same {
             Some(have) => {
                 have.first_ms = have.first_ms.min(ack.first_ms);
                 if have.clk.is_none() {
@@ -237,12 +322,13 @@ impl GameRec {
 }
 
 /// Tags every ack and result of `recs` with the server incarnation it was read in, from the
-/// time alone: the number of `kills` (in time order) at or before the moment it was read. A run
+/// time alone: the number of `kills` (in time order) whose [`Kill::bound_ms`] is at or before
+/// the moment it was read. A run
 /// that did not stop the server itself (`--defer-verify` with a stop from outside) records
 /// everything as incarnation 0; this gives the verifier what the crash scenario knows by
 /// construction.
 pub fn assign_epochs(recs: &mut [GameRec], kills: &[Kill]) {
-    let epoch_at = |ms: u64| kills.iter().filter(|kill| kill.ms <= ms).count() as u32;
+    let epoch_at = |ms: u64| kills.iter().filter(|kill| kill.bound_ms() <= ms).count() as u32;
     for rec in recs {
         for ack in &mut rec.acks {
             ack.epoch = epoch_at(ack.first_ms);
@@ -266,6 +352,9 @@ pub struct Ledger {
     games: BTreeMap<String, GameRec>,
     /// Every time the server was stopped under the run, in order; `Ack::epoch` indexes it.
     pub kills: Vec<Kill>,
+    /// Unexpected socket closes and open-socket samples: they date the real death of a server
+    /// stopped from outside.
+    pub close_log: CloseLog,
     violations: Vec<Violation>,
     violation_total: u64,
     created: u64,
@@ -330,13 +419,27 @@ impl Ledger {
         }
     }
 
+    /// A socket ended at `now_ms` without the bot closing or dropping it.
+    pub fn connection_closed(&mut self, now_ms: u64) {
+        if self.close_log.closes.len() < MAX_LOG {
+            self.close_log.closes.push(now_ms);
+        }
+    }
+
+    /// `open` sockets were up at `now_ms`.
+    pub fn sample_open(&mut self, now_ms: u64, open: u64) {
+        if self.close_log.open.len() < MAX_LOG {
+            self.close_log.open.push([now_ms, open]);
+        }
+    }
+
     /// A violation found outside the ledger (the bot's own mirror disagreeing with a frame).
     pub fn report(&mut self, violation: Violation) {
         self.record(vec![violation]);
     }
 
     pub fn mark_kill(&mut self, ms: u64, graceful: bool) {
-        self.kills.push(Kill { ms, graceful });
+        self.kills.push(Kill::at(ms, graceful));
     }
 
     /// Records one frame read by `rx.user` and checks it against that view.
@@ -677,16 +780,7 @@ mod tests {
             moves: "e2e4".to_owned(),
             via_full: false,
         });
-        let kills = [
-            Kill {
-                ms: 1_000,
-                graceful: false,
-            },
-            Kill {
-                ms: 2_000,
-                graceful: true,
-            },
-        ];
+        let kills = [Kill::at(1_000, false), Kill::at(2_000, true)];
         let mut recs = [rec];
         assign_epochs(&mut recs, &kills);
         let epochs: Vec<u32> = recs[0].acks.iter().map(|a| a.epoch).collect();
@@ -694,5 +788,85 @@ mod tests {
         assert_eq!(recs[0].end.as_ref().unwrap().epoch, 2);
         assign_epochs(&mut recs, &[]);
         assert!(recs[0].acks.iter().all(|a| a.epoch == 0));
+    }
+
+    #[test]
+    fn epochs_follow_the_observed_death_not_the_signal() {
+        let ack = |first_ms| Ack {
+            epoch: 0,
+            ply: 0,
+            uci: "e2e4".to_owned(),
+            v: 1,
+            first_ms,
+            clk: None,
+        };
+        let mut rec = GameRec::new("g", 0);
+        rec.acks = vec![ack(1_500), ack(2_700), ack(2_701)];
+        let kills = [Kill {
+            death_ms: Some(2_700),
+            ..Kill::at(1_000, false)
+        }];
+        assign_epochs(std::slice::from_mut(&mut rec), &kills);
+        let epochs: Vec<u32> = rec.acks.iter().map(|a| a.epoch).collect();
+        assert_eq!(epochs, [0, 1, 1]);
+    }
+
+    #[test]
+    fn the_death_is_the_first_burst_of_unexpected_closes() {
+        let mut log = CloseLog {
+            closes: (0..10).map(|i| 1_100 + i * 200).collect(),
+            open: vec![[900, 4_000], [1_500, 4_000]],
+        };
+        // Ten scattered closes are not a death.
+        assert_eq!(log.death_after(1_000), None);
+        // 3,000 closes within 40 ms are (5 % of 4,000 is 200).
+        log.closes.extend((0..3_000).map(|i| 3_700 + i / 75));
+        assert_eq!(log.death_after(1_000), Some(3_700));
+        // A burst before the kill was sent does not count.
+        assert_eq!(log.death_after(3_701), Some(3_701));
+        assert_eq!(log.death_after(3_739), None);
+        // 150 closes in the window are fewer than 5 % of 4,000.
+        let few = CloseLog {
+            closes: vec![5_000; 150],
+            open: vec![[900, 4_000]],
+        };
+        assert_eq!(few.death_after(1_000), None);
+        // A tiny run: all five of the sockets that were open.
+        let tiny = CloseLog {
+            closes: vec![7, 7, 8, 8, 9],
+            open: vec![[0, 5]],
+        };
+        assert_eq!(tiny.death_after(1), Some(7));
+        let mut ledger = Ledger::new();
+        ledger.connection_lost(1);
+        assert!(ledger.close_log.closes.is_empty());
+        ledger.connection_closed(5);
+        ledger.sample_open(6, 2);
+        assert_eq!(ledger.close_log.closes, [5]);
+        assert_eq!(ledger.close_log.open, [[6, 2]]);
+    }
+
+    #[test]
+    fn a_replayed_move_with_another_clock_is_kept_apart() {
+        let ack = |first_ms, clk: Option<i64>| Ack {
+            epoch: 0,
+            ply: 2,
+            uci: "g2g4".to_owned(),
+            v: 3,
+            first_ms,
+            clk: clk.map(|w| Clocks { w, b: 100 }),
+        };
+        let mut rec = GameRec::new("g", 0);
+        let mut out = Vec::new();
+        rec.ack(ack(2_650, Some(2_349)), 1, &mut out);
+        rec.ack(ack(2_651, Some(2_349)), 2, &mut out);
+        rec.ack(ack(2_652, None), 2, &mut out);
+        assert_eq!(rec.acks.len(), 1);
+        rec.ack(ack(8_000, Some(2_347)), 1, &mut out);
+        assert_eq!(rec.acks.len(), 2);
+        assert_eq!(rec.acks[1].clk.map(|c| c.w), Some(2_347));
+        rec.ack(ack(8_001, Some(2_347)), 2, &mut out);
+        assert_eq!(rec.acks.len(), 2);
+        assert!(out.is_empty());
     }
 }

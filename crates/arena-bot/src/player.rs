@@ -370,11 +370,13 @@ impl Player {
                         }
                         Some(Ok(Message::Close(frame))) => {
                             let code = frame.map(|f| u16::from(f.code));
+                            ctx.ledger().connection_closed(unix_ms());
                             self.note_close(code, &mut stall);
                             return if code == Some(4403) { End::Fatal } else { End::Again(self.close_delay(code)) };
                         }
                         Some(Ok(_)) => {}
                         Some(Err(_)) | None => {
+                            ctx.ledger().connection_closed(unix_ms());
                             self.note_close(None, &mut stall);
                             return End::Again(Duration::from_millis(100));
                         }
