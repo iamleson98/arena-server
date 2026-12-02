@@ -101,13 +101,17 @@ impl World {
         ));
         rt.runtime()
             .spawn(async move {
-                let params = StartParams {
-                    auth,
-                    tls,
-                    listener: TcpListener::bind("127.0.0.1:0").await.unwrap(),
-                    notices: Arc::new(|_| {}) as NoticeHandler,
-                };
-                let running = recover_and_start(&config, params).await.unwrap();
+                let running = reopened(|| async {
+                    let params = StartParams {
+                        auth: Arc::clone(&auth),
+                        tls: Arc::clone(&tls),
+                        listener: TcpListener::bind("127.0.0.1:0").await.unwrap(),
+                        notices: Arc::new(|_| {}) as NoticeHandler,
+                    };
+                    recover_and_start(&config, params).await
+                })
+                .await
+                .unwrap();
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let admin = listener.local_addr().unwrap();
                 let app = admin::app(&running, &config, Some(ApiKey::new(KEY).unwrap()));
@@ -308,6 +312,24 @@ async fn crash(mut rt: ServerRt, up: Up) {
     tokio::task::spawn_blocking(move || runtime.shutdown_timeout(Duration::from_secs(5)))
         .await
         .unwrap();
+}
+
+/// Runs `attempt` until it succeeds, for at most 5 s. A dropped or stopped instance closes its
+/// pool connections on sqlx's worker threads, so on a fast runner an immediate reopen of the
+/// database can still see it locked; a real restart is a new process.
+async fn reopened<T, E, F>(mut attempt: impl FnMut() -> F) -> Result<T, E>
+where
+    F: std::future::Future<Output = Result<T, E>>,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match attempt().await {
+            Err(_) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            other => return other,
+        }
+    }
 }
 
 fn db_path(dir: &tempfile::TempDir) -> PathBuf {

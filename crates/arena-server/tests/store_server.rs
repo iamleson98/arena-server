@@ -98,13 +98,17 @@ impl World {
         ));
         rt.runtime()
             .spawn(async move {
-                let params = StartParams {
-                    auth,
-                    tls,
-                    listener: TcpListener::bind("127.0.0.1:0").await.unwrap(),
-                    notices: Arc::new(|_| {}) as NoticeHandler,
-                };
-                recover_and_start(&config, params).await.unwrap()
+                reopened(|| async {
+                    let params = StartParams {
+                        auth: Arc::clone(&auth),
+                        tls: Arc::clone(&tls),
+                        listener: TcpListener::bind("127.0.0.1:0").await.unwrap(),
+                        notices: Arc::new(|_| {}) as NoticeHandler,
+                    };
+                    recover_and_start(&config, params).await
+                })
+                .await
+                .unwrap()
             })
             .await
             .unwrap()
@@ -301,6 +305,24 @@ async fn crash(mut rt: ServerRt, running: Running) {
     tokio::task::spawn_blocking(move || runtime.shutdown_timeout(Duration::from_secs(5)))
         .await
         .unwrap();
+}
+
+/// Runs `attempt` until it succeeds, for at most 5 s. A dropped or stopped instance closes its
+/// pool connections on sqlx's worker threads, so on a fast runner an immediate reopen of the
+/// database can still see it locked; a real restart is a new process.
+async fn reopened<T, E, F>(mut attempt: impl FnMut() -> F) -> Result<T, E>
+where
+    F: std::future::Future<Output = Result<T, E>>,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match attempt().await {
+            Err(_) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            other => return other,
+        }
+    }
 }
 
 fn db_path(dir: &tempfile::TempDir) -> PathBuf {
@@ -691,8 +713,9 @@ async fn a_stop_during_an_outage_reports_the_records_it_could_not_write() {
     // The binary turns this into a non-zero exit (`main`: lost_records > 0).
     sqlx::query("ROLLBACK").execute(&mut lock).await.unwrap();
     drop(lock);
+    let cfg = StoreConfig::new(&db);
     assert!(
-        Store::open(&StoreConfig::new(&db)).await.is_ok(),
+        reopened(|| Store::open(&cfg)).await.is_ok(),
         "the database was released"
     );
 }
@@ -725,7 +748,8 @@ async fn a_graceful_stop_flushes_every_buffer_and_empties_the_wal() {
     let wal = db.with_file_name("arena.db-wal");
     assert!(std::fs::metadata(&wal).map_or(true, |m| m.len() == 0));
 
-    let store = Store::open(&StoreConfig::new(&db)).await.unwrap();
+    let cfg = StoreConfig::new(&db);
+    let store = reopened(|| Store::open(&cfg)).await.unwrap();
     let recovery = store.reader.recover().await.unwrap();
     assert_eq!(recovery.games.len(), 1);
     assert_eq!(
@@ -780,8 +804,9 @@ async fn a_core_task_that_ends_is_reported_to_the_supervisor() {
     assert_eq!(exit.task, "shard-0");
     assert!(!exit.panicked);
     running.emergency_stop(Duration::from_secs(5)).await;
+    let cfg = StoreConfig::new(db_path(&dir));
     assert!(
-        Store::open(&StoreConfig::new(db_path(&dir))).await.is_ok(),
+        reopened(|| Store::open(&cfg)).await.is_ok(),
         "the emergency stop released the database"
     );
 }
