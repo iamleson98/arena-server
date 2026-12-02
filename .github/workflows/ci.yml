@@ -24,6 +24,11 @@ on:
       loss_window_ms:
         description: "stress: moves acked within this many ms before a kill may be lost"
         default: "25"
+      scenarios:
+        description: "stress: false builds and uploads the release binaries only (a quick deploy build), skipping every scenario"
+        type: choice
+        options: ["true", "false"]
+        default: "true"
   schedule:
     - cron: "17 3 * * *" # nightly long runs
 
@@ -87,6 +92,9 @@ jobs:
   stress:
     name: stress (arena-bot at runner scale)
     needs: test
+    # A binaries-only dispatch (scenarios: false) is for a deploy build and runs even when the
+    # test job failed; every other trigger needs green tests, as `needs` alone would require.
+    if: ${{ !cancelled() && (needs.test.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.scenarios == 'false')) }}
     runs-on: ubuntu-latest
     # The schedule runs the bigger nightly sizes; every other trigger the runner scale
     # (4 vCPU, 16 GB: about 600 games and 1,500 sockets). The full 5,000-game soak is run by the
@@ -107,13 +115,28 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Build the server and the bot (release)
         run: cargo build --locked --release -p arena-server -p arena-bot
+      # The same binaries the scenarios below run, for deploying (docs/RUNBOOK.md section 11.5).
+      # The artifact zip does not keep the executable bit: `chmod +x` after downloading.
+      - name: Collect the release binaries
+        run: |
+          test "$(uname -m)" = x86_64
+          mkdir -p dist
+          cp target/release/arena target/release/arena-bot dist/
+          (cd dist && sha256sum arena arena-bot > SHA256SUMS && cat SHA256SUMS)
+      - name: Upload the release binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-linux-x86_64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
       # Each scenario starts its own `arena` process on a generated configuration (certificate,
       # keys and database in a work directory that is never uploaded), runs, verifies the archive,
       # the feed, the ratings and the metrics against the bot's ledger, and exits non-zero on any
       # violation. The steps run even when an earlier one failed, so one run shows every result.
       - name: S2 games
         id: games
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && inputs.scenarios != 'false' }}
         timeout-minutes: 15
         run: |
           ulimit -n 65536
@@ -123,7 +146,7 @@ jobs:
             --max-plies 60 --reconnect-prob 0.005 --loss-window-ms "$LOSS_WINDOW_MS" \
             --report artifacts/games.json --ledger ledgers/games.jsonl
       - name: S4 crash and restart (SIGKILL)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && inputs.scenarios != 'false' }}
         timeout-minutes: 12
         run: |
           ulimit -n 65536
@@ -133,7 +156,7 @@ jobs:
             --post-crash-s 60 --drain-s 180 --max-plies 60 --loss-window-ms "$LOSS_WINDOW_MS" \
             --report artifacts/crash.json --ledger ledgers/crash.jsonl
       - name: S4 graceful restart (SIGTERM)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && inputs.scenarios != 'false' }}
         timeout-minutes: 12
         run: |
           ulimit -n 65536
@@ -143,7 +166,7 @@ jobs:
             --post-crash-s 45 --drain-s 180 --max-plies 60 \
             --report artifacts/graceful.json --ledger ledgers/graceful.jsonl
       - name: S6 slow readers
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && inputs.scenarios != 'false' }}
         timeout-minutes: 10
         run: |
           ulimit -n 65536
@@ -153,7 +176,7 @@ jobs:
             --slow-fraction 0.05 --stall-s 50 \
             --report artifacts/slow.json --ledger ledgers/slow.jsonl
       - name: S7 reconnect storm
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && inputs.scenarios != 'false' }}
         timeout-minutes: 10
         run: |
           ulimit -n 65536
@@ -163,7 +186,7 @@ jobs:
             --storm-after-s 30 --storm-window-s 10 --storm-deadline-s 120 --drain-s 120 \
             --max-plies 60 --report artifacts/storm.json --ledger ledgers/storm.jsonl
       - name: S1 idle sockets
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && inputs.scenarios != 'false' }}
         timeout-minutes: 8
         run: |
           ulimit -n 65536
@@ -172,7 +195,7 @@ jobs:
             --work-dir work/idle --sockets "$IDLE_SOCKETS" --ramp-per-s 300 --duration-s 60 \
             --report artifacts/idle.json
       - name: Summary and redacted server logs
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && inputs.scenarios != 'false' }}
         run: |
           mkdir -p artifacts
           for dir in work/*/; do
@@ -191,7 +214,7 @@ jobs:
           rm -rf work
           { echo '## arena-bot stress'; echo '```'; ./target/release/arena-bot report artifacts/*.json || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload reports and server logs
-        if: ${{ always() }}
+        if: ${{ always() && inputs.scenarios != 'false' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: stress-reports

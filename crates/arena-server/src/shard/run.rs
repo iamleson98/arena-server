@@ -246,10 +246,64 @@ impl JournalBuf {
     }
 }
 
+/// Upper bounds (microseconds) of the move handling histogram; the last bucket is `+Inf`.
+pub const MOVE_BOUNDS_US: [u64; 11] = [
+    50, 100, 250, 500, 1_000, 2_500, 5_000, 10_000, 25_000, 100_000, 1_000_000,
+];
+
+/// How long a shard takes to handle moves: for every move stepped, the time from the runner
+/// picking up the batch that holds it to the moment the frames of that batch were handed to
+/// the connection queues. Frames that wait for the journal commit (`Frame::gate`) are not
+/// waited for: the commit is measured by `arena_store_commit_ms`. The wait in the input queue
+/// before the batch is picked up and the socket read are not included. Plain atomics.
+#[derive(Default)]
+pub struct MoveLatency {
+    buckets: [AtomicU64; MOVE_BOUNDS_US.len() + 1],
+    sum_us: AtomicU64,
+    count: AtomicU64,
+}
+
+impl MoveLatency {
+    /// Counts `moves` moves that each took `elapsed`.
+    pub fn record(&self, elapsed: Duration, moves: u64) {
+        if moves == 0 {
+            return;
+        }
+        let us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+        let slot = MOVE_BOUNDS_US
+            .iter()
+            .position(|bound| us <= *bound)
+            .unwrap_or(MOVE_BOUNDS_US.len());
+        self.buckets[slot].fetch_add(moves, Ordering::Relaxed);
+        self.sum_us
+            .fetch_add(us.saturating_mul(moves), Ordering::Relaxed);
+        self.count.fetch_add(moves, Ordering::Relaxed);
+    }
+
+    /// Adds this histogram's non-cumulative bucket counts, sum and count to `into`.
+    pub fn add_to(&self, into: &mut MoveLatencyTotals) {
+        for (slot, bucket) in into.buckets.iter_mut().zip(&self.buckets) {
+            *slot += bucket.load(Ordering::Relaxed);
+        }
+        into.sum_us += self.sum_us.load(Ordering::Relaxed);
+        into.count += self.count.load(Ordering::Relaxed);
+    }
+}
+
+/// [`MoveLatency`] summed over shards.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MoveLatencyTotals {
+    pub buckets: [u64; MOVE_BOUNDS_US.len() + 1],
+    pub sum_us: u64,
+    pub count: u64,
+}
+
 /// State shared between a shard's runner and the rest of the process.
 #[derive(Default)]
 pub struct Shared {
     pub journal: JournalBuf,
+    /// Move handling time of this shard (`arena_move_handle_us_*`).
+    pub move_latency: MoveLatency,
     totals: Mutex<Metrics>,
     recoveries_pending: AtomicU32,
     rotation: Mutex<Option<SnapshotProgress>>,
@@ -372,6 +426,11 @@ pub async fn run<C: MonoClock, S: ConnSink>(
                 }
             }
         }
+        let picked_up = StdInstant::now();
+        let moves = inbox
+            .iter()
+            .filter(|input| matches!(input, Input::Move(_)))
+            .count() as u64;
         let now = clock.now_cs();
         fx.clear();
         delivered.closed.clear();
@@ -424,6 +483,7 @@ pub async fn run<C: MonoClock, S: ConnSink>(
                 _ => send_all(&mut sink, to, &frame.bytes, &mut delivered),
             }
         }
+        shared.move_latency.record(picked_up.elapsed(), moves);
         for conn in delivered.order.drain(..) {
             inbox.push(Input::ConnGone { conn });
         }

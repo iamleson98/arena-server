@@ -53,6 +53,10 @@ pub struct Generated {
     pub signer: Arc<TicketSigner>,
 }
 
+/// The `kid` of the ticket key `gen-config` writes.
+pub const GENERATED_KID: &str = "bot-1";
+
+/// What `gen-config` prints: where everything is, no secret value.
 #[derive(Serialize, Deserialize)]
 pub struct GeneratedInfo {
     pub config: PathBuf,
@@ -60,10 +64,39 @@ pub struct GeneratedInfo {
     pub ws_addr: String,
     pub admin_addr: String,
     pub api_key_file: PathBuf,
+    /// The certificate the server presents (`--ca-cert` for an attached run).
+    pub ca_cert_file: PathBuf,
+    /// The ticket signing secret (`--ticket-key-file`), mode 0600.
+    pub ticket_key_file: PathBuf,
+    /// `[[auth.keys]]` entry for the server's configuration.
+    pub keyring_file: PathBuf,
+    pub kid: String,
 }
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Writes `text` to a new file that only the owner can read (the ticket signing secret).
+fn write_secret(path: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|e| io(&path.display().to_string(), e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| io(&path.display().to_string(), e))?;
+    }
+    writeln!(file, "{text}").map_err(|e| io(&path.display().to_string(), e))
 }
 
 fn free_port() -> std::io::Result<u16> {
@@ -92,7 +125,17 @@ pub fn generate(spec: &GenSpec) -> Result<Generated, String> {
     };
     write(&tls_dir.join("cert.pem"), &cert.cert.pem())?;
     write(&tls_dir.join("key.pem"), &cert.signing_key.serialize_pem())?;
-    let (signer, public) = TicketSigner::generate("bot-1").map_err(|e| io("ticket key", e))?;
+    let (signer, public) =
+        TicketSigner::generate(GENERATED_KID).map_err(|e| io("ticket key", e))?;
+    write_secret(&dir.join("ticket-signing.key"), &signer.secret_hex())?;
+    write(
+        &dir.join("keyring.toml"),
+        &format!(
+            "# The public half of ticket-signing.key: add it to the server's configuration.\n\
+             [[auth.keys]]\nkid = \"{GENERATED_KID}\"\npublic_key = \"{}\"\n",
+            hex(&public)
+        ),
+    )?;
     let resume_key = format!("{}{}", random_jti(), random_jti());
     let api_key = format!("{}{}", random_jti(), random_jti());
     write(&dir.join("resume.key"), &resume_key)?;
@@ -120,7 +163,7 @@ key_file = "{key}"
 resume_key_file = "{resume}"
 
 [[auth.keys]]
-kid = "bot-1"
+kid = "{GENERATED_KID}"
 public_key = "{public}"
 
 [limits]
@@ -181,6 +224,10 @@ impl Generated {
             ws_addr: self.ws.to_string(),
             admin_addr: self.admin.to_string(),
             api_key_file: dir.join("api.key"),
+            ca_cert_file: dir.join("tls").join("cert.pem"),
+            ticket_key_file: dir.join("ticket-signing.key"),
+            keyring_file: dir.join("keyring.toml"),
+            kid: GENERATED_KID.to_owned(),
         }
     }
 
@@ -189,6 +236,7 @@ impl Generated {
             ws: self.ws,
             admin: self.admin,
             api_key: self.api_key.clone(),
+            server_name: "localhost".to_owned(),
             tls: tls_connector(&self.cert, resume_tls)?,
             signer: Arc::clone(&self.signer),
         })
@@ -207,7 +255,11 @@ pub mod proc {
 
     /// User plus system CPU time in clock ticks (100 per second on Linux).
     pub fn cpu_ticks(pid: u32) -> Option<u64> {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        cpu_ticks_of(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+    }
+
+    /// `utime + stime` of the text of a `/proc/PID/stat`.
+    pub fn cpu_ticks_of(stat: &str) -> Option<u64> {
         let after_comm = stat.rsplit_once(')')?.1;
         let fields: Vec<&str> = after_comm.split_whitespace().collect();
         Some(fields.get(11)?.parse::<u64>().ok()? + fields.get(12)?.parse::<u64>().ok()?)
@@ -344,5 +396,56 @@ impl Server {
                 Ok(false)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arena_server::auth::{Auth, TicketSpec};
+    use arena_server::config::Config;
+    use arena_server::conn::unix_ms;
+
+    #[test]
+    fn the_written_key_file_signs_tickets_the_generated_keyring_accepts() {
+        let dir = tempfile::tempdir().unwrap();
+        let generated = generate(&GenSpec::new(dir.path(), 100)).unwrap();
+        let info = generated.info(dir.path());
+        let signer = TicketSigner::from_secret_file(&info.kid, &info.ticket_key_file).unwrap();
+        let config = Config::load(Some(&generated.config_path), std::iter::empty()).unwrap();
+        let auth = Auth::from_config(&config.auth, unix_ms()).unwrap();
+        let ticket = signer.sign(&TicketSpec::new(77, "p77", unix_ms()));
+        assert_eq!(auth.verify_ticket(&ticket, unix_ms()).unwrap().user, 77);
+        // The keyring.toml snippet is the same public key the generated configuration holds.
+        let snippet = std::fs::read_to_string(&info.keyring_file).unwrap();
+        let toml = std::fs::read_to_string(&generated.config_path).unwrap();
+        let public_line = snippet
+            .lines()
+            .find(|l| l.starts_with("public_key"))
+            .unwrap();
+        assert!(toml.contains(public_line));
+        assert!(snippet.contains(&format!("kid = \"{GENERATED_KID}\"")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_secret_stays_private_and_out_of_the_printed_info() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let generated = generate(&GenSpec::new(dir.path(), 100)).unwrap();
+        let info = generated.info(dir.path());
+        let mode = std::fs::metadata(&info.ticket_key_file)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let secret = generated.signer.secret_hex();
+        let printed = serde_json::to_string(&info).unwrap();
+        assert!(!printed.contains(&secret) && !printed.contains(&generated.api_key));
+        assert!(
+            !std::fs::read_to_string(&generated.config_path)
+                .unwrap()
+                .contains(&secret)
+        );
     }
 }

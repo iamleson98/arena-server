@@ -64,8 +64,18 @@ impl Api {
 
     /// The whole feed in commit order.
     pub async fn feed(&self) -> Result<Vec<FeedItem>, String> {
+        self.feed_after(0).await
+    }
+
+    /// The `seq` of the newest archived game (0 for an empty archive).
+    pub async fn feed_head(&self) -> Result<u64, String> {
+        Ok(self.feed().await?.last().map_or(0, |item| item.seq))
+    }
+
+    /// The feed after `seq` in commit order.
+    pub async fn feed_after(&self, seq: u64) -> Result<Vec<FeedItem>, String> {
         let mut items = Vec::new();
-        let mut after = 0;
+        let mut after = seq;
         loop {
             let page: RawFeed = self
                 .json(&format!("/api/v1/feed?after_seq={after}&limit=200"))

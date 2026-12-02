@@ -39,8 +39,11 @@ pub struct Opts {
     pub journal_age_max_ms: f64,
     /// Users whose stored rating rows are compared with the recomputation.
     pub rating_sample: usize,
-    /// The database was empty at the start: the feed must start at 1 and hold only our games.
+    /// The database held nothing but this run's games after `feed_baseline`: the feed after it
+    /// must start at the next `seq` and hold only our games.
     pub fresh_db: bool,
+    /// The last `seq` of the feed before the run (an attached server that was played on before).
+    pub feed_baseline: u64,
 }
 
 impl Default for Opts {
@@ -51,6 +54,7 @@ impl Default for Opts {
             journal_age_max_ms: 250.0,
             rating_sample: 200,
             fresh_db: true,
+            feed_baseline: 0,
         }
     }
 }
@@ -344,12 +348,17 @@ impl Verifier {
                     Some(&item.id),
                     format!("seq {} follows seq {prev}", item.seq),
                 )),
-                None if self.opts.fresh_db && item.seq != 1 => found.push(Violation::new(
-                    'a',
-                    "feed-gap",
-                    Some(&item.id),
-                    format!("the feed starts at seq {} in an empty database", item.seq),
-                )),
+                None if self.opts.fresh_db && item.seq != self.opts.feed_baseline + 1 => {
+                    found.push(Violation::new(
+                        'a',
+                        "feed-gap",
+                        Some(&item.id),
+                        format!(
+                            "the feed starts at seq {} after seq {}",
+                            item.seq, self.opts.feed_baseline
+                        ),
+                    ));
+                }
                 _ => {}
             }
             previous = Some(item.seq);

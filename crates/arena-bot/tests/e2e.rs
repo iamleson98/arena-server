@@ -51,6 +51,10 @@ fn cfg(ledger: std::path::PathBuf) -> RunCfg {
         ledger_path: Some(ledger),
         sample_every: Duration::from_millis(500),
         command: "test".to_owned(),
+        user_offset: 0,
+        server_stats_cmd: None,
+        defer_verify: false,
+        attach: None,
     }
 }
 

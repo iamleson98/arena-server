@@ -6,11 +6,15 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
+use arena_bot::attach::{
+    AttachArgs, AttachSpec, Trust, auto_user_offset, preflight, resolve_admin,
+};
 use arena_bot::ctx::{PlayCfg, parse_tcs};
 use arena_bot::harness::{GenSpec, Server, generate, proc};
+use arena_bot::ledger::{Kill, assign_epochs};
 use arena_bot::report::RunReport;
 use arena_bot::rest::Api;
-use arena_bot::scenario::{RunCfg, Scenario, read_ledger, run, verify_ledger};
+use arena_bot::scenario::{RunCfg, Scenario, read_feed_baseline, read_ledger, run, verify_ledger};
 use arena_bot::verify::Opts;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
@@ -28,7 +32,8 @@ struct Cli {
 enum Cmd {
     /// Write a server configuration (certificate, ticket keyring, keys, data directory).
     GenConfig(GenArgs),
-    /// Run a scenario against a freshly started `arena` process, then verify.
+    /// Run a scenario against a freshly started `arena` process (or, with `--attach`, against a
+    /// server that is already running), then verify.
     Run(Box<RunArgs>),
     /// Check a ledger file against a running server's REST API.
     Verify(VerifyArgs),
@@ -50,7 +55,7 @@ struct GenArgs {
     log_level: String,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum ScenarioArg {
     Idle,
     Games,
@@ -63,17 +68,51 @@ enum ScenarioArg {
 struct RunArgs {
     #[arg(value_enum)]
     scenario: ScenarioArg,
-    /// The `arena` binary to run.
-    #[arg(
-        long,
-        env = "ARENA_BOT_SERVER_BIN",
-        default_value = "target/release/arena"
-    )]
-    server_bin: PathBuf,
+    /// The `arena` binary to run (default `target/release/arena`; not with `--attach`).
+    #[arg(long, env = "ARENA_BOT_SERVER_BIN")]
+    server_bin: Option<PathBuf>,
     /// Where the generated configuration, the data directory and the server log go (default: a
-    /// temporary directory that is removed afterwards).
+    /// temporary directory that is removed afterwards; not with `--attach`).
     #[arg(long, env = "ARENA_BOT_WORK_DIR")]
     work_dir: Option<PathBuf>,
+    /// Attach mode: drive a server that is already running, `https://HOST[:PORT]` of its
+    /// WebSocket listener. The bot never starts, stops or kills it; `crash` is local only.
+    #[arg(long, env = "ARENA_BOT_ATTACH")]
+    attach: Option<String>,
+    /// Attach: REST and `/metrics` base, `http://HOST:PORT` (the admin listener is plain HTTP
+    /// on loopback: an `ssh -L` tunnel such as `http://127.0.0.1:19090`).
+    #[arg(long, env = "ARENA_BOT_ADMIN_URL")]
+    admin_url: Option<String>,
+    /// Attach: the server's `api.key_file` content.
+    #[arg(long, env = "ARENA_BOT_API_KEY_FILE")]
+    api_key_file: Option<PathBuf>,
+    /// Attach: the ticket signing secret (hex; `gen-config` writes `ticket-signing.key`).
+    #[arg(long, env = "ARENA_BOT_TICKET_KEY_FILE")]
+    ticket_key_file: Option<PathBuf>,
+    /// Attach: the `kid` under which the server's `[[auth.keys]]` lists that key's public half.
+    #[arg(long, env = "ARENA_BOT_KID")]
+    kid: Option<String>,
+    /// Attach: PEM file of the certificates to trust: the server's own, or a CA bundle such as
+    /// /etc/ssl/certs/ca-certificates.crt for a publicly issued one.
+    #[arg(long, env = "ARENA_BOT_CA_CERT")]
+    ca_cert: Option<PathBuf>,
+    /// Attach: do not check the server's certificate. A self-signed TEST node only; anyone on
+    /// the path can read and change the traffic.
+    #[arg(long)]
+    insecure_skip_verify: bool,
+    /// Attach: a shell command (for example `ssh vps ...`) that prints the server process's
+    /// `VmRSS:` line, its `/proc/PID/stat` line and `wal_bytes N`; run every 5 s. Anything it
+    /// does not print comes from `/metrics`.
+    #[arg(long, env = "ARENA_BOT_SERVER_STATS_CMD")]
+    server_stats_cmd: Option<String>,
+    /// Added to every bot user id (attach: default a fresh offset per run, so a server that was
+    /// played on before has no rating rows for these users; local: 0).
+    #[arg(long, env = "ARENA_BOT_USER_OFFSET")]
+    user_offset: Option<u64>,
+    /// Play and write `--ledger`, check nothing: `arena-bot verify --ledger F --kill-at-ms T`
+    /// does it afterwards (a server stopped from outside during the run).
+    #[arg(long, requires = "ledger")]
+    defer_verify: bool,
     #[arg(long, env = "ARENA_BOT_REPORT")]
     report: Option<PathBuf>,
     /// Write every game's ledger as JSON lines (for `verify` and for forensics).
@@ -166,10 +205,24 @@ struct VerifyArgs {
     #[arg(long)]
     ledger: PathBuf,
     /// Admin listener of the server (`listen.admin_addr`).
+    #[arg(
+        long,
+        required_unless_present = "admin_url",
+        conflicts_with = "admin_url"
+    )]
+    admin: Option<SocketAddr>,
+    /// The admin listener as `http://HOST:PORT` (an `ssh -L` tunnel).
     #[arg(long)]
-    admin: SocketAddr,
+    admin_url: Option<String>,
     #[arg(long)]
     api_key_file: PathBuf,
+    /// A server stop the ledger does not know (SIGKILL from outside): Unix ms when it was sent,
+    /// from the bot host's clock; `MS:graceful` for a SIGTERM stop. Repeatable.
+    #[arg(long = "kill-at-ms")]
+    kill_at_ms: Vec<String>,
+    /// The last feed `seq` before the run (default: what the ledger recorded).
+    #[arg(long)]
+    feed_baseline: Option<u64>,
     #[arg(long)]
     report: Option<PathBuf>,
     #[arg(long, default_value_t = 25)]
@@ -254,22 +307,91 @@ fn build_cfg(a: &RunArgs, command: String) -> Result<RunCfg, String> {
         ledger_path: a.ledger.clone(),
         sample_every: Duration::from_secs(2),
         command,
+        user_offset: a.user_offset.unwrap_or(0),
+        server_stats_cmd: a.server_stats_cmd.clone(),
+        defer_verify: a.defer_verify,
+        attach: None,
     })
+}
+
+/// The attach flags of a run, validated: `None` for a local run. Nothing is read or resolved.
+fn attach_spec(a: &RunArgs) -> Result<Option<AttachSpec>, String> {
+    let Some(url) = &a.attach else {
+        let stray = [
+            (a.admin_url.is_some(), "--admin-url"),
+            (a.api_key_file.is_some(), "--api-key-file"),
+            (a.ticket_key_file.is_some(), "--ticket-key-file"),
+            (a.kid.is_some(), "--kid"),
+            (a.ca_cert.is_some(), "--ca-cert"),
+            (a.insecure_skip_verify, "--insecure-skip-verify"),
+            (a.server_stats_cmd.is_some(), "--server-stats-cmd"),
+        ];
+        if let Some((_, flag)) = stray.iter().find(|(given, _)| *given) {
+            return Err(format!("{flag} only goes with --attach"));
+        }
+        return Ok(None);
+    };
+    if a.scenario == ScenarioArg::Crash {
+        return Err("the crash scenario starts and kills the server itself, so it is local only; for a remote node use deploy/scripts/vps-crash-test.sh".to_owned());
+    }
+    if a.server_bin.is_some() || a.work_dir.is_some() {
+        return Err("--attach never starts a server: drop --server-bin and --work-dir".to_owned());
+    }
+    AttachSpec::parse(&AttachArgs {
+        attach: url.clone(),
+        admin_url: a.admin_url.clone(),
+        api_key_file: a.api_key_file.clone(),
+        ticket_key_file: a.ticket_key_file.clone(),
+        kid: a.kid.clone(),
+        ca_cert: a.ca_cert.clone(),
+        insecure_skip_verify: a.insecure_skip_verify,
+    })
+    .map(Some)
 }
 
 async fn cmd_run(args: RunArgs) -> Result<bool, String> {
     let command = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
-    let cfg = build_cfg(&args, command)?;
+    let attach = attach_spec(&args)?;
+    let mut cfg = build_cfg(&args, command)?;
     let sockets = cfg.games * 2 + cfg.idle_sockets + cfg.spectators + cfg.slow_spectators;
     let max_sockets = sockets + sockets / 5 + 200;
+    // A local run holds both ends of every socket, an attached one only its own.
+    let needed = if attach.is_some() {
+        max_sockets + 600
+    } else {
+        2 * max_sockets + 600
+    };
     if let Some(soft) = proc::nofile_soft()
-        && soft < (2 * max_sockets + 600) as u64
+        && soft < needed as u64
     {
         return Err(format!(
-            "the open-file limit is {soft}; this run needs about {} (run `ulimit -n {}` first)",
-            2 * max_sockets + 600,
-            (2 * max_sockets + 600).next_power_of_two()
+            "the open-file limit is {soft}; this run needs about {needed} (run `ulimit -n {}` first)",
+            needed.next_power_of_two()
         ));
+    }
+    if let Some(spec) = attach {
+        if spec.trust == Trust::Insecure {
+            eprintln!(
+                "WARNING: --insecure-skip-verify: the server's certificate is NOT checked. \
+                 Anyone between this host and the server can read and change the traffic. \
+                 Use it for a self-signed test node only."
+            );
+        }
+        let target = spec.target(false).await?;
+        let baseline = preflight(&Api::new(target.admin, &target.api_key)).await?;
+        cfg.verify.feed_baseline = baseline;
+        cfg.user_offset = args
+            .user_offset
+            .unwrap_or_else(|| auto_user_offset(arena_server::conn::unix_ms()));
+        cfg.attach = Some(spec.info());
+        eprintln!(
+            "attached to {}:{}, {baseline} is the last archived seq before this run, user ids from {}",
+            spec.host,
+            spec.port,
+            cfg.user_offset + 1_000
+        );
+        let report = run(cfg, target, None).await?;
+        return finish(&args, report);
     }
     let temp;
     let dir = match &args.work_dir {
@@ -286,7 +408,11 @@ async fn cmd_run(args: RunArgs) -> Result<bool, String> {
     spec.log_level = args.server_log_level.clone();
     let generated = generate(&spec)?;
     let target = generated.target(false)?;
-    let mut server = Server::new(&args.server_bin, &generated, &dir.join("server.log"));
+    let bin = args
+        .server_bin
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("target/release/arena"));
+    let mut server = Server::new(&bin, &generated, &dir.join("server.log"));
     let ready = server.start(Duration::from_secs(120)).await?;
     eprintln!(
         "server ready after {} ms (pid {:?}), work dir {}",
@@ -295,6 +421,10 @@ async fn cmd_run(args: RunArgs) -> Result<bool, String> {
         dir.display()
     );
     let report = run(cfg, target, Some(server)).await?;
+    finish(&args, report)
+}
+
+fn finish(args: &RunArgs, report: RunReport) -> Result<bool, String> {
     print!("{}", report.text());
     if let Some(path) = &args.report {
         let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
@@ -303,16 +433,47 @@ async fn cmd_run(args: RunArgs) -> Result<bool, String> {
     Ok(report.ok)
 }
 
+/// `MS` or `MS:graceful`: one server stop the ledger does not know.
+fn parse_kill(text: &str) -> Result<Kill, String> {
+    let (ms, graceful) = match text.split_once(':') {
+        Some((ms, "graceful")) => (ms, true),
+        Some(_) => return Err(format!("--kill-at-ms {text:?} is not MS or MS:graceful")),
+        None => (text, false),
+    };
+    let ms = ms
+        .parse::<u64>()
+        .map_err(|_| format!("--kill-at-ms {text:?} is not MS or MS:graceful"))?;
+    Ok(Kill { ms, graceful })
+}
+
 async fn cmd_verify(args: VerifyArgs) -> Result<bool, String> {
     let text = std::fs::read_to_string(&args.ledger)
         .map_err(|e| format!("{}: {e}", args.ledger.display()))?;
-    let (recs, kills) = read_ledger(&text)?;
+    let (mut recs, mut kills) = read_ledger(&text)?;
+    if !args.kill_at_ms.is_empty() {
+        if !kills.is_empty() {
+            return Err("the ledger already records server stops: --kill-at-ms is for a run that did not stop the server itself".to_owned());
+        }
+        for kill in &args.kill_at_ms {
+            kills.push(parse_kill(kill)?);
+        }
+        kills.sort_by_key(|kill| kill.ms);
+        assign_epochs(&mut recs, &kills);
+    }
     let key = std::fs::read_to_string(&args.api_key_file)
         .map_err(|e| format!("{}: {e}", args.api_key_file.display()))?;
-    let api = Api::new(args.admin, key.trim());
+    let admin = match (&args.admin, &args.admin_url) {
+        (Some(addr), _) => *addr,
+        (None, Some(url)) => resolve_admin(url).await?,
+        (None, None) => return Err("verify needs --admin or --admin-url".to_owned()),
+    };
+    let api = Api::new(admin, key.trim());
     let opts = Opts {
         loss_window_ms: args.loss_window_ms,
         rating_sample: args.rating_sample,
+        feed_baseline: args
+            .feed_baseline
+            .unwrap_or_else(|| read_feed_baseline(&text)),
         ..Opts::default()
     };
     let report = verify_ledger(&api, recs, kills, opts).await?;
@@ -382,5 +543,135 @@ fn main() -> ExitCode {
             eprintln!("arena-bot: {error}");
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_args(extra: &[&str]) -> RunArgs {
+        let mut argv = vec!["arena-bot", "run"];
+        argv.extend_from_slice(extra);
+        match Cli::try_parse_from(argv).unwrap().command {
+            Cmd::Run(args) => *args,
+            _ => unreachable!(),
+        }
+    }
+
+    const ATTACH: [&str; 12] = [
+        "--attach",
+        "https://arena.example.org",
+        "--admin-url",
+        "http://127.0.0.1:19090",
+        "--api-key-file",
+        "api.key",
+        "--ticket-key-file",
+        "ticket-signing.key",
+        "--kid",
+        "portal-1",
+        "--ca-cert",
+        "ca.pem",
+    ];
+
+    fn attach_run(scenario: &str, extra: &[&str]) -> RunArgs {
+        let mut argv = vec![scenario];
+        argv.extend_from_slice(&ATTACH);
+        argv.extend_from_slice(extra);
+        run_args(&argv)
+    }
+
+    #[test]
+    fn a_local_run_has_no_attach_flags_and_stray_ones_are_refused() {
+        assert!(attach_spec(&run_args(&["games"])).unwrap().is_none());
+        let error = attach_spec(&run_args(&["games", "--insecure-skip-verify"])).unwrap_err();
+        assert!(error.contains("only goes with --attach"), "{error}");
+        let error = attach_spec(&run_args(&["games", "--kid", "k"])).unwrap_err();
+        assert!(error.contains("--kid only goes with --attach"), "{error}");
+    }
+
+    #[test]
+    fn attach_accepts_the_scenarios_that_make_sense_remotely() {
+        for scenario in ["games", "slow", "storm", "idle"] {
+            let spec = attach_spec(&attach_run(scenario, &[])).unwrap().unwrap();
+            assert_eq!(spec.host, "arena.example.org");
+        }
+    }
+
+    #[test]
+    fn attach_refuses_crash_and_a_server_binary() {
+        let error = attach_spec(&attach_run("crash", &[])).unwrap_err();
+        assert!(error.contains("vps-crash-test.sh"), "{error}");
+        for extra in [["--server-bin", "arena"], ["--work-dir", "/tmp/x"]] {
+            let error = attach_spec(&attach_run("games", &extra)).unwrap_err();
+            assert!(error.contains("never starts a server"), "{error}");
+        }
+    }
+
+    #[test]
+    fn attach_needs_exactly_one_way_to_trust_the_server() {
+        let mut argv = vec!["games"];
+        argv.extend_from_slice(&ATTACH[..10]);
+        let error = attach_spec(&run_args(&argv)).unwrap_err();
+        assert!(error.contains("--ca-cert"), "{error}");
+        argv.push("--insecure-skip-verify");
+        let spec = attach_spec(&run_args(&argv)).unwrap().unwrap();
+        assert_eq!(spec.trust, Trust::Insecure);
+        argv.extend(["--ca-cert", "ca.pem"]);
+        let error = attach_spec(&run_args(&argv)).unwrap_err();
+        assert!(error.contains("exclude each other"), "{error}");
+    }
+
+    #[test]
+    fn defer_verify_needs_a_ledger_and_verify_needs_one_admin() {
+        assert!(Cli::try_parse_from(["arena-bot", "run", "games", "--defer-verify"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "arena-bot",
+                "run",
+                "games",
+                "--defer-verify",
+                "--ledger",
+                "l.jsonl"
+            ])
+            .is_ok()
+        );
+        let verify = |extra: &[&str]| {
+            let mut argv = vec![
+                "arena-bot",
+                "verify",
+                "--ledger",
+                "l",
+                "--api-key-file",
+                "k",
+            ];
+            argv.extend_from_slice(extra);
+            Cli::try_parse_from(argv)
+        };
+        assert!(verify(&[]).is_err());
+        assert!(verify(&["--admin-url", "http://127.0.0.1:1"]).is_ok());
+        assert!(verify(&["--admin", "127.0.0.1:1"]).is_ok());
+        assert!(
+            verify(&[
+                "--admin",
+                "127.0.0.1:1",
+                "--admin-url",
+                "http://127.0.0.1:1"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn kills_are_ms_or_ms_graceful() {
+        assert_eq!(
+            parse_kill("1700000000123").unwrap(),
+            Kill {
+                ms: 1_700_000_000_123,
+                graceful: false
+            }
+        );
+        assert!(parse_kill("5:graceful").unwrap().graceful);
+        assert!(parse_kill("5:hard").is_err() && parse_kill("soon").is_err());
     }
 }

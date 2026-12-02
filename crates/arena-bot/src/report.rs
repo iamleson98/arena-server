@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::hist::Percentiles;
+use crate::probe::ClientStats;
 use crate::verify::VerifyReport;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -35,6 +36,10 @@ pub struct ServerStats {
     /// Upper bounds of the histogram bucket holding the quantile.
     pub commit_p50_ms: Option<f64>,
     pub commit_p99_ms: Option<f64>,
+    /// The server's own move handling time this run (`arena_move_handle_us`, upper bound of the
+    /// bucket): without the network and without the bot. Compare with `play.move_rtt`.
+    pub move_handle_p50_ms: Option<f64>,
+    pub move_handle_p99_ms: Option<f64>,
     pub samples: Vec<Sample>,
 }
 
@@ -112,6 +117,15 @@ pub struct Host {
     pub cpus: usize,
 }
 
+/// The server of an attached run (no secret: names and whether the certificate was checked).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachInfo {
+    pub host: String,
+    pub port: u16,
+    /// `false` with `--insecure-skip-verify`.
+    pub tls_verified: bool,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RunReport {
     pub scenario: String,
@@ -120,6 +134,12 @@ pub struct RunReport {
     pub started_unix_ms: u64,
     pub wall_s: f64,
     pub host: Host,
+    /// `Some` when the bot drove a server it did not start.
+    #[serde(default)]
+    pub attach: Option<AttachInfo>,
+    /// The bot host: its CPU, event-loop lag and the wire round trip.
+    #[serde(default)]
+    pub client: ClientStats,
     pub sockets: SocketStats,
     pub play: PlayStats,
     pub server: ServerStats,
@@ -131,6 +151,9 @@ pub struct RunReport {
     /// readers that were never closed, clients that never came back.
     pub failures: Vec<String>,
     pub verify: VerifyReport,
+    /// The run only played and wrote its ledger; `arena-bot verify` checks it afterwards.
+    #[serde(default)]
+    pub verify_deferred: bool,
     pub ok: bool,
 }
 
@@ -157,6 +180,21 @@ impl RunReport {
                 self.host.os
             ),
         );
+        if let Some(a) = &self.attach {
+            line(
+                &mut out,
+                format!(
+                    "attached to {}:{} (certificate {})",
+                    a.host,
+                    a.port,
+                    if a.tls_verified {
+                        "checked"
+                    } else {
+                        "NOT CHECKED"
+                    }
+                ),
+            );
+        }
         line(
             &mut out,
             format!(
@@ -173,10 +211,16 @@ impl RunReport {
             line(
                 &mut out,
                 format!(
-                    "games: {} created, {} archived ({:?}); moves {} sent, {} acked, {:.0}/s",
+                    "games: {} created, {}; moves {} sent, {} acked, {:.0}/s",
                     self.play.games_created,
-                    self.verify.archived,
-                    self.verify.by_status,
+                    if self.verify_deferred {
+                        "archive not checked yet".to_owned()
+                    } else {
+                        format!(
+                            "{} archived ({:?})",
+                            self.verify.archived, self.verify.by_status
+                        )
+                    },
                     self.play.moves_sent,
                     self.play.moves_acked,
                     self.play.moves_per_s
@@ -191,11 +235,32 @@ impl RunReport {
                 ),
             );
         }
+        let c = &self.client;
+        line(
+            &mut out,
+            format!(
+                "bot host: {} cpus, cpu {} ({} cores avg, {} of all), event-loop lag p99 {:.1} ms, ws ping rtt p50 {:.1} p99 {:.1} ms ({} pings)",
+                c.cpus,
+                opt(c.cpu_seconds.map(|v| format!("{v:.1} s")), ""),
+                opt(c.cpu_cores_avg.map(|v| format!("{v:.2}")), ""),
+                opt(c.cpu_fraction.map(|v| format!("{:.0} %", v * 100.0)), ""),
+                c.loop_lag.p99_ms,
+                c.rtt.p50_ms,
+                c.rtt.p99_ms,
+                c.rtt.count
+            ),
+        );
+        if c.bot_cpu_saturated {
+            line(
+                &mut out,
+                "WARNING: bot_cpu_saturated: the bot host was the bottleneck (cpu above 85 % or event-loop lag p99 above 50 ms); the latencies above say nothing about the server".to_owned(),
+            );
+        }
         let s = &self.server;
         line(
             &mut out,
             format!(
-                "server: rss {} -> peak {} -> {}, cpu {}, wal peak {}, journal_age max {}, commit p50 {} p99 {}",
+                "server: rss {} -> peak {} -> {}, cpu {}, wal peak {}, journal_age max {}, commit p50 {} p99 {}, move handling p50 {} p99 {}",
                 opt(s.rss_start_kb, " KB"),
                 opt(s.rss_peak_kb, " KB"),
                 opt(s.rss_end_kb, " KB"),
@@ -204,6 +269,8 @@ impl RunReport {
                 opt(s.journal_age_max_ms, " ms"),
                 opt(s.commit_p50_ms, " ms"),
                 opt(s.commit_p99_ms, " ms"),
+                opt(s.move_handle_p50_ms, " ms"),
+                opt(s.move_handle_p99_ms, " ms"),
             ),
         );
         if let Some(idle) = &self.idle {
@@ -265,6 +332,13 @@ impl RunReport {
         }
         for failure in &self.failures {
             line(&mut out, format!("FAILURE: {failure}"));
+        }
+        if self.verify_deferred {
+            line(
+                &mut out,
+                "verify: DEFERRED (run `arena-bot verify` on the ledger)".to_owned(),
+            );
+            return out;
         }
         let v = &self.verify;
         line(

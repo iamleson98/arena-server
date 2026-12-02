@@ -6,7 +6,7 @@ mod types;
 
 pub use engine::{GameView, ShardCore};
 pub use run::{
-    ConnSink, Delivery, JournalBatch, JournalBuf, ManualClock, MonoClock, Shared, TokioClock,
-    mono_now_cs, run,
+    ConnSink, Delivery, JournalBatch, JournalBuf, MOVE_BOUNDS_US, ManualClock, MonoClock,
+    MoveLatency, MoveLatencyTotals, Shared, TokioClock, mono_now_cs, run,
 };
 pub use types::*;

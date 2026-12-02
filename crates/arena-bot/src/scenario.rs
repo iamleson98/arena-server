@@ -17,12 +17,14 @@ use tokio::time::{sleep, timeout};
 
 use crate::archive::{Archived, Metrics};
 use crate::ctx::{Ctx, PlayCfg};
-use crate::harness::{Server, proc};
+use crate::harness::Server;
 use crate::ledger::{GameRec, Kill};
 use crate::net::Target;
 use crate::player::Player;
+use crate::probe::ClientProbe;
 use crate::report::*;
 use crate::rest::Api;
+use crate::stats::ServerProbe;
 use crate::verify::{Opts, ServerFacts, Verifier, VerifyReport};
 use crate::watcher::{self, Mode};
 
@@ -30,6 +32,7 @@ const PLAYER_BASE: u64 = 1_000;
 const IDLE_BASE: u64 = 10_000_000;
 const WATCH_BASE: u64 = 20_000_000;
 const SLOW_BASE: u64 = 30_000_000;
+const PROBE_BASE: u64 = 40_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scenario {
@@ -89,6 +92,16 @@ pub struct RunCfg {
     pub ledger_path: Option<PathBuf>,
     pub sample_every: Duration,
     pub command: String,
+    /// Added to every user id the bots use (attached runs: ids no earlier run used).
+    pub user_offset: u64,
+    /// A shell command that prints the server's `VmRSS:` line, its `/proc/PID/stat` line and
+    /// `wal_bytes N` (see [`ProcStats::parse_output`]); the server's `/metrics` fill the rest.
+    pub server_stats_cmd: Option<String>,
+    /// Play and write the ledger, but check nothing: `arena-bot verify` does that later with the
+    /// kills the bot could not see (a server stopped from outside).
+    pub defer_verify: bool,
+    /// The server of an attached run.
+    pub attach: Option<AttachInfo>,
 }
 
 fn log(t0: Instant, message: &str) {
@@ -109,25 +122,24 @@ async fn spawn_ramp(n: usize, per_s: usize, mut spawn: impl FnMut(usize)) {
 
 async fn sample_loop(
     api: Api,
-    pid: Arc<AtomicU32>,
-    db: Option<PathBuf>,
+    probe: Arc<ServerProbe>,
     every: Duration,
     stop: Arc<AtomicBool>,
     t0: Instant,
 ) -> Vec<Sample> {
     let mut samples = Vec::new();
     loop {
-        let p = pid.load(Relaxed);
         let metrics = api.metrics().await.ok();
         let m = |name: &str| metrics.as_ref().and_then(|m| m.sum(name));
+        let read = probe.read(metrics.as_ref()).await;
         samples.push(Sample {
             t_s: t0.elapsed().as_secs_f64(),
-            rss_kb: (p != 0).then(|| proc::rss_kb(p)).flatten(),
-            cpu_ticks: (p != 0).then(|| proc::cpu_ticks(p)).flatten(),
+            rss_kb: read.rss_kb,
+            cpu_ticks: read.cpu_ticks,
             sockets: m("arena_conn_sockets"),
             games_live: m("arena_games_live"),
             journal_age_ms: m("arena_store_journal_age_ms"),
-            wal_bytes: db.as_deref().and_then(proc::wal_bytes),
+            wal_bytes: read.wal_bytes,
             moves_total: m("arena_game_moves_total"),
         });
         if stop.load(Relaxed) {
@@ -137,7 +149,7 @@ async fn sample_loop(
     }
 }
 
-fn server_stats(samples: Vec<Sample>, metrics: &Metrics) -> ServerStats {
+fn server_stats(samples: Vec<Sample>, metrics: &Metrics, before: &Metrics) -> ServerStats {
     let max = |f: fn(&Sample) -> Option<f64>| {
         samples
             .iter()
@@ -167,8 +179,14 @@ fn server_stats(samples: Vec<Sample>, metrics: &Metrics) -> ServerStats {
         sockets_peak: max(|s| s.sockets),
         games_live_peak: max(|s| s.games_live),
         moves_total: max(|s| s.moves_total),
-        commit_p50_ms: metrics.quantile("arena_store_commit_ms", 0.5),
-        commit_p99_ms: metrics.quantile("arena_store_commit_ms", 0.99),
+        commit_p50_ms: metrics.quantile_since("arena_store_commit_ms", 0.5, before),
+        commit_p99_ms: metrics.quantile_since("arena_store_commit_ms", 0.99, before),
+        move_handle_p50_ms: metrics
+            .quantile_since("arena_move_handle_us", 0.5, before)
+            .map(|us| us / 1_000.0),
+        move_handle_p99_ms: metrics
+            .quantile_since("arena_move_handle_us", 0.99, before)
+            .map(|us| us / 1_000.0),
         samples: decimate(samples, 300),
     }
 }
@@ -184,8 +202,9 @@ impl LedgerSink {
         }
     }
 
-    fn finish(&mut self, kills: &[Kill]) {
-        let _ = writeln!(self.0, "{}", serde_json::json!({"meta": {"kills": kills}}));
+    fn finish(&mut self, kills: &[Kill], feed_baseline: u64) {
+        let meta = serde_json::json!({"meta": {"kills": kills, "feed_baseline": feed_baseline}});
+        let _ = writeln!(self.0, "{meta}");
         let _ = self.0.flush();
     }
 }
@@ -288,8 +307,12 @@ async fn check_all(
 }
 
 /// What the server holds, fetched after the run.
-pub async fn fetch_facts(api: &Api, sample: &[(u64, u8)]) -> Result<ServerFacts, String> {
-    let feed = api.feed().await?;
+pub async fn fetch_facts(
+    api: &Api,
+    sample: &[(u64, u8)],
+    feed_baseline: u64,
+) -> Result<ServerFacts, String> {
+    let feed = api.feed_after(feed_baseline).await?;
     let mut live = api.live().await?;
     for _ in 0..6 {
         if live.games == 0 {
@@ -317,6 +340,14 @@ pub async fn fetch_facts(api: &Api, sample: &[(u64, u8)]) -> Result<ServerFacts,
         ratings,
         metrics,
     })
+}
+
+/// The feed `seq` the run started after (0 for a ledger without one).
+pub fn read_feed_baseline(text: &str) -> u64 {
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find_map(|value| value.get("meta")?.get("feed_baseline")?.as_u64())
+        .unwrap_or(0)
 }
 
 /// Reads a ledger file (the JSON lines a run writes) back.
@@ -348,10 +379,11 @@ pub async fn verify_ledger(
     opts: Opts,
 ) -> Result<VerifyReport, String> {
     let created = recs.len() as u64;
+    let baseline = opts.feed_baseline;
     let mut verifier = Verifier::new(opts, kills);
     let mut sink = None;
     check_all(api, &mut verifier, &mut sink, recs, Duration::from_secs(10)).await;
-    let facts = fetch_facts(api, &verifier.rating_sample()).await?;
+    let facts = fetch_facts(api, &verifier.rating_sample(), baseline).await?;
     Ok(verifier.finish(&facts, (&[], 0), created))
 }
 
@@ -374,15 +406,20 @@ pub async fn run(
     let started_unix_ms = unix_ms();
     let ctx = Arc::new(Ctx::new(target.clone(), cfg.play.clone()));
     let api = Api::new(target.admin, &target.api_key);
+    let metrics_before = api.metrics().await.unwrap_or_default();
     let pid = Arc::new(AtomicU32::new(
         server.as_ref().and_then(Server::pid).unwrap_or(0),
     ));
-    let db = server.as_ref().map(|s| s.db.clone());
+    let probe = Arc::new(ServerProbe::new(
+        Arc::clone(&pid),
+        server.as_ref().map(|s| s.db.clone()),
+        cfg.server_stats_cmd.clone(),
+    ));
+    let client = ClientProbe::start(target.clone(), cfg.user_offset + PROBE_BASE);
     let sampler_stop = Arc::new(AtomicBool::new(false));
     let sampler = tokio::spawn(sample_loop(
         api.clone(),
-        Arc::clone(&pid),
-        db,
+        Arc::clone(&probe),
         cfg.sample_every,
         Arc::clone(&sampler_stop),
         t0,
@@ -425,42 +462,65 @@ pub async fn run(
 
     let ramp_started = Instant::now();
     let extras = match cfg.scenario {
-        Scenario::Idle => run_idle(&cfg, &ctx, &pid, t0, ramp_started).await,
+        Scenario::Idle => run_idle(&cfg, &ctx, &api, &probe, t0, ramp_started).await,
         _ => run_games(&cfg, &ctx, &mut server, &pid, t0).await?,
     };
     let mut extras = extras;
 
-    log(t0, "run finished, verifying");
+    log(
+        t0,
+        if cfg.defer_verify {
+            "run finished, writing the ledger"
+        } else {
+            "run finished, verifying"
+        },
+    );
     settle_stop.store(true, Relaxed);
     let (mut verifier, pending, mut sink) = settler.await.map_err(|e| format!("settler: {e}"))?;
     let mut recs: Vec<GameRec> = pending.into_iter().map(|(rec, _)| rec).collect();
     recs.extend(ctx.ledger().drain());
     verifier.set_kills(ctx.ledger().kills.clone());
-    check_all(
-        &api,
-        &mut verifier,
-        &mut sink,
-        recs,
-        Duration::from_secs(20),
-    )
-    .await;
-    let (online, online_total) = {
-        let ledger = ctx.ledger();
-        (ledger.violations().0.to_vec(), ledger.violations().1)
-    };
     let kills = ctx.ledger().kills.clone();
-    if let Some(sink) = sink.as_mut() {
-        sink.finish(&kills);
-    }
     let created = ctx.ledger().created();
-    let facts = fetch_facts(&api, &verifier.rating_sample()).await?;
-    let verify = verifier.finish(&facts, (&online, online_total), created);
+    let (facts, verify) = if cfg.defer_verify {
+        if let Some(sink) = sink.as_mut() {
+            for rec in &recs {
+                sink.write(rec);
+            }
+            sink.finish(&kills, cfg.verify.feed_baseline);
+        }
+        let facts = ServerFacts {
+            metrics: api.metrics().await.unwrap_or_default(),
+            ..ServerFacts::default()
+        };
+        (facts, VerifyReport::default())
+    } else {
+        check_all(
+            &api,
+            &mut verifier,
+            &mut sink,
+            recs,
+            Duration::from_secs(20),
+        )
+        .await;
+        let (online, online_total) = {
+            let ledger = ctx.ledger();
+            (ledger.violations().0.to_vec(), ledger.violations().1)
+        };
+        if let Some(sink) = sink.as_mut() {
+            sink.finish(&kills, cfg.verify.feed_baseline);
+        }
+        let facts = fetch_facts(&api, &verifier.rating_sample(), cfg.verify.feed_baseline).await?;
+        let verify = verifier.finish(&facts, (&online, online_total), created);
+        (facts, verify)
+    };
 
     sampler_stop.store(true, Relaxed);
     progress_stop.store(true, Relaxed);
     progress.abort();
     let samples = sampler.await.map_err(|e| format!("sampler: {e}"))?;
-    let server_stats = server_stats(samples, &facts.metrics);
+    let server_stats = server_stats(samples, &facts.metrics, &metrics_before);
+    let client = client.finish().await;
     if let Some(server) = server.as_mut() {
         match server.stop(Duration::from_secs(60)).await {
             Ok(true) => {}
@@ -500,6 +560,8 @@ pub async fn run(
             arch: std::env::consts::ARCH.to_owned(),
             cpus: std::thread::available_parallelism().map_or(1, std::num::NonZero::get),
         },
+        attach: cfg.attach.clone(),
+        client,
         sockets: SocketStats {
             peak_open: stats.open_peak.load(Relaxed),
             connects,
@@ -534,8 +596,9 @@ pub async fn run(
         }),
         slow: extras.slow,
         storm: extras.storm,
-        ok: verify.ok && extras.failures.is_empty(),
+        ok: (cfg.defer_verify || verify.ok) && extras.failures.is_empty(),
         failures: extras.failures,
+        verify_deferred: cfg.defer_verify,
         verify,
     };
     Ok(report)
@@ -544,17 +607,19 @@ pub async fn run(
 async fn run_idle(
     cfg: &RunCfg,
     ctx: &Arc<Ctx>,
-    pid: &AtomicU32,
+    api: &Api,
+    probe: &ServerProbe,
     t0: Instant,
     ramp_started: Instant,
 ) -> Extras {
     let n = cfg.idle_sockets;
-    let rss0 = proc::rss_kb(pid.load(Relaxed));
+    let rss_now = || async { probe.read(api.metrics().await.ok().as_ref()).await.rss_kb };
+    let rss0 = rss_now().await;
     let mut set = JoinSet::new();
     spawn_ramp(n, cfg.ramp_per_s, |i| {
         set.spawn(watcher::run(
             Arc::clone(ctx),
-            IDLE_BASE + i as u64,
+            cfg.user_offset + IDLE_BASE + i as u64,
             Mode::Idle,
         ));
     })
@@ -572,7 +637,7 @@ async fn run_idle(
         ),
     );
     sleep(cfg.duration).await;
-    let rss1 = proc::rss_kb(pid.load(Relaxed));
+    let rss1 = rss_now().await;
     let connected = ctx.stats.connects.load(Relaxed);
     let mut failures = Vec::new();
     if (connected as usize) < n {
@@ -617,7 +682,7 @@ async fn run_games(
     let mut players = JoinSet::new();
     let mut extras_set = JoinSet::new();
     spawn_ramp(cfg.games * 2, cfg.ramp_per_s, |i| {
-        let player = Player::new(Arc::clone(ctx), PLAYER_BASE + i as u64, i);
+        let player = Player::new(Arc::clone(ctx), cfg.user_offset + PLAYER_BASE + i as u64, i);
         players.spawn(player.run());
     })
     .await;
@@ -635,21 +700,21 @@ async fn run_games(
     for i in 0..storm_idle {
         extras_set.spawn(watcher::run(
             Arc::clone(ctx),
-            IDLE_BASE + i as u64,
+            cfg.user_offset + IDLE_BASE + i as u64,
             Mode::Idle,
         ));
     }
     for i in 0..watch {
         extras_set.spawn(watcher::run(
             Arc::clone(ctx),
-            WATCH_BASE + i as u64,
+            cfg.user_offset + WATCH_BASE + i as u64,
             Mode::Watch,
         ));
     }
     for i in 0..slow {
         extras_set.spawn(watcher::run(
             Arc::clone(ctx),
-            SLOW_BASE + i as u64,
+            cfg.user_offset + SLOW_BASE + i as u64,
             Mode::Slow,
         ));
     }

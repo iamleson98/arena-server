@@ -1,0 +1,72 @@
+# /etc/systemd/system/arena-test.service
+#
+# A CONTAINED copy of deploy/arena.service for a shared node (the owner's London VPS also runs
+# the live quiz in k3s). It is a test installation: its own user, directories and unit name,
+# port 8443 instead of 443, and hard resource ceilings so a stress test cannot take the node.
+# The caps approximate a small 2 vCPU / 4 GB server. Remove it with deploy/test-node/uninstall.sh.
+[Unit]
+Description=arena live chess game server (TEST on a shared node, resource capped)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=notify
+NotifyAccess=main
+TimeoutStartSec=300
+User=arena-test
+Group=arena-test
+ExecStart=/opt/arena-test/arena --config /etc/arena-test/arena.toml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=2
+KillSignal=SIGTERM
+TimeoutStopSec=45
+
+# ---- the cap that protects the neighbours (k3s, the live quiz) ----
+# 2 of the node's 4 vCPUs at most, and a lower scheduling weight than the default 100, so under
+# contention the quiz and k3s win.
+CPUQuota=200%
+CPUWeight=50
+Nice=10
+IOWeight=50
+# MemoryHigh throttles reclaim first; MemoryMax kills (and systemd restarts, recovery runs).
+MemoryHigh=2800M
+MemoryMax=3G
+MemorySwapMax=0
+TasksMax=4096
+LimitNOFILE=65536
+UMask=0077
+
+StateDirectory=arena-test
+StateDirectoryMode=0700
+ReadWritePaths=/var/lib/arena-test
+
+# Port 8443 needs no capability.
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProcSubset=pid
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+[Install]
+# Not enabled at boot on purpose: a test node service starts only when the owner starts it.
+WantedBy=

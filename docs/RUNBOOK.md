@@ -128,6 +128,8 @@ check for a stray process before blaming the file.
 | `arena_store_journal_age_ms` | over 250 (warn), over 2000 (page) | the writer is behind: new games, then new sockets, are shed |
 | `arena_store_down`, `arena_store_consecutive_failures` | any 1 / rising | the store is failing (section 7) |
 | `arena_store_commit_ms_bucket` | p99 over 10 ms at 20k moves/s (D-17) | writer or disk slow |
+| `arena_move_handle_us_bucket` | p99 over 10 ms (10000 us) | a shard is slow: the time from picking up a batch holding a move to enqueueing its frames (not the journal commit, not the socket read) |
+| `process_resident_memory_bytes`, `process_cpu_seconds_total` | memory growing without more sockets / CPU near the cores | Linux only, read from `/proc/self` |
 | `arena_store_quarantined_total`, `arena_store_quarantined_games_total` | any increase | an item that can never be stored; its game is missing from the archive (D-31); the log names the game id |
 | `arena_store_rating_failures_total` | any increase | an archived game whose rating update was refused |
 | `arena_rotation_pending_seconds` | over 40 | rotation stuck (two periods): the journal grows; the log says why |
@@ -277,7 +279,8 @@ writes a configuration of its own (`arena-bot gen-config`: self-signed certifica
 keyring, resume and API keys, empty data directory, loopback ports, admission limits and the
 lobby rate limit raised so the run measures the server, not the per-network abuse limits) and
 starts a **second** `arena` process on it. Stop the production server first when you soak on the
-VPS, or the two compete for CPU and memory.
+VPS, or the two compete for CPU and memory. To drive a server that is already running on another
+machine instead, see section 11.5 (`--attach`).
 
 ### 11.1 Commands
 
@@ -346,8 +349,12 @@ and the report shows the number).
 
 From `docs/ARCHITECTURE.md` section 1 and D-20: the goal number of games (5,000; 2,000 to 3,000 is
 an acceptable first release) held for 4 hours with the move round trip p99 under 50 ms (the
-report's `play.move_rtt`), `arena_store_journal_age_ms` p99 under 50 ms (`server.journal_age_max_ms`
-and `samples`), the server's own move handling p99 under 10 ms (`/metrics`), **no violation in any
+report's `play.move_rtt`; that number includes the network, so over a real link read the wire as
+`client.rtt.p50_ms` and the server as `server.move_handle_p99_ms`), `arena_store_journal_age_ms` p99
+under 50 ms (`server.journal_age_max_ms` and `samples`), the server's own move handling p99 under 10 ms
+(`server.move_handle_p99_ms`, from `arena_move_handle_us`: the shard's time from picking up a batch
+with the move to enqueueing its frames; the wait for the journal commit is `commit_p99_ms`, the
+socket read and the input queue wait are not included), **no violation in any
 check above**, `kill -9` S4 at the goal size resuming every game (check g, `crash.reconnect_ms`,
 `live_at_kill_outcomes`), and the graceful S4 reconnecting everyone. While it runs watch the table
 in section 5; the bot's own progress line every 10 s shows sockets, open games, moves and the
@@ -356,8 +363,10 @@ server's frames or the bot, never ignore it.
 
 Numbers: the report holds per scenario the sockets (peak, handshakes per second, connect latency),
 games, moves per second, the round-trip percentiles measured by the client, the server's RSS, CPU
-seconds and WAL size (read from `/proc`, Linux only), `journal_age`, and the commit latency (bucket
-upper bounds from `/metrics`). Record them in `docs/CAPACITY.md` with the box, the date and the
+seconds and WAL size (read from `/proc` of the child process, or, attached, from `/metrics` and an
+optional `--server-stats-cmd`, section 11.5), `journal_age`, the commit latency and the server's own
+move handling time (`server.move_handle_p50_ms`/`p99_ms`, bucket upper bounds from `/metrics`), and
+the bot host itself (`client`: CPU, event-loop lag, WebSocket ping round trip). Record them in `docs/CAPACITY.md` with the box, the date and the
 exact command only when a person ran them or the CI artifact (`stress-reports`) shows them;
 nothing edits that file automatically and no run proves a capacity by itself (D-20: advertised
 capacity is 60 % of the last step where every target held).
@@ -374,3 +383,132 @@ strings stripped, the build fails if one is left) are uploaded as the `stress-re
 the ledgers only when the job failed (`stress-ledgers`). `workflow_dispatch` takes the sizes and
 the loss window as inputs. The runner numbers are indicative only: a shared VM says little about
 the VPS.
+
+The job's release build is also uploaded, right after it is built and before any scenario, as the
+artifact `release-linux-x86_64` (14 days): `arena`, `arena-bot` and `SHA256SUMS`. Download it,
+`sha256sum -c SHA256SUMS`, `chmod +x arena arena-bot` (a zip does not keep the executable bit).
+`workflow_dispatch` with `scenarios: false` builds and uploads only (no scenario, no
+`stress-reports`) for a quick deploy build; it still waits for the `test` job to finish, but runs
+even when that failed, so read the `test` result before deploying such a build.
+
+### 11.5 Load test against a remote server
+
+`run games|slow|storm|idle` with `--attach` plays against a server that is already running (a VPS
+or a test node), over its real TLS listener. The bot never starts, stops or kills it. `crash` is
+local only (the bot would have to kill a process it does not own): for a node use
+`deploy/scripts/vps-crash-test.sh`, below.
+
+**Once, on the node and the bot host.** The bot signs its own tickets, so the node must trust a key
+of the bot's:
+
+```
+arena-bot gen-config --out ~/botcfg     # writes ticket-signing.key (0600) and keyring.toml; prints both paths
+# put the [[auth.keys]] block of keyring.toml into the node's /etc/arena/arena.toml next to the portal's key,
+# then `systemctl reload arena` (SIGHUP re-reads the keyring). Remove it again when the testing is over.
+scp node:/etc/arena/api.key ~/botcfg/node-api.key     # the REST key of the node
+ssh -N -L 19090:127.0.0.1:9090 USER@node &            # the admin listener is plain HTTP on loopback: tunnel it
+```
+
+The node's abuse limits are per network and one bot host is one network: raise `limits.per_ip_sockets`,
+`new_conn_per_s`, `new_conn_burst`, `handshakes_per_net`, `lobby.rate_per_min` and `api.rate_per_s` on a
+test node as the generated `arena.toml` does (`arena-bot gen-config` writes one to copy from), and keep
+`limits.max_sockets` above the run's sockets, or the run measures the limits and not the server. The
+bot refuses a node that does not answer `/readyz`, whose REST key is wrong or that has games live.
+
+**Commands** (`ulimit -n 65536` first; the bot needs one fd per socket):
+
+```
+BOT=./arena-bot
+ATTACH="--attach https://arena.example.org --admin-url http://127.0.0.1:19090 \
+  --api-key-file ~/botcfg/node-api.key --ticket-key-file ~/botcfg/ticket-signing.key --kid bot-1 \
+  --ca-cert /etc/ssl/certs/ca-certificates.crt"       # a public CA; or the node's own certificate PEM
+$BOT run games $ATTACH --games 600 --duration-s 240 --report s2.json --ledger s2.jsonl
+$BOT run slow  $ATTACH --games 200 --duration-s 150 --slow-fraction 0.05 --report s6.json
+$BOT run storm $ATTACH --games 300 --sockets 900 --storm-after-s 30 --report s7.json
+$BOT run idle  $ATTACH --sockets 3000 --duration-s 60 --report s1.json
+```
+
+`--attach https://HOST[:PORT]` (443 by default; HOST is checked against the certificate and may be an
+IPv4 address or a name, not an IPv6 address), `--admin-url http://HOST:PORT` (REST and `/metrics`),
+`--api-key-file`, `--ticket-key-file` and `--kid` are required; exactly one of `--ca-cert FILE` (one
+or more PEM certificates: the node's own, or a CA bundle) and `--insecure-skip-verify` (a self-signed
+**test** node only: the run prints a warning, the report says `NOT CHECKED`, and anyone on the path can
+read and change the traffic). `--server-bin` and `--work-dir` are refused. All other flags are the
+ones of section 11.1. The bot picks a user id offset that no earlier run used (`--user-offset N` to
+fix it), so a node that was played on before has no rating rows for the bot's users, and verifies
+only the games archived after the feed position it read at the start; the same node can be driven
+again and again without being emptied.
+
+**Server numbers without `/proc`.** The server exports `process_resident_memory_bytes`,
+`process_cpu_seconds_total` (Linux only, `USER_HZ` 100) and `arena_wal_bytes`; the report reads RSS,
+CPU seconds and WAL size from them. `--server-stats-cmd 'CMD'` (run through `sh -c` every 5 s, 20 s
+timeout) overrides them for an older server: it prints any of the `VmRSS:   N kB` line of
+`/proc/PID/status`, the one line of `/proc/PID/stat` and `wal_bytes N`, for example
+
+```
+--server-stats-cmd 'ssh USER@node "pid=\$(systemctl show -p MainPID --value arena); grep VmRSS /proc/\$pid/status; cat /proc/\$pid/stat; echo wal_bytes \$(sudo -n stat -c %s /var/lib/arena/arena.db-wal)"'
+```
+
+What neither provides is `n/a` in the report.
+
+**What is verified.** Checks a to h of section 11.2, in full, through the REST API and `/metrics`: the
+archive, the feed, the ratings, the games the server still holds and the metrics all come from the
+node, the ledger from the bot. Metrics counters are the node's totals since its start (a node that
+quarantined something in an earlier run fails check h until restarted); histograms (commit latency,
+move handling) are taken as the difference to the start of the run. The kill checks (b with a
+kill, g) need a stop the ledger knows: the crash scenario (local) or the script below.
+
+**S4 on a node: `deploy/scripts/vps-crash-test.sh`.** It runs `arena-bot run games --attach ...
+--defer-verify --ledger L` in the background, sends `systemctl kill -s SIGKILL arena` over ssh
+after `--crash-after-s` (`--graceful`: SIGTERM, the deploy), waits until `/readyz` answers again, lets
+the bot finish and runs `arena-bot verify --ledger L --kill-at-ms T` with the time it read just
+before the signal (the bot host's clock, like the ledger; the real kill is the ssh round trip later,
+which can only make the check more lenient). It **refuses to run without `--yes-this-is-a-test-node`**:
+
+```
+deploy/scripts/vps-crash-test.sh --yes-this-is-a-test-node --ssh USER@node --sudo \
+  --attach https://arena.example.org --admin-url http://127.0.0.1:19090 \
+  --api-key-file ~/botcfg/node-api.key --ticket-key-file ~/botcfg/ticket-signing.key --kid bot-1 \
+  --ca-cert /etc/ssl/certs/ca-certificates.crt --games 2000 --duration-s 600 --crash-after-s 240 \
+  --out-dir ~/s4-vps
+```
+
+It exits 0 only when the bot saw no scenario failure and `verify` found no violation; `run.json`,
+`verify.json`, `ledger.jsonl` and `bot.log` stay in `--out-dir`. By hand: `arena-bot run ...
+--defer-verify --ledger L`, stop the node yourself, note `date +%s%3N` just before, then `arena-bot
+verify --ledger L --admin-url ... --api-key-file ... --kill-at-ms T[:graceful]` (ack and result times
+in the ledger are put into server incarnations by that time).
+
+**Reading the report.** `attach` names the node and whether its certificate was checked. `client` is
+the bot host: `rtt` is a WebSocket ping to pong on one idle signed-in socket (the wire plus the
+server's read loop), `cpu_fraction` the bot's average CPU over all its cores, `loop_lag` how late a
+10 ms timer fired. **`bot_cpu_saturated: true`** (CPU above 85 % or lag p99 above 50 ms; the text
+report adds a WARNING line) means the bot, not the server, limited the run: discard its latencies and
+use a bigger or second bot host. `play.move_rtt` is what a player would see: the wire (`client.rtt`)
+plus the server (`server.move_handle_*`, the shard's own time, recv to enqueue) plus the bot; a
+`move_rtt` far above `client.rtt.p50_ms` + `move_handle_p99_ms` with a calm bot points at the server's
+socket or journal path. `verify_deferred: true` means the run only played: run `arena-bot verify`.
+Record a number in `docs/CAPACITY.md` only with its command, the node and the date, and only when
+`bot_cpu_saturated` is false.
+
+**Safety on a shared or production host.** The bot creates real users (`p<id>`), rated games, archive
+rows and ratings on the node, and a run (and especially the crash script) holds the node at the limits
+you set: **never run it against a node that serves customers without an agreed window, and prefer a
+copy with its own empty data directory.** Bound what it can take from neighbours with a drop-in before
+the run, and remove it after:
+
+```
+# /etc/systemd/system/arena.service.d/loadtest.conf
+[Service]
+CPUQuota=200%
+MemoryMax=2G
+```
+
+(`systemctl daemon-reload && systemctl restart arena`; that restart is itself an outage.) `--ca-cert` is
+the safe default; `--insecure-skip-verify` only for a self-signed node you control. The ticket key
+and the node's API key are secrets: the bot never logs them, keep `ticket-signing.key` at 0600 and
+delete the `[[auth.keys]]` entry from the node when the testing is over.
+
+Not covered: IPv6, an admin listener behind HTTPS (tunnel it), the S4 crash driven by the bot itself,
+and a node that other people are playing on (the bot refuses live games at the start and would count
+theirs as unknown).

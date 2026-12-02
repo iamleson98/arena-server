@@ -2,6 +2,7 @@
 //! listener.
 
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,9 +10,11 @@ use arena_server::auth::{TicketSigner, TicketSpec};
 use arena_server::conn::unix_ms;
 use futures_util::StreamExt;
 use rustls::client::Resumption;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::aws_lc_rs;
-use rustls::pki_types::{CertificateDer, ServerName};
-use rustls::{ClientConfig, RootCertStore};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::time::timeout;
@@ -34,19 +37,107 @@ const LOGIN_TIMEOUT: Duration = Duration::from_secs(8);
 #[derive(Clone)]
 pub struct Target {
     pub ws: SocketAddr,
+    /// The host name the certificate must match (SNI and the `Host` of the upgrade).
+    pub server_name: String,
     pub admin: SocketAddr,
     pub api_key: String,
     pub tls: TlsConnector,
     pub signer: Arc<TicketSigner>,
 }
 
-pub fn tls_connector(cert: &CertificateDer<'static>, resume: bool) -> Result<TlsConnector, String> {
-    let mut roots = RootCertStore::empty();
-    roots.add(cert.clone()).map_err(|e| e.to_string())?;
+fn client_config(roots: RootCertStore, resume: bool) -> Result<ClientConfig, String> {
     let mut config = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()
         .map_err(|e| e.to_string())?
         .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    if !resume {
+        config.resumption = Resumption::disabled();
+    }
+    Ok(config)
+}
+
+/// Trusts exactly `cert` (a server that presents it).
+pub fn tls_connector(cert: &CertificateDer<'static>, resume: bool) -> Result<TlsConnector, String> {
+    let mut roots = RootCertStore::empty();
+    roots.add(cert.clone()).map_err(|e| e.to_string())?;
+    Ok(TlsConnector::from(Arc::new(client_config(roots, resume)?)))
+}
+
+/// Trusts the certificates of a PEM file: the server's own certificate, or a CA bundle such as
+/// `/etc/ssl/certs/ca-certificates.crt` for a publicly issued one.
+pub fn tls_connector_ca_file(path: &Path, resume: bool) -> Result<TlsConnector, String> {
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .collect::<Result<_, _>>()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut roots = RootCertStore::empty();
+    let (added, _) = roots.add_parsable_certificates(certs);
+    if added == 0 {
+        return Err(format!("{}: no usable certificate", path.display()));
+    }
+    Ok(TlsConnector::from(Arc::new(client_config(roots, resume)?)))
+}
+
+/// Accepts any certificate. For a self-signed test node only: the connection is encrypted but
+/// not authenticated, so anyone on the path can read and change it.
+#[derive(Debug)]
+struct AcceptAnyCertificate(Arc<rustls::crypto::CryptoProvider>);
+
+impl ServerCertVerifier for AcceptAnyCertificate {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// A connector that does not check the server's certificate (`--insecure-skip-verify`).
+pub fn tls_connector_insecure(resume: bool) -> Result<TlsConnector, String> {
+    let provider = Arc::new(aws_lc_rs::default_provider());
+    let mut config = ClientConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAnyCertificate(provider)))
         .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     if !resume {
@@ -83,12 +174,12 @@ pub async fn open(target: &Target, rcvbuf: Option<u32>) -> Result<Ws, String> {
         let tls = target
             .tls
             .connect(
-                ServerName::try_from("localhost").map_err(|e| e.to_string())?,
+                ServerName::try_from(target.server_name.clone()).map_err(|e| e.to_string())?,
                 tcp,
             )
             .await
             .map_err(|e| e.to_string())?;
-        let request = format!("wss://localhost:{}/ws", target.ws.port())
+        let request = format!("wss://{}:{}/ws", target.server_name, target.ws.port())
             .into_client_request()
             .map_err(|e| e.to_string())?;
         let config = WebSocketConfig::default()

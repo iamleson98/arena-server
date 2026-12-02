@@ -177,6 +177,12 @@ impl Metrics {
 
     /// An upper-bound estimate of quantile `q` from a cumulative `_bucket` histogram.
     pub fn quantile(&self, name: &str, q: f64) -> Option<f64> {
+        self.quantile_since(name, q, &Metrics::default())
+    }
+
+    /// [`Metrics::quantile`] of what was counted after `before` was taken: a server that was
+    /// already running (and had counted earlier runs) is judged on this run alone.
+    pub fn quantile_since(&self, name: &str, q: f64, before: &Metrics) -> Option<f64> {
         let mut buckets: Vec<(f64, f64)> = self
             .0
             .iter()
@@ -188,7 +194,7 @@ impl Metrics {
                 } else {
                     le.parse().ok()?
                 };
-                Some((bound, *value))
+                Some((bound, (*value - before.get(key).unwrap_or(0.0)).max(0.0)))
             })
             .collect();
         buckets.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -219,6 +225,19 @@ mod tests {
         assert_eq!(m.quantile("arena_h", 0.5), Some(1.0));
         assert_eq!(m.quantile("arena_h", 0.9), Some(10.0));
         assert_eq!(m.quantile("arena_h", 0.99), Some(f64::INFINITY));
+    }
+
+    #[test]
+    fn a_quantile_since_a_snapshot_counts_only_what_came_after() {
+        let before = Metrics::parse(
+            "arena_h_bucket{le=\"1\"} 100\narena_h_bucket{le=\"10\"} 100\narena_h_bucket{le=\"+Inf\"} 100\n",
+        );
+        let after = Metrics::parse(
+            "arena_h_bucket{le=\"1\"} 100\narena_h_bucket{le=\"10\"} 110\narena_h_bucket{le=\"+Inf\"} 110\n",
+        );
+        assert_eq!(after.quantile("arena_h", 0.5), Some(1.0));
+        assert_eq!(after.quantile_since("arena_h", 0.5, &before), Some(10.0));
+        assert_eq!(after.quantile_since("arena_h", 0.5, &after), None);
     }
 
     #[test]

@@ -236,6 +236,23 @@ impl GameRec {
     }
 }
 
+/// Tags every ack and result of `recs` with the server incarnation it was read in, from the
+/// time alone: the number of `kills` (in time order) at or before the moment it was read. A run
+/// that did not stop the server itself (`--defer-verify` with a stop from outside) records
+/// everything as incarnation 0; this gives the verifier what the crash scenario knows by
+/// construction.
+pub fn assign_epochs(recs: &mut [GameRec], kills: &[Kill]) {
+    let epoch_at = |ms: u64| kills.iter().filter(|kill| kill.ms <= ms).count() as u32;
+    for rec in recs {
+        for ack in &mut rec.acks {
+            ack.epoch = epoch_at(ack.first_ms);
+        }
+        if let Some(end) = rec.end.as_mut() {
+            end.epoch = epoch_at(end.recv_ms);
+        }
+    }
+}
+
 /// Where and when a frame was read.
 #[derive(Clone, Copy, Debug)]
 pub struct Rx {
@@ -632,4 +649,50 @@ pub fn count_by_status(recs: &[GameRec]) -> HashMap<String, u64> {
         *counts.entry(st.to_owned()).or_insert(0) += 1;
     }
     counts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn epochs_follow_the_kills_by_time() {
+        let ack = |first_ms| Ack {
+            epoch: 0,
+            ply: 0,
+            uci: "e2e4".to_owned(),
+            v: 1,
+            first_ms,
+            clk: None,
+        };
+        let mut rec = GameRec::new("g", 0);
+        rec.acks = vec![ack(999), ack(1_000), ack(2_500)];
+        rec.end = Some(EndRec {
+            st: "resign".to_owned(),
+            res: "1-0".to_owned(),
+            v: 2,
+            epoch: 0,
+            recv_ms: 3_000,
+            plies: 1,
+            moves: "e2e4".to_owned(),
+            via_full: false,
+        });
+        let kills = [
+            Kill {
+                ms: 1_000,
+                graceful: false,
+            },
+            Kill {
+                ms: 2_000,
+                graceful: true,
+            },
+        ];
+        let mut recs = [rec];
+        assign_epochs(&mut recs, &kills);
+        let epochs: Vec<u32> = recs[0].acks.iter().map(|a| a.epoch).collect();
+        assert_eq!(epochs, [0, 1, 2]);
+        assert_eq!(recs[0].end.as_ref().unwrap().epoch, 2);
+        assign_epochs(&mut recs, &[]);
+        assert!(recs[0].acks.iter().all(|a| a.epoch == 0));
+    }
 }

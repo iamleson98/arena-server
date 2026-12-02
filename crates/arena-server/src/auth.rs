@@ -1006,6 +1006,9 @@ pub fn random_jti() -> String {
     hex_encode(&bytes)
 }
 
+/// Bytes of an Ed25519 secret key as PASETO v4 keeps it: the seed, then the public key.
+pub const SECRET_KEY_BYTES: usize = 64;
+
 /// Signs tickets with an Ed25519 secret key under `kid`.
 pub struct TicketSigner {
     kid: String,
@@ -1037,6 +1040,51 @@ impl TicketSigner {
             },
             public,
         ))
+    }
+
+    /// A signer from the 64 bytes of secret key material (the 32-byte seed followed by the
+    /// 32-byte public key) that [`TicketSigner::secret_hex`] exports.
+    pub fn from_secret(kid: &str, secret: &[u8]) -> Result<Self, AuthError> {
+        if secret.len() != SECRET_KEY_BYTES {
+            return Err(AuthError::Invalid(format!(
+                "the ticket signing key must be {SECRET_KEY_BYTES} bytes ({} hex characters)",
+                SECRET_KEY_BYTES * 2
+            )));
+        }
+        if secret[..32].iter().all(|b| *b == 0) {
+            return Err(AuthError::Invalid(
+                "the ticket signing key is not a valid Ed25519 key".to_owned(),
+            ));
+        }
+        let secret = AsymmetricSecretKey::<V4>::from(secret).map_err(|_| {
+            AuthError::Invalid("the ticket signing key is not a valid Ed25519 key".to_owned())
+        })?;
+        Ok(Self {
+            kid: kid.to_owned(),
+            secret,
+        })
+    }
+
+    /// Reads the secret key from a file holding its hex form (what `arena-bot gen-config`
+    /// writes). Errors never carry the key.
+    pub fn from_secret_file(kid: &str, path: &Path) -> Result<Self, AuthError> {
+        let text = std::fs::read_to_string(path).map_err(|source| AuthError::Read {
+            path: path.display().to_string(),
+            source,
+        })?;
+        let raw = hex_decode(&text.trim().to_ascii_lowercase()).ok_or_else(|| {
+            AuthError::Invalid(format!(
+                "{} must contain hex characters only",
+                path.display()
+            ))
+        })?;
+        Self::from_secret(kid, &raw)
+    }
+
+    /// The secret key material as hex, for writing to a key file with mode 0600. It is the
+    /// signing secret: never log or print it.
+    pub fn secret_hex(&self) -> String {
+        hex_encode(self.secret.as_bytes())
     }
 
     /// The `kid` this signer writes into the footer.
@@ -1105,6 +1153,52 @@ mod tests {
 
     fn rig() -> Rig {
         rig_with(&cfg(), BOOT)
+    }
+
+    #[test]
+    fn a_signer_rebuilt_from_its_secret_signs_tickets_the_keyring_accepts() {
+        let (signer, public) = TicketSigner::generate("k1").unwrap();
+        let hex = signer.secret_hex();
+        assert_eq!(hex.len(), SECRET_KEY_BYTES * 2);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("ticket-signing.key");
+        std::fs::write(&file, format!("{hex}\n")).unwrap();
+        let rebuilt = TicketSigner::from_secret_file("k1", &file).unwrap();
+        assert_eq!(rebuilt.kid(), "k1");
+        let mut ring = Keyring::new();
+        ring.insert("k1", &public).unwrap();
+        let auth = Auth::new(
+            ring,
+            ResumeKeys::new(vec![7; 32], None).unwrap(),
+            BOOT,
+            &cfg(),
+        );
+        let id = auth
+            .verify_ticket(
+                &rebuilt.sign(&TicketSpec::new(77, "rebuilt", NOW)),
+                NOW + 1_000,
+            )
+            .unwrap();
+        assert_eq!(id.user, 77);
+        assert_eq!(rebuilt.secret_hex(), hex);
+    }
+
+    #[test]
+    fn a_bad_secret_is_refused_without_echoing_it() {
+        for bad in [&[1u8; 63][..], &[0u8; 64][..], &[][..]] {
+            let error = TicketSigner::from_secret("k1", bad)
+                .unwrap_err()
+                .to_string();
+            assert!(!error.contains("0101"), "{error}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("k");
+        std::fs::write(&file, "zzzz-private").unwrap();
+        let error = TicketSigner::from_secret_file("k1", &file)
+            .unwrap_err()
+            .to_string();
+        assert!(!error.contains("zzzz"), "{error}");
+        assert!(TicketSigner::from_secret_file("k1", &dir.path().join("none")).is_err());
     }
 
     #[test]
