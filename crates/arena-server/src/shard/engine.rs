@@ -24,12 +24,16 @@
 //! # Allocation on the move path
 //!
 //! Per accepted move the core allocates: the `Vec<Event>` and the SAN `String` inside
-//! [`Game::apply`] (rules layer), one amortised `clk_cs`/heap push, and a share of a 16 KiB
-//! frame block (`BytesMut` reserve; `split().freeze()` shares it between every recipient).
-//! The core itself formats nothing (numbers are written by hand into the frame buffer) and
-//! reuses `Effects` when the caller passes the same value to [`ShardCore::step_into`]. A
-//! counting allocator needs `unsafe`, which the workspace forbids, so no allocation count is
-//! measured; the micro-benchmark `tests/bench_move.rs` measures time per move instead.
+//! [`Game::apply`] (rules layer), one amortised `clk_cs`/heap push, and **one exact-size
+//! `Bytes` per frame**. Frames are encoded into a reused scratch `BytesMut` and copied out with
+//! `Bytes::copy_from_slice`; every recipient then shares that allocation through its refcount.
+//! (Freezing a split-off part of one big reserved block would share the block instead, and a
+//! slow socket holding about 128 queued frames would pin 128 whole blocks: 2 MiB.) The core
+//! formats nothing (numbers are written by hand into the scratch buffer) and reuses `Effects`
+//! when the caller passes the same value to [`ShardCore::step_into`]. A counting allocator
+//! needs `unsafe`, which the workspace forbids, so no allocation count is measured; the
+//! micro-benchmark `tests/bench_move.rs` measures time per move instead, and a test checks
+//! that a frame pins exactly its own bytes.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
@@ -42,7 +46,7 @@ use arena_core::game::{
     self, Cmd, Color, Event, Game, GameError, GameResult, MoveError, Reason, Status as GStatus,
 };
 use arena_core::ids::GameId;
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use slab::Slab;
 
 use super::types::{
@@ -62,10 +66,9 @@ const T_COUNT: usize = 6;
 /// An unarmed timer.
 const NONE: u64 = u64::MAX;
 
-/// A frame block is reserved this large when the buffer runs low, so one allocation serves
-/// many frames. A queued frame keeps its block alive (bounded by the per-socket queue).
-const FRAME_BLOCK: usize = 16 * 1024;
-const FRAME_LOW_WATER: usize = 1024;
+/// A scratch buffer that grew past this (a `full` of a long game is up to about 90 KB) is
+/// released after the frame, so no shard keeps 128 KiB for the rare big frame.
+const SCRATCH_KEEP: usize = 16 * 1024;
 
 fn ci(color: Color) -> usize {
     match color {
@@ -168,13 +171,6 @@ struct Out<'a> {
 }
 
 impl Out<'_> {
-    /// Call before writing a frame into `buf`.
-    fn begin(&mut self) {
-        if self.buf.capacity() < FRAME_LOW_WATER {
-            self.buf.reserve(FRAME_BLOCK);
-        }
-    }
-
     fn wall(&self, cs: u64) -> u64 {
         self.cfg.wall_base_ms.saturating_add(cs.saturating_mul(10))
     }
@@ -191,7 +187,12 @@ impl Out<'_> {
             self.buf.clear();
             return;
         }
-        let bytes = self.buf.split().freeze();
+        // One exact allocation for the frame, shared by its recipients; the scratch is reused.
+        let bytes = Bytes::copy_from_slice(&self.buf[..]);
+        self.buf.clear();
+        if self.buf.capacity() > SCRATCH_KEEP {
+            *self.buf = BytesMut::new();
+        }
         self.fx.frames.push(Frame {
             to: Recipients {
                 start: to_key(start),
@@ -216,7 +217,6 @@ impl Out<'_> {
     }
 
     fn err(&mut self, conn: ConnRef, gid: Option<&[u8; 8]>, code: ErrCode) {
-        self.begin();
         wire::write_err(self.buf, gid, code);
         self.send_conn(conn, None);
         self.fx.metrics.err_frames += 1;
@@ -329,7 +329,6 @@ impl GameEntry {
         if self.finished || !self.has_audience() {
             return;
         }
-        out.begin();
         wire::write_presence(
             out.buf,
             &self.gid,
@@ -355,7 +354,6 @@ impl GameEntry {
             online: self.players[i].conn.is_some(),
         };
         let spectators = self.spectators.as_ref().map_or(0, |s| s.conns.len());
-        out.begin();
         wire::write_full(
             out.buf,
             &FullView {
@@ -455,7 +453,6 @@ impl GameEntry {
             }
         }
         if self.has_audience() {
-            out.begin();
             wire::write_clock(
                 out.buf,
                 &self.gid,
@@ -509,7 +506,6 @@ impl GameEntry {
                     out.fx.metrics.moves += 1;
                     self.last_move_v = v;
                     if self.has_audience() {
-                        out.begin();
                         wire::write_move(
                             out.buf,
                             &self.gid,
@@ -530,7 +526,6 @@ impl GameEntry {
                     };
                     offerer = offer;
                     if self.has_audience() {
-                        out.begin();
                         wire::write_offer(out.buf, &self.gid, v, by, on);
                         out.send_audience(self, None);
                     }
@@ -579,7 +574,6 @@ impl GameEntry {
         // Players never see a result the journal could still lose.
         self.end_gate = Some(mark);
         if self.has_audience() {
-            out.begin();
             wire::write_end(
                 out.buf,
                 &self.gid,
@@ -772,6 +766,9 @@ pub struct ShardCore {
     snap_wrapped: bool,
     snap_mark: u64,
     snap_failed: Option<u64>,
+    /// `Input::Recover`s announced by `Input::ExpectRecoveries` that have no outcome yet. While
+    /// it is above zero a snapshot pass is deferred.
+    recoveries_pending: u32,
     /// `Flag` claims wait for the next `Tick`, after every queued move was stepped.
     flag_claims: Vec<(ConnRef, GameHandle)>,
     last_now: u64,
@@ -797,6 +794,7 @@ impl ShardCore {
             snap_wrapped: false,
             snap_mark: 0,
             snap_failed: None,
+            recoveries_pending: 0,
             flag_claims: Vec::new(),
             last_now: 0,
             cur: None,
@@ -828,6 +826,12 @@ impl ShardCore {
 
     pub fn is_draining(&self) -> bool {
         self.draining
+    }
+
+    /// Recoveries announced and not yet answered ([`Input::ExpectRecoveries`]). The store driver
+    /// starts no rotation pass while this is above zero (the core defers it anyway).
+    pub fn recoveries_pending(&self) -> u32 {
+        self.recoveries_pending
     }
 
     /// Entries of the deadline heap including stale ones (for the compaction test).
@@ -891,17 +895,27 @@ impl ShardCore {
                 user,
             } => self.subscribe(now, conn, game_id, user, fx),
             Input::Unsubscribe { conn, game } => self.unsubscribe(now, conn, game, fx),
+            Input::UnsubscribeId { conn, game_id } => {
+                if let Some(game) = self.handle_of(game_id) {
+                    self.unsubscribe(now, conn, game, fx);
+                }
+            }
             Input::Resync { conn, game, v } => self.resync(now, conn, game, v, fx),
             Input::ConnGone { conn } => self.conn_gone(now, conn, fx),
             Input::ConnBack { conn } => self.conn_back(now, conn, fx),
             Input::Tick => self.expire(now, fx),
             Input::Recover(r) => self.recover(now, *r, fx),
+            Input::ExpectRecoveries { count } => {
+                self.recoveries_pending = self.recoveries_pending.saturating_add(count);
+            }
             Input::Drain { after_ms } => self.drain(after_ms, fx),
             Input::Shutdown => {
                 if !self.draining {
                     self.drain(0, fx);
                 }
-                self.snapshot(u32::MAX, true, fx);
+                // Not deferred by pending recoveries: this is the last chance to journal every
+                // live game, and an unrecovered one is still in the tables read at start.
+                self.snapshot_pass(u32::MAX, true, fx);
                 fx.shutdown = true;
             }
             Input::Snapshot { limit, begin } => self.snapshot(limit, begin, fx),
@@ -1185,7 +1199,6 @@ impl ShardCore {
             let mark = out.journal(JournalRec::Create(header));
             for i in 0..2 {
                 if let Some(conn) = e.players[i].conn {
-                    out.begin();
                     wire::write_start(out.buf, &e.gid, color_at(i));
                     out.send_conn(conn, Some(mark));
                 }
@@ -1209,10 +1222,21 @@ impl ShardCore {
         self.compact_heap(fx);
     }
 
+    /// Rebuilds one live game from the journal. Every outcome (rebuilt, refused, failed) counts
+    /// the recovery as answered. A rebuilt game that is still running journals a `Snapshot` of
+    /// itself at once: its only durable copy was in the tables read at start, and the next
+    /// rotation drops the older one. A game that cannot be rebuilt is ended as aborted
+    /// ([`ShardCore::abort_unrecovered`]) so it is archived instead of vanishing.
     fn recover(&mut self, now: u64, r: RecoverIn, fx: &mut Effects) {
         let id = r.snapshot.header.game_id;
+        self.recoveries_pending = self.recoveries_pending.saturating_sub(1);
         if let Some(why) = self.refuse_new(id) {
             fx.notices.push(Notice::RecoverRefused { game_id: id, why });
+            // A full shard cannot host the game: archive it. A draining shard leaves it in the
+            // journal for the next start, and a duplicate is a game that is alive.
+            if why == Refusal::Capacity {
+                self.abort_unrecovered(now, &r, fx);
+            }
             return;
         }
         let rec = match codec::recover(&r.snapshot, &r.tail) {
@@ -1220,12 +1244,30 @@ impl ShardCore {
             Err(error) => {
                 fx.notices
                     .push(Notice::RecoverFailed { game_id: id, error });
+                self.abort_unrecovered(now, &r, fx);
                 return;
             }
         };
         let over = rec.game.is_over();
         let ply = rec.game.ply();
         let config = *rec.clock.config();
+        // `codec::recover` builds the moves and the clock log together, so the capture cannot
+        // disagree; a failure is still a failed recovery, never a game without a durable copy.
+        let snapshot = if over {
+            None
+        } else {
+            match SnapshotRec::capture(&rec.header, &rec.game, &rec.clk_cs, &rec.clock) {
+                Ok(snapshot) => Some(snapshot),
+                Err(_) => {
+                    fx.notices.push(Notice::RecoverFailed {
+                        game_id: id,
+                        error: codec::RecoverError::LengthMismatch,
+                    });
+                    self.abort_unrecovered(now, &r, fx);
+                    return;
+                }
+            }
+        };
         let Some(mut e) = Self::entry(
             rec.header,
             rec.game,
@@ -1251,7 +1293,7 @@ impl ShardCore {
         e.last_move_v = e.game.v();
         let (key, handle) = self.insert(e);
         self.cur = Some(key);
-        if over {
+        {
             let Self {
                 games,
                 buf,
@@ -1261,24 +1303,28 @@ impl ShardCore {
             } = self;
             let e = &mut games[key as usize];
             let mut out = Out { buf, fx, seq, cfg };
-            e.v_extra = 1;
-            let v = e.v();
-            let status = e.game.status();
-            let reason = match status {
-                GStatus::Ended(reason) => reason,
-                GStatus::Started => Reason::Aborted,
-            };
-            let result = e.game.result();
-            e.finish(
-                &mut out,
-                now,
-                now,
-                v,
-                reason.as_str(),
-                result,
-                status.into(),
-                result.into(),
-            );
+            if let Some(snapshot) = snapshot {
+                out.journal(JournalRec::Snapshot(snapshot));
+            } else {
+                e.v_extra = 1;
+                let v = e.v();
+                let status = e.game.status();
+                let reason = match status {
+                    GStatus::Ended(reason) => reason,
+                    GStatus::Started => Reason::Aborted,
+                };
+                let result = e.game.result();
+                e.finish(
+                    &mut out,
+                    now,
+                    now,
+                    v,
+                    reason.as_str(),
+                    result,
+                    status.into(),
+                    result.into(),
+                );
+            }
         }
         fx.notices.push(Notice::Recovered {
             game_id: id,
@@ -1287,6 +1333,39 @@ impl ShardCore {
         fx.metrics.games_recovered += 1;
         self.rearm(key);
         self.compact_heap(fx);
+    }
+
+    /// Ends a game that cannot be hosted as aborted and unrated: an `End` record (so the next
+    /// start does not try again) and an [`Ended`] (so the archive has the game and the players
+    /// can find it). The moves are archived when they replay.
+    fn abort_unrecovered(&mut self, now: u64, r: &RecoverIn, fx: &mut Effects) {
+        let header = r.snapshot.header.clone();
+        let (moves, clk_cs) = codec::recover(&r.snapshot, &r.tail)
+            .map(|rec| (rec.game.moves().to_vec(), rec.clk_cs))
+            .unwrap_or_default();
+        tracing::error!(
+            game = header.game_id,
+            "a live game could not be recovered; archived as aborted"
+        );
+        let Self { buf, seq, cfg, .. } = self;
+        let mut out = Out { buf, fx, seq, cfg };
+        let end_ms = out.wall(now);
+        out.journal(JournalRec::End(EndRec {
+            game_id: header.game_id,
+            status: codec::Status::Aborted,
+            outcome: codec::Outcome::None,
+            end_ms,
+        }));
+        out.fx.ended.push(Ended {
+            header,
+            status: codec::Status::Aborted,
+            outcome: codec::Outcome::None,
+            end_ms,
+            moves,
+            clk_cs,
+            rating_hints: [r.white.rating, r.black.rating],
+        });
+        out.fx.metrics.games_recover_aborted += 1;
     }
 
     // ---- commands --------------------------------------------------------------------
@@ -1601,7 +1680,6 @@ impl ShardCore {
             ..
         } = self;
         let mut out = Out { buf, fx, seq, cfg };
-        out.begin();
         wire::write_reconnect(out.buf, after_ms);
         let start = out.fx.conns.len();
         let mut seen = HashSet::new();
@@ -1617,11 +1695,27 @@ impl ShardCore {
         out.finish_frame(start, None);
     }
 
-    /// One step of a snapshot pass (journal rotation). `begin` starts a new pass at slot 0;
-    /// otherwise the pass continues. Reports [`SnapshotProgress`]: a capture failure fails the
-    /// pass (no wrap, `failed` names the game) and the pass stays failed until the next
-    /// `begin`.
+    /// One step of a snapshot pass (journal rotation), unless recoveries are pending: then the
+    /// step does nothing and reports `deferred`, so a pass cannot wrap (and the old journal
+    /// table be dropped) while a game that was announced is not yet journaled.
     fn snapshot(&mut self, limit: u32, begin: bool, fx: &mut Effects) {
+        if self.recoveries_pending > 0 {
+            fx.snapshot = Some(SnapshotProgress {
+                pass: self.snap_pass,
+                wrapped: false,
+                seq_mark: self.seq,
+                failed: None,
+                deferred: true,
+            });
+            return;
+        }
+        self.snapshot_pass(limit, begin, fx);
+    }
+
+    /// The pass itself. `begin` starts a new pass at slot 0; otherwise the pass continues.
+    /// Reports [`SnapshotProgress`]: a capture failure fails the pass (no wrap, `failed` names
+    /// the game) and the pass stays failed until the next `begin`.
+    fn snapshot_pass(&mut self, limit: u32, begin: bool, fx: &mut Effects) {
         if begin {
             self.snap_pass += 1;
             self.snap_cursor = 0;
@@ -1662,6 +1756,7 @@ impl ShardCore {
                 self.seq
             },
             failed: self.snap_failed,
+            deferred: false,
         });
     }
 

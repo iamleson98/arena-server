@@ -37,6 +37,14 @@ impl TokenBucket {
             .min(self.capacity);
     }
 
+    /// Changes the rate and burst of a live bucket (the boot-time storm window ends). Tokens
+    /// above the new capacity are lost; the bucket is not refilled.
+    pub fn retune(&mut self, rate_per_s: u32, burst: u32) {
+        self.capacity = u64::from(burst.max(1)) * MILLI;
+        self.rate_per_s = u64::from(rate_per_s.max(1));
+        self.tokens = self.tokens.min(self.capacity);
+    }
+
     /// Takes one token if there is one.
     pub fn allow(&mut self, now_ms: u64) -> bool {
         self.refill(now_ms);
@@ -105,6 +113,22 @@ mod tests {
         assert!(b.allow(0));
         assert!(!b.is_idle(0));
         assert!(b.is_idle(50));
+    }
+
+    #[test]
+    fn retune_changes_rate_and_capacity_without_refilling() {
+        let mut b = TokenBucket::new(5, 10, 0);
+        b.retune(1, 2);
+        assert!(
+            b.allow(0) && b.allow(0),
+            "tokens above the new capacity are dropped"
+        );
+        assert!(!b.allow(0));
+        assert!(!b.allow(999));
+        assert!(b.allow(1_000), "the new rate applies");
+        // Growing the capacity does not hand out tokens that were not earned.
+        b.retune(1, 100);
+        assert!(!b.allow(1_000));
     }
 
     #[test]

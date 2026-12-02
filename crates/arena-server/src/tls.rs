@@ -88,16 +88,35 @@ impl TlsState {
         Ok(Self::new(from_files(cert, key, session_tickets)?))
     }
 
+    /// Reads and validates the files without using them: the first half of a reload, so a
+    /// caller can validate everything it reloads before it swaps any of it ([`TlsState::install`]).
+    pub fn prepare(
+        cert: &Path,
+        key: &Path,
+        session_tickets: bool,
+    ) -> Result<ServerConfig, TlsError> {
+        from_files(cert, key, session_tickets)
+    }
+
+    /// New connections use `config` from now on; established ones keep theirs. Cannot fail.
+    pub fn install(&self, config: ServerConfig) {
+        self.config.store(Arc::new(config));
+    }
+
     /// Re-reads the files. On error the old configuration stays.
     pub fn reload(&self, cert: &Path, key: &Path, session_tickets: bool) -> Result<(), TlsError> {
-        self.config
-            .store(Arc::new(from_files(cert, key, session_tickets)?));
+        self.install(Self::prepare(cert, key, session_tickets)?);
         Ok(())
+    }
+
+    /// The configuration new connections get.
+    pub fn config(&self) -> Arc<ServerConfig> {
+        self.config.load_full()
     }
 
     /// An acceptor for the current configuration.
     pub fn acceptor(&self) -> TlsAcceptor {
-        TlsAcceptor::from(self.config.load_full())
+        TlsAcceptor::from(self.config())
     }
 }
 

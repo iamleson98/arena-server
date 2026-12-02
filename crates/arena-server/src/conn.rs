@@ -2,7 +2,9 @@
 //!
 //! Lifecycle: upgrade done -> **first frame is auth** (within the first-frame timeout) -> `hello`
 //! -> loop { inbound frame | queued server frame | close request } -> close frame -> `ConnGone`
-//! to every shard the socket spoke to, after its last message.
+//! to every shard the socket spoke to or was bound to a game on, after its last message. The
+//! cleanup is a drop guard ([`Cleanup`]): a panic or a cancelled task still removes the socket
+//! from the registry and tells the shards.
 //!
 //! The seat of a player is derived only from the verified ticket (or resume token): a client
 //! field naming a user is never read. Frames from the shards arrive through the socket's bounded
@@ -16,15 +18,16 @@ use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket};
 use bytes::{Bytes, BytesMut};
 use serde::Deserialize;
 use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::time::{timeout, timeout_at};
 
 use crate::admission::{Admission, Admitted, Refusal};
-use crate::auth::{Auth, Reject, Session};
+use crate::auth::{Auth, Reject, RevocationsFull, Session};
 use crate::bucket::TokenBucket;
 use crate::close::CloseReason;
 use crate::config::Limits;
 use crate::metrics::{self, Metrics};
-use crate::registry::{ConnShared, Registration, Registry};
+use crate::registry::{ConnShared, Registration, Registry, ShardSet};
 use crate::shard::{ConnRef, GameHandle, Input, MoveIn, MoveSpec, mono_now_cs, shard_of};
 use crate::wire::{self, ClientFrame, ErrCode, HelloView, parse_client};
 
@@ -32,12 +35,36 @@ use crate::wire::{self, ClientFrame, ErrCode, HelloView, parse_client};
 const CLOSE_WAIT: Duration = Duration::from_secs(1);
 /// An unanswered RTT probe is replaced after this long.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Games one socket may be subscribed to at once (as a player or a spectator). Each is a slot in
+/// that game's spectator list, so the cap bounds what one socket can take from the game shards;
+/// a seventeenth `sub` is answered `err capacity`.
+pub const MAX_SUBS: usize = 16;
 
 /// Wall clock in Unix milliseconds. Used for tickets and `ts` fields, never for game clocks.
 pub fn unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Does a user hold a live game? While the server sheds load (writer lag) it admits only sockets
+/// of users for whom this is true: a player must be able to come back to the game the others
+/// are waiting on, a newcomer can retry. The lobby of slice 7 implements it over its own index
+/// of live games; it is called once per authenticated socket while shedding, never otherwise,
+/// and must not block.
+pub trait LiveGames: Send + Sync + 'static {
+    fn has_live_game(&self, user: u64) -> bool;
+}
+
+/// The default [`LiveGames`] until a lobby exists: nobody has a live game, so shedding admits
+/// no one (the behaviour before the lookup existed).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoLiveGames;
+
+impl LiveGames for NoLiveGames {
+    fn has_live_game(&self, _user: u64) -> bool {
+        false
+    }
 }
 
 /// Everything a socket task needs; shared by all of them.
@@ -49,6 +76,28 @@ pub struct ConnCtx {
     pub shards: Arc<[mpsc::Sender<Input>]>,
     pub metrics: Arc<Metrics>,
     pub admission: Arc<Admission>,
+    pub live: Arc<dyn LiveGames>,
+}
+
+impl ConnCtx {
+    /// Bans `user` until `until_ms` (Unix milliseconds, `u64::MAX` for good): tickets and resume
+    /// tokens of the user are refused from now on (4403) and every socket they hold is closed
+    /// with 4403. An `until_ms` in the past lifts the ban. Returns how many sockets were told to
+    /// close. This is what the admin route of slice 7 calls.
+    pub fn revoke_user(&self, user: u64, until_ms: u64) -> Result<usize, RevocationsFull> {
+        let now = unix_ms();
+        self.auth.revocations().revoke(user, until_ms, now)?;
+        Ok(if until_ms > now {
+            self.registry.close_user(user, CloseReason::Revoked)
+        } else {
+            0
+        })
+    }
+
+    /// Lifts the ban of `user`; whether there was one.
+    pub fn clear_revocation(&self, user: u64) -> bool {
+        self.auth.revocations().clear(user)
+    }
 }
 
 /// A connection's slot in the admission counts, plus the handshake gauge.
@@ -111,30 +160,6 @@ pub fn parse_auth_frame(text: &str) -> Option<AuthFrame<'_>> {
     }
 }
 
-/// The set of shards a socket has sent to, so `ConnGone` reaches exactly those.
-#[derive(Default)]
-struct ShardSet {
-    words: Vec<u64>,
-}
-
-impl ShardSet {
-    fn insert(&mut self, shard: usize) {
-        let word = shard / 64;
-        if self.words.len() <= word {
-            self.words.resize(word + 1, 0);
-        }
-        self.words[word] |= 1 << (shard % 64);
-    }
-
-    fn iter(&self) -> impl Iterator<Item = usize> + '_ {
-        self.words.iter().enumerate().flat_map(|(w, &bits)| {
-            (0..64)
-                .filter(move |b| bits & (1 << b) != 0)
-                .map(move |b| w * 64 + b)
-        })
-    }
-}
-
 /// What a parsed client frame asks of the connection layer.
 #[derive(Debug)]
 enum Routed {
@@ -143,6 +168,8 @@ enum Routed {
     Heartbeat,
     /// A game command for a game this socket holds no handle to: `err gone` for that game id.
     Gone([u8; 8]),
+    /// A `sub` beyond [`MAX_SUBS`]: `err capacity` for that game id.
+    TooManySubs([u8; 8]),
     /// Send `input` to `shard`; forget the cached handle of `forget` first.
     Shard {
         shard: usize,
@@ -151,13 +178,15 @@ enum Routed {
     },
 }
 
-/// The facts about a socket that frame routing needs. `user` is the verified identity.
-struct RouteCtx {
+/// The facts about a socket that frame routing needs. `user` is the verified identity; `subs`
+/// are the games the socket is subscribed to.
+struct RouteCtx<'a> {
     conn: ConnRef,
     user: u64,
     rtt_cs: Option<u32>,
     recv_cs: u64,
     shard_count: u32,
+    subs: &'a [u64],
 }
 
 /// Maps a validated client frame to the shard input it stands for. Pure: `handle` looks a
@@ -176,19 +205,37 @@ fn route(frame: ClientFrame, ctx: &RouteCtx, handle: impl Fn(u64) -> Option<Game
     match frame {
         ClientFrame::Ping => Routed::Heartbeat,
         ClientFrame::Ignored => Routed::Nothing,
-        ClientFrame::SubGame { game } => Routed::Shard {
-            shard: shard_of(game.get(), ctx.shard_count) as usize,
-            input: Input::Subscribe {
-                conn,
-                game_id: game.get(),
-                user: Some(ctx.user),
-            },
-            forget: None,
-        },
+        ClientFrame::SubGame { game } => {
+            // Subscribing again to a game already held (a resubscribe for a fresh `full`) is
+            // free; a new one beyond the cap is refused here, before it costs a shard anything.
+            if ctx.subs.len() >= MAX_SUBS && !ctx.subs.contains(&game.get()) {
+                Routed::TooManySubs(game.encode())
+            } else {
+                Routed::Shard {
+                    shard: shard_of(game.get(), ctx.shard_count) as usize,
+                    input: Input::Subscribe {
+                        conn,
+                        game_id: game.get(),
+                        user: Some(ctx.user),
+                    },
+                    forget: None,
+                }
+            }
+        }
         ClientFrame::UnsubGame { game } => match handle(game.get()) {
             Some(h) => Routed::Shard {
                 shard: usize::from(h.shard),
                 input: Input::Unsubscribe { conn, game: h },
+                forget: Some(game.get()),
+            },
+            // The cache forgot the handle but the shard may still hold the subscription: a
+            // client can always leave a game, so ask by id.
+            None if ctx.subs.contains(&game.get()) => Routed::Shard {
+                shard: shard_of(game.get(), ctx.shard_count) as usize,
+                input: Input::UnsubscribeId {
+                    conn,
+                    game_id: game.get(),
+                },
                 forget: Some(game.get()),
             },
             None => Routed::Nothing,
@@ -232,20 +279,26 @@ pub async fn run(ctx: Arc<ConnCtx>, mut ws: WebSocket, mut guard: Guard) {
     finish(ws, reason, ctx.limits.retry_after_s).await;
 }
 
+/// What the client is told for a failed authentication. Nearly every failure is the same
+/// `AuthFailed` (4401), so the client learns nothing about which check failed; the metrics
+/// label says. Two are different on purpose: a full replay set is the server's problem, not the
+/// ticket's (4503, try again), and a deny-listed user needs to know that a new ticket will not
+/// help (4403).
 fn reject(ctx: &ConnCtx, why: Reject) -> CloseReason {
     ctx.metrics.rejected(why);
-    CloseReason::AuthFailed
+    match why {
+        Reject::ReplayFull => CloseReason::Overloaded,
+        Reject::Revoked => CloseReason::Revoked,
+        _ => CloseReason::AuthFailed,
+    }
 }
 
-/// Waits for the auth frame and verifies it. Every failure is `AuthFailed` (4401) for the
-/// client; the metrics label says which check failed.
+/// Waits for the auth frame and verifies it. While the server **sheds** load the decision comes
+/// after the check, not before: a user who holds a live game (a resume reconnect) is admitted,
+/// everyone else gets 4503. Draining refuses everyone at once.
 async fn authenticate(ctx: &ConnCtx, ws: &mut WebSocket) -> Result<Session, CloseReason> {
-    if !ctx.admission.is_ready() {
-        ctx.metrics.refused(if ctx.admission.is_draining() {
-            Refusal::Draining
-        } else {
-            Refusal::Shed
-        });
+    if ctx.admission.is_draining() {
+        ctx.metrics.refused(Refusal::Draining);
         return Err(CloseReason::Overloaded);
     }
     let deadline = tokio::time::Instant::now() + ctx.limits.first_frame_timeout();
@@ -275,7 +328,15 @@ async fn authenticate(ctx: &ConnCtx, ws: &mut WebSocket) -> Result<Session, Clos
             .verify_resume(token, now)
             .inspect(|_| metrics::inc(&ctx.metrics.auth_resume_total)),
     };
-    verified.map_err(|why| reject(ctx, why))
+    let session = verified.map_err(|why| reject(ctx, why))?;
+    if ctx.admission.is_shedding() {
+        if !ctx.live.has_live_game(session.identity.user) {
+            ctx.metrics.refused(Refusal::Shed);
+            return Err(CloseReason::Overloaded);
+        }
+        metrics::inc(&ctx.metrics.shed_admitted_total);
+    }
+    Ok(session)
 }
 
 /// The authenticated phase. Always ends with the socket removed from the registry and
@@ -288,10 +349,25 @@ async fn serve(ctx: &Arc<ConnCtx>, ws: &mut WebSocket, session: Session) -> Clos
         evicted: _,
     } = ctx.registry.register(session.identity.user);
     metrics::inc(&ctx.metrics.sockets);
+    let cleanup = Cleanup {
+        ctx: Arc::clone(ctx),
+        conn,
+        shared: Arc::clone(&shared),
+        touched: ShardSet::default(),
+        done: false,
+    };
     // A socket that finished authenticating while the server started to drain would miss both
     // the `reconnect` broadcast and the close-all.
     if ctx.admission.is_draining() {
         shared.request_close(CloseReason::Overloaded);
+    }
+    // Likewise a ban that landed between the check of the ticket and the registration.
+    if ctx
+        .auth
+        .revocations()
+        .is_revoked(session.identity.user, unix_ms())
+    {
+        shared.request_close(CloseReason::Revoked);
     }
     let mut live = Live {
         ctx,
@@ -300,7 +376,8 @@ async fn serve(ctx: &Arc<ConnCtx>, ws: &mut WebSocket, session: Session) -> Clos
         session,
         bucket: TokenBucket::new(ctx.limits.msg_per_s, ctx.limits.msg_burst, 0),
         started: Instant::now(),
-        touched: ShardSet::default(),
+        cleanup,
+        subs: Vec::new(),
         rtt_cs: None,
         probe: None,
         probe_seq: 0,
@@ -308,15 +385,69 @@ async fn serve(ctx: &Arc<ConnCtx>, ws: &mut WebSocket, session: Session) -> Clos
         buf: BytesMut::with_capacity(512),
     };
     let reason = live.run(ws, &mut rx).await;
-    // No new frames for a socket that is going away, then the shards learn it left.
-    ctx.registry.remove(conn);
-    metrics::dec(&ctx.metrics.sockets);
-    for shard in live.touched.iter() {
-        if let Some(tx) = ctx.shards.get(shard) {
-            let _ = tx.send(Input::ConnGone { conn }).await;
+    live.cleanup.finish().await;
+    reason
+}
+
+/// What a socket leaves behind when it ends: its registry entry (no new frames for a socket
+/// that is going away), the `sockets` gauge, and `ConnGone` to every shard it spoke to or was
+/// bound to a game on. [`Cleanup::finish`] does it in order, awaiting the shard queues. If the
+/// task ends any other way (a panic, a cancelled task) `drop` does the same without awaiting, so
+/// the registry never keeps an entry whose task is gone.
+struct Cleanup {
+    ctx: Arc<ConnCtx>,
+    conn: ConnRef,
+    shared: Arc<ConnShared>,
+    /// Shards the socket sent to.
+    touched: ShardSet,
+    done: bool,
+}
+
+impl Cleanup {
+    /// Removes the socket and returns the shards that must hear `ConnGone`.
+    fn remove(&mut self) -> ShardSet {
+        self.done = true;
+        self.ctx.registry.remove(self.conn);
+        metrics::dec(&self.ctx.metrics.sockets);
+        let mut shards = std::mem::take(&mut self.touched);
+        self.shared.collect_bound_shards(&mut shards);
+        shards
+    }
+
+    async fn finish(&mut self) {
+        let ctx = Arc::clone(&self.ctx);
+        for shard in self.remove().iter() {
+            if let Some(tx) = ctx.shards.get(shard) {
+                let _ = tx.send(Input::ConnGone { conn: self.conn }).await;
+            }
         }
     }
-    reason
+}
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        if std::thread::panicking() {
+            metrics::inc(&self.ctx.metrics.task_panics_total);
+        }
+        let ctx = Arc::clone(&self.ctx);
+        for shard in self.remove().iter() {
+            let Some(tx) = ctx.shards.get(shard) else {
+                continue;
+            };
+            let gone = Input::ConnGone { conn: self.conn };
+            if let Err(TrySendError::Full(gone)) = tx.try_send(gone)
+                && let Ok(runtime) = tokio::runtime::Handle::try_current()
+            {
+                let tx = tx.clone();
+                runtime.spawn(async move {
+                    let _ = tx.send(gone).await;
+                });
+            }
+        }
+    }
 }
 
 struct Live<'a> {
@@ -326,7 +457,9 @@ struct Live<'a> {
     session: Session,
     bucket: TokenBucket,
     started: Instant,
-    touched: ShardSet,
+    cleanup: Cleanup,
+    /// Games the socket subscribed to and has not left, at most [`MAX_SUBS`].
+    subs: Vec<u64>,
     /// Smoothed server-measured round trip in centiseconds (WebSocket ping/pong).
     rtt_cs: Option<u32>,
     probe: Option<(u64, Instant)>,
@@ -361,6 +494,7 @@ impl Live<'_> {
                 }
                 queued = rx.recv() => match queued {
                     Some(frame) => {
+                        self.shared.frame_taken(frame.len());
                         if let Err(reason) = self.send_text(ws, frame).await {
                             return reason;
                         }
@@ -451,24 +585,39 @@ impl Live<'_> {
         recv_cs: u64,
     ) -> Result<(), CloseReason> {
         let frame = parse_client(text).map_err(|_| CloseReason::BadFrame)?;
-        let ctx = RouteCtx {
-            conn: self.conn,
-            user: self.session.identity.user,
-            rtt_cs: self.rtt_cs,
-            recv_cs,
-            shard_count: self.shard_count(),
+        let routed = {
+            let ctx = RouteCtx {
+                conn: self.conn,
+                user: self.session.identity.user,
+                rtt_cs: self.rtt_cs,
+                recv_cs,
+                shard_count: self.shard_count(),
+                subs: &self.subs,
+            };
+            route(frame, &ctx, |game_id| self.shared.handle(game_id))
         };
-        match route(frame, &ctx, |game_id| self.shared.handle(game_id)) {
+        match routed {
             Routed::Nothing => Ok(()),
             Routed::Heartbeat => self.on_ping(ws).await,
             Routed::Gone(gid) => self.err_gone(ws, &gid).await,
+            Routed::TooManySubs(gid) => {
+                metrics::inc(&self.ctx.metrics.subs_refused_total);
+                wire::write_err(&mut self.buf, Some(&gid), ErrCode::Capacity);
+                self.flush_buf(ws).await
+            }
             Routed::Shard {
                 shard,
                 input,
                 forget,
             } => {
+                if let Input::Subscribe { game_id, .. } = &input
+                    && !self.subs.contains(game_id)
+                {
+                    self.subs.push(*game_id);
+                }
                 if let Some(game_id) = forget {
                     self.shared.forget(game_id);
+                    self.subs.retain(|&g| g != game_id);
                 }
                 self.input(shard, input).await
             }
@@ -480,13 +629,18 @@ impl Live<'_> {
     }
 
     /// Queues `input` on a shard, waiting if its queue is full (the socket stops reading, so
-    /// TCP pushes back on the sender).
+    /// TCP pushes back on the sender). A close request (drain, 4409, a ban) ends the wait: a
+    /// full shard queue never holds a socket that is being closed.
     async fn input(&mut self, shard: usize, input: Input) -> Result<(), CloseReason> {
-        let Some(tx) = self.ctx.shards.get(shard) else {
+        let ctx = self.ctx;
+        let Some(tx) = ctx.shards.get(shard) else {
             return Err(CloseReason::ShardGone);
         };
-        self.touched.insert(shard);
-        tx.send(input).await.map_err(|_| CloseReason::ShardGone)
+        self.cleanup.touched.insert(shard);
+        tokio::select! {
+            sent = tx.send(input) => sent.map_err(|_| CloseReason::ShardGone),
+            reason = self.shared.closed() => Err(reason),
+        }
     }
 
     /// A command for a game this socket holds no handle to: answered here, the shard never
@@ -613,7 +767,7 @@ mod tests {
         assert_eq!(parse_auth_frame(&escaped), None);
     }
 
-    fn ctx() -> RouteCtx {
+    fn ctx() -> RouteCtx<'static> {
         RouteCtx {
             conn: ConnRef {
                 idx: 5,
@@ -623,6 +777,7 @@ mod tests {
             rtt_cs: Some(9),
             recv_cs: 1234,
             shard_count: 8,
+            subs: &[],
         }
     }
 
@@ -773,14 +928,277 @@ mod tests {
         assert_eq!(user, Some(c.user));
     }
 
+    fn game_n(n: u64) -> GameId {
+        GameId::new(n).unwrap()
+    }
+
     #[test]
-    fn shard_set_tracks_any_shard_index() {
-        let mut set = ShardSet::default();
-        assert_eq!(set.iter().count(), 0);
-        for s in [0, 5, 63, 64, 200, 5] {
-            set.insert(s);
+    fn a_socket_holds_at_most_sixteen_subscriptions_and_can_always_leave() {
+        let held: Vec<u64> = (1..=MAX_SUBS as u64).collect();
+        let at_cap = RouteCtx {
+            subs: &held,
+            ..ctx()
+        };
+        let sub = |n: u64| ClientFrame::SubGame { game: game_n(n) };
+        // A new game beyond the cap is refused here, before any shard hears of it.
+        let Routed::TooManySubs(gid) = route(sub(17), &at_cap, |_| None) else {
+            panic!("the seventeenth subscription is refused");
+        };
+        assert_eq!(gid, game_n(17).encode());
+        // A game already held may be subscribed again (a fresh `full`).
+        assert!(matches!(
+            route(sub(10), &at_cap, |_| None),
+            Routed::Shard {
+                input: Input::Subscribe { .. },
+                ..
+            }
+        ));
+        // Below the cap a new game is fine.
+        let few = RouteCtx {
+            subs: &held[..3],
+            ..ctx()
+        };
+        assert!(matches!(
+            route(sub(17), &few, |_| None),
+            Routed::Shard {
+                input: Input::Subscribe { .. },
+                ..
+            }
+        ));
+        // Leaving works without the cached handle, by id, as long as the subscription is held
+        // (the cache forgets old handles; the shard still holds the seat).
+        let holding = RouteCtx {
+            subs: &held,
+            ..ctx()
+        };
+        let Routed::Shard {
+            shard,
+            input: Input::UnsubscribeId { conn, game_id },
+            forget: Some(forgotten),
+        } = route(
+            ClientFrame::UnsubGame { game: game_n(10) },
+            &holding,
+            |_| None,
+        )
+        else {
+            panic!("unsub without a handle goes by id");
+        };
+        assert_eq!(shard, shard_of(10, 8) as usize);
+        assert_eq!((conn, game_id, forgotten), (ctx().conn, 10, 10));
+        // Not subscribed and no handle: nothing to leave.
+        assert!(matches!(
+            route(
+                ClientFrame::UnsubGame { game: game_n(99) },
+                &holding,
+                |_| None
+            ),
+            Routed::Nothing
+        ));
+    }
+
+    /// A connection context with no shards, for tests of the parts that need no socket.
+    fn test_ctx() -> ConnCtx {
+        let (_, public) = crate::auth::TicketSigner::generate("k").unwrap();
+        let mut ring = crate::auth::Keyring::new();
+        ring.insert("k", &public).unwrap();
+        let config = crate::config::Config::default();
+        ConnCtx {
+            limits: config.limits.clone(),
+            auth: Arc::new(Auth::new(
+                ring,
+                crate::auth::ResumeKeys::new(vec![1; 32], None).unwrap(),
+                0,
+                &config.auth,
+            )),
+            registry: Arc::new(Registry::new(4, 4, 1 << 20, 4)),
+            shards: Arc::from(Vec::new()),
+            metrics: Arc::new(Metrics::default()),
+            admission: Admission::new(&config.limits),
+            live: Arc::new(NoLiveGames),
         }
-        assert_eq!(set.iter().collect::<Vec<_>>(), vec![0, 5, 63, 64, 200]);
+    }
+
+    /// A socket as `serve` leaves it just after the registration: a `Live` with nothing to
+    /// run against, over shards whose queues the test owns.
+    fn test_live(
+        ctx: &Arc<ConnCtx>,
+        user: u64,
+    ) -> (Live<'_>, Arc<ConnShared>, mpsc::Receiver<Bytes>) {
+        let Registration {
+            conn, rx, shared, ..
+        } = ctx.registry.register(user);
+        metrics::inc(&ctx.metrics.sockets);
+        let cleanup = Cleanup {
+            ctx: Arc::clone(ctx),
+            conn,
+            shared: Arc::clone(&shared),
+            touched: ShardSet::default(),
+            done: false,
+        };
+        let live = Live {
+            ctx,
+            conn,
+            shared: Arc::clone(&shared),
+            session: Session {
+                identity: crate::auth::Identity {
+                    user,
+                    name: "t".into(),
+                    rating_hint: 1500,
+                },
+                born_ms: 0,
+            },
+            bucket: TokenBucket::new(20, 40, 0),
+            started: Instant::now(),
+            cleanup,
+            subs: Vec::new(),
+            rtt_cs: None,
+            probe: None,
+            probe_seq: 0,
+            resume_issued_ms: 0,
+            buf: BytesMut::new(),
+        };
+        (live, shared, rx)
+    }
+
+    fn ctx_with_shards(queue: usize, count: usize) -> (Arc<ConnCtx>, Vec<mpsc::Receiver<Input>>) {
+        let mut ctx = test_ctx();
+        let (senders, receivers): (Vec<_>, Vec<_>) =
+            (0..count).map(|_| mpsc::channel(queue)).unzip();
+        ctx.shards = senders.into();
+        (Arc::new(ctx), receivers)
+    }
+
+    fn gone_for(rx: &mut mpsc::Receiver<Input>) -> Option<ConnRef> {
+        match rx.try_recv() {
+            Ok(Input::ConnGone { conn }) => Some(conn),
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_socket_task_still_leaves_the_registry_and_tells_its_shards() {
+        let (ctx, mut shards) = ctx_with_shards(4, 3);
+        let (mut live, shared, _rx) = test_live(&ctx, 7);
+        let conn = live.conn;
+        // The socket wrote to shard 0, and a lobby bound a game on shard 2 to it without the
+        // socket ever writing there.
+        live.cleanup.touched.insert(0);
+        ctx.registry.bind(
+            conn,
+            9,
+            GameHandle {
+                shard: 2,
+                key: 0,
+                generation: 1,
+            },
+        );
+        assert_eq!(ctx.registry.len(), 1);
+        // The task dies by a panic: nothing awaits, the guard's `drop` does the cleanup.
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _live = live;
+            panic!("a bug in a socket task");
+        }));
+        assert!(panicked.is_err());
+        assert!(ctx.registry.is_empty(), "no leaked registry entry");
+        assert_eq!(metrics::get(&ctx.metrics.sockets), 0);
+        assert_eq!(metrics::get(&ctx.metrics.task_panics_total), 1);
+        assert_eq!(gone_for(&mut shards[0]), Some(conn));
+        assert_eq!(
+            gone_for(&mut shards[2]),
+            Some(conn),
+            "bound but never written to"
+        );
+        assert_eq!(
+            gone_for(&mut shards[1]),
+            None,
+            "a shard it never met hears nothing"
+        );
+        drop(shared);
+    }
+
+    #[tokio::test]
+    async fn a_shard_queue_that_is_full_still_hears_of_the_end_of_a_dropped_socket() {
+        let (ctx, mut shards) = ctx_with_shards(1, 1);
+        let (mut live, _shared, _rx) = test_live(&ctx, 7);
+        let conn = live.conn;
+        live.cleanup.touched.insert(0);
+        // The shard's queue is full, so the best-effort send of `drop` cannot be immediate.
+        ctx.shards[0].try_send(Input::Tick).unwrap();
+        drop(live);
+        assert!(ctx.registry.is_empty());
+        assert!(matches!(shards[0].recv().await, Some(Input::Tick)));
+        let late = timeout(Duration::from_secs(2), shards[0].recv())
+            .await
+            .expect("the spawned send completes once there is room");
+        assert!(matches!(late, Some(Input::ConnGone { conn: c }) if c == conn));
+    }
+
+    #[tokio::test]
+    async fn a_normal_end_awaits_the_shards_and_is_not_repeated_by_drop() {
+        let (ctx, mut shards) = ctx_with_shards(4, 2);
+        let (mut live, _shared, _rx) = test_live(&ctx, 7);
+        let conn = live.conn;
+        live.cleanup.touched.insert(1);
+        live.cleanup.finish().await;
+        assert!(ctx.registry.is_empty());
+        drop(live);
+        assert_eq!(gone_for(&mut shards[1]), Some(conn));
+        assert_eq!(gone_for(&mut shards[1]), None, "exactly one ConnGone");
+        assert_eq!(metrics::get(&ctx.metrics.sockets), 0);
+        assert_eq!(metrics::get(&ctx.metrics.task_panics_total), 0);
+    }
+
+    #[tokio::test]
+    async fn a_close_request_ends_the_wait_on_a_full_shard_queue() {
+        let (ctx, _shards) = ctx_with_shards(1, 1);
+        ctx.shards[0].try_send(Input::Tick).unwrap();
+        let (mut live, shared, _rx) = test_live(&ctx, 7);
+        let mut sending = Box::pin(live.input(0, Input::Tick));
+        tokio::select! {
+            _ = &mut sending => panic!("the queue is full: the send must wait"),
+            () = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+        // A drain, a 4409 or a ban does not wait behind the shard.
+        shared.request_close(CloseReason::Replaced);
+        let result = timeout(Duration::from_secs(2), sending)
+            .await
+            .expect("the close request wakes the sender");
+        assert_eq!(result, Err(CloseReason::Replaced));
+    }
+
+    #[test]
+    fn replay_full_and_revoked_have_their_own_close_codes() {
+        let c = test_ctx();
+        assert_eq!(reject(&c, Reject::ReplayFull), CloseReason::Overloaded);
+        assert_eq!(reject(&c, Reject::Revoked), CloseReason::Revoked);
+        for plain in [
+            Reject::Replay,
+            Reject::Signature,
+            Reject::Expired,
+            Reject::ResumeMac,
+        ] {
+            assert_eq!(reject(&c, plain), CloseReason::AuthFailed, "{plain:?}");
+        }
+    }
+
+    #[test]
+    fn revoking_a_user_closes_their_sockets_and_a_past_time_lifts_the_ban() {
+        let c = test_ctx();
+        let a = c.registry.register(7);
+        let b = c.registry.register(7);
+        let other = c.registry.register(8);
+        assert_eq!(c.revoke_user(7, u64::MAX).unwrap(), 2);
+        assert_eq!(a.shared.close_reason(), Some(CloseReason::Revoked));
+        assert_eq!(b.shared.close_reason(), Some(CloseReason::Revoked));
+        assert!(other.shared.close_reason().is_none());
+        assert!(c.auth.revocations().is_revoked(7, unix_ms()));
+        assert_eq!(
+            c.revoke_user(7, 1).unwrap(),
+            0,
+            "a time in the past lifts it"
+        );
+        assert!(!c.auth.revocations().is_revoked(7, unix_ms()));
+        assert!(!c.clear_revocation(7));
     }
 
     #[test]

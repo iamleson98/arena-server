@@ -41,6 +41,7 @@ pub struct Config {
     pub limits: Limits,
     pub shards: Shards,
     pub log: Log,
+    pub dev: Dev,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -100,13 +101,18 @@ pub struct AuthConfig {
     /// When non-empty, a WebSocket upgrade that carries an `Origin` header must match one of
     /// these exactly. Requests without `Origin` (bots, native apps) are not affected.
     pub allowed_origins: Vec<String>,
+    /// Most users on the deny list at once (`Revocations`); entries past their time do not count.
+    pub revocation_cap: usize,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Limits {
     /// Cap on open TCP connections (handshaking and authenticated); further ones are dropped
-    /// before TLS. Set from the measured capacity (docs/CAPACITY.md), not the estimate.
+    /// before TLS. The default is the first goal of D-20 (about 5,000 games, 10-12k sockets);
+    /// set it from the measured capacity (docs/CAPACITY.md) once there is one. The process
+    /// refuses to start when its file descriptor limit is below twice this plus a margin
+    /// (`fdlimit`).
     pub max_sockets: usize,
     /// Authenticated sockets per user; the oldest is closed with 4409 beyond it.
     pub per_user_sockets: usize,
@@ -118,6 +124,15 @@ pub struct Limits {
     pub new_conn_burst: u32,
     /// TLS handshakes plus HTTP upgrades in flight at once.
     pub handshake_concurrency: usize,
+    /// Handshakes in flight at once from one network (IPv4 /24, IPv6 /64): a slowloris from one
+    /// network cannot take the whole `handshake_concurrency`.
+    pub handshakes_per_net: usize,
+    /// For this long after boot the per-network connection rate and burst are multiplied by
+    /// `storm_multiplier`: after a restart every client reconnects at once (the drain spreads
+    /// them over at most 15 s, a crash does not), often from shared addresses.
+    pub storm_window_ms: u64,
+    /// See `storm_window_ms`.
+    pub storm_multiplier: u32,
     /// Budget for TLS handshake and HTTP upgrade together.
     pub handshake_timeout_ms: u64,
     /// The auth frame must arrive this long after the upgrade.
@@ -134,6 +149,10 @@ pub struct Limits {
     pub write_buffer_cap: usize,
     /// Frames queued per socket before it is closed as a slow consumer.
     pub outbound_queue: usize,
+    /// Bytes queued per socket before it is closed as a slow consumer (4408), alongside the
+    /// frame count: 128 frames of a long game's `full` would be 11 MB. At least
+    /// `wire::MAX_OUTBOUND_BYTES` so one `full` always fits.
+    pub outbound_queue_bytes: usize,
     /// Per-socket token bucket: messages per second and burst.
     pub msg_per_s: u32,
     pub msg_burst: u32,
@@ -168,6 +187,16 @@ pub struct Log {
     pub level: String,
 }
 
+/// Switches that make the binary unsafe for production; each must be asked for.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Dev {
+    /// Run with the in-memory journal double: nothing is persisted and a restart loses every
+    /// game. The binary refuses to start without this (or `--dev-memory-journal`) until the
+    /// store is wired in. Never set it in production.
+    pub memory_journal: bool,
+}
+
 impl Default for Listen {
     fn default() -> Self {
         Self {
@@ -200,6 +229,7 @@ impl Default for AuthConfig {
             resume_max_session_ms: 4 * 3_600_000,
             resume_refresh_ms: 10 * 60_000,
             allowed_origins: Vec::new(),
+            revocation_cap: 10_000,
         }
     }
 }
@@ -207,12 +237,15 @@ impl Default for AuthConfig {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            max_sockets: 100_000,
+            max_sockets: 12_000,
             per_user_sockets: 4,
             per_ip_sockets: 200,
             new_conn_per_s: 20,
             new_conn_burst: 40,
             handshake_concurrency: 1024,
+            handshakes_per_net: 64,
+            storm_window_ms: 90_000,
+            storm_multiplier: 5,
             handshake_timeout_ms: 5_000,
             first_frame_timeout_ms: 3_000,
             heartbeat_ms: 10_000,
@@ -221,6 +254,7 @@ impl Default for Limits {
             write_timeout_ms: 10_000,
             write_buffer_cap: MAX_OUTBOUND_BYTES,
             outbound_queue: 128,
+            outbound_queue_bytes: 256 * 1024,
             msg_per_s: 20,
             msg_burst: 40,
             chat_per_s: 1,
@@ -302,11 +336,17 @@ impl Config {
         Ok(config)
     }
 
+    /// May the binary run with the in-memory journal double? Only when asked for, by the command
+    /// line (`cli_flag`) or `dev.memory_journal`.
+    pub fn allows_memory_journal(&self, cli_flag: bool) -> bool {
+        cli_flag || self.dev.memory_journal
+    }
+
     /// Range checks that do not need the key and certificate files.
     pub fn validate(&self) -> Result<(), ConfigError> {
         let l = &self.limits;
         let a = &self.auth;
-        let checks: [(bool, &str); 21] = [
+        let checks: [(bool, &str); 24] = [
             (
                 (1..=1024).contains(&self.shards.count),
                 "shards.count must be 1..=1024",
@@ -330,8 +370,20 @@ impl Config {
                 "limits.new_conn_per_s and new_conn_burst must be at least 1",
             ),
             (
-                l.handshake_concurrency >= 1,
-                "limits.handshake_concurrency must be at least 1",
+                l.handshake_concurrency >= 1 && l.handshakes_per_net >= 1,
+                "limits.handshake_concurrency and handshakes_per_net must be at least 1",
+            ),
+            (
+                l.storm_multiplier >= 1,
+                "limits.storm_multiplier must be at least 1",
+            ),
+            (
+                l.outbound_queue_bytes >= MAX_OUTBOUND_BYTES,
+                "limits.outbound_queue_bytes must be at least 131072 (a full of the longest game)",
+            ),
+            (
+                a.revocation_cap >= 1,
+                "auth.revocation_cap must be at least 1",
             ),
             (
                 l.handshake_timeout_ms >= 1
@@ -464,7 +516,15 @@ mod tests {
         assert_eq!(c.limits.msg_burst, 40);
         assert_eq!((c.limits.chat_per_s, c.limits.chat_burst), (1, 3));
         assert_eq!(c.limits.outbound_queue, 128);
+        assert_eq!(c.limits.outbound_queue_bytes, 256 * 1024);
         assert!(c.limits.write_buffer_cap >= 128 * 1024);
+        assert_eq!(c.limits.max_sockets, 12_000, "D-20: the first goal");
+        assert_eq!(c.limits.handshakes_per_net, 64);
+        assert_eq!(
+            (c.limits.storm_window_ms, c.limits.storm_multiplier),
+            (90_000, 5)
+        );
+        assert!(!c.dev.memory_journal);
         assert_eq!(c.auth.replay_cap, 1_000_000);
         assert_eq!(c.auth.resume_ttl_ms, 900_000);
         let mut chat = c.limits.chat_bucket(0);
@@ -518,6 +578,10 @@ mod tests {
             ("ARENA__LIMITS__WRITE_BUFFER_CAP", "65536"),
             ("ARENA__LIMITS__IDLE_TIMEOUT_MS", "5000"),
             ("ARENA__LIMITS__OUTBOUND_QUEUE", "1"),
+            ("ARENA__LIMITS__OUTBOUND_QUEUE_BYTES", "1000"),
+            ("ARENA__LIMITS__HANDSHAKES_PER_NET", "0"),
+            ("ARENA__LIMITS__STORM_MULTIPLIER", "0"),
+            ("ARENA__AUTH__REVOCATION_CAP", "0"),
             ("ARENA__AUTH__CLOCK_SKEW_MS", "60000"),
             ("ARENA__LOG__LEVEL", "chatty"),
         ];
@@ -528,6 +592,15 @@ mod tests {
                 "{key}={value}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn the_memory_journal_must_be_asked_for() {
+        let c = Config::load(None, []).unwrap();
+        assert!(!c.allows_memory_journal(false));
+        assert!(c.allows_memory_journal(true), "the command-line flag");
+        let c = Config::load(None, env(&[("ARENA__DEV__MEMORY_JOURNAL", "true")])).unwrap();
+        assert!(c.allows_memory_journal(false), "the config key");
     }
 
     #[test]

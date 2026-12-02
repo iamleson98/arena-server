@@ -5,12 +5,19 @@
 //!
 //! * **Lobby (slice 7)** creates games with `Server::shard_for(game_id).tx.send(Input::CreateGame
 //!   ..)`, putting `Registry::newest_conn(user)` into `PlayerInit::conn`; it learns the outcome
-//!   from the [`NoticeHandler`] given to [`Server::start`].
+//!   from the [`NoticeHandler`] given to [`Server::start`]. It also implements [`LiveGames`]
+//!   (does this user hold a live game?) and passes it to [`Server::start_with`]: while the
+//!   server sheds load only sockets of such users are admitted.
 //! * **Store (slices 4 and 7)** takes each `ShardHandle::shared.journal` (`take`, write,
-//!   `commit(mark)`) in place of [`crate::journal_double`], and drives rotation with
-//!   `Input::Snapshot`.
+//!   `commit(mark)`) in place of [`crate::journal_double`]. At start it announces each shard's
+//!   recoveries (`Input::ExpectRecoveries { count }`), sends `Input::Recover` for every live
+//!   game it found, and starts no rotation pass until `Shared::recoveries_pending()` is zero
+//!   for every shard; a pass answered with `SnapshotProgress::deferred` is repeated later.
+//!   Rotation is `Input::Snapshot` as before (`shard::types` module docs).
 //! * **Shedding** sets `Admission::set_shedding(true)` when `journal_age` is over its threshold;
-//!   new sockets then get 4503 and `/readyz` is 503.
+//!   new sockets of users without a live game then get 4503 and `/readyz` is 503.
+//! * **Deny list (admin route)** calls `ctx.revoke_user(user, until_ms)` and
+//!   `ctx.clear_revocation(user)`.
 //! * **Metrics** read [`Metrics::visit`] (`ctx.metrics`) and the per-shard `Shared::metrics()`.
 
 use std::net::SocketAddr;
@@ -26,7 +33,7 @@ use crate::admission::Admission;
 use crate::auth::Auth;
 use crate::close::CloseReason;
 use crate::config::Config;
-use crate::conn::{ConnCtx, unix_ms};
+use crate::conn::{ConnCtx, LiveGames, NoLiveGames, unix_ms};
 use crate::metrics::Metrics;
 use crate::registry::{NoticeHandler, Registry, RegistrySink, reconnect_spread_ms};
 use crate::serve::{ServeState, accept_loop};
@@ -62,12 +69,26 @@ impl Server {
         listener: TcpListener,
         notices: NoticeHandler,
     ) -> std::io::Result<Self> {
+        Self::start_with(config, auth, tls, listener, notices, Arc::new(NoLiveGames))
+    }
+
+    /// [`Server::start`] with the lobby's [`LiveGames`] lookup, which decides who is admitted
+    /// while the server sheds load.
+    pub fn start_with(
+        config: &Config,
+        auth: Arc<Auth>,
+        tls: Arc<TlsState>,
+        listener: TcpListener,
+        notices: NoticeHandler,
+        live: Arc<dyn LiveGames>,
+    ) -> std::io::Result<Self> {
         let local_addr = listener.local_addr()?;
         let limits = config.limits.clone();
         let metrics = Arc::new(Metrics::default());
         let registry = Arc::new(Registry::new(
             limits.registry_shards,
             limits.outbound_queue,
+            limits.outbound_queue_bytes,
             limits.per_user_sockets,
         ));
         let admission = Admission::new(&limits);
@@ -100,6 +121,7 @@ impl Server {
             shards: senders.into(),
             metrics,
             admission,
+            live,
         });
         let (stop, stopped) = watch::channel(false);
         let mut tasks = sweepers(&ctx, &stopped);
@@ -180,7 +202,7 @@ async fn wait_empty(registry: &Registry) {
 }
 
 /// One sweeper per registry shard (staggered over the interval) and one housekeeping task for
-/// the replay set and the rate buckets.
+/// the replay set, the deny list and the rate buckets.
 fn sweepers(ctx: &Arc<ConnCtx>, stopped: &watch::Receiver<bool>) -> Vec<JoinHandle<()>> {
     let period = ctx.limits.sweep_interval();
     let idle_s = u32::try_from(ctx.limits.idle_timeout_ms.div_ceil(1000)).unwrap_or(u32::MAX);
@@ -212,7 +234,9 @@ fn sweepers(ctx: &Arc<ConnCtx>, stopped: &watch::Receiver<bool>) -> Vec<JoinHand
         loop {
             tokio::select! {
                 _ = tick.tick() => {
-                    ctx.auth.replay().prune(unix_ms());
+                    let now = unix_ms();
+                    ctx.auth.replay().prune(now);
+                    ctx.auth.revocations().prune(now);
                     ctx.admission.prune();
                 }
                 _ = stopped.wait_for(|s| *s) => return,

@@ -10,7 +10,7 @@
 //!
 //! | claim | type | rule |
 //! |---|---|---|
-//! | `sub` | string | decimal `u64` user id, canonical (no sign, no leading zero), not `0` |
+//! | `sub` | string | decimal user id, canonical (no sign, no leading zero), `1..=2^53-1` ([`MAX_USER_ID`]) |
 //! | `name` | string | 1 to 20 characters of [`sanitise_name`]'s charset, NFC |
 //! | `rh` | number, optional | rating hint, rounded and clamped to 400..=4000, default 1500; it seeds a **new** user only |
 //! | `iat`, `exp` | RFC 3339 string | `exp > iat`, `exp - iat <= 60 s`, strict form `YYYY-MM-DDTHH:MM:SS[.f]Z` or `+HH:MM` |
@@ -26,8 +26,9 @@
 //!
 //! # Errors
 //!
-//! Every failure is a [`Reject`], which only feeds a metrics label. The socket layer answers all
-//! of them with the same close code, 4401.
+//! Every failure is a [`Reject`], which only feeds a metrics label. The socket layer answers
+//! them with the same close code, 4401, except [`Reject::ReplayFull`] (4503: the server is
+//! busy, the ticket is fine) and [`Reject::Revoked`] (4403: the user is on the deny list).
 
 use std::borrow::Cow;
 use std::cmp::Reverse;
@@ -57,6 +58,9 @@ pub const AUDIENCE: &str = "arena-ws";
 pub const MAX_TICKET_LIFETIME_MS: u64 = 60_000;
 /// A ticket issued more than this long before boot is refused.
 pub const BOOT_GRACE_MS: u64 = 5_000;
+/// Largest accepted user id, `2^53 - 1`: the portal is a JavaScript program, whose numbers are
+/// exact only up to here, so a larger id could not have been issued faithfully.
+pub const MAX_USER_ID: u64 = (1 << 53) - 1;
 /// Most characters in a display name.
 pub const MAX_NAME_CHARS: usize = 20;
 /// Rating hint of a ticket without `rh`.
@@ -103,10 +107,12 @@ pub enum Reject {
     ResumeMalformed,
     ResumeMac,
     ResumeExpired,
+    /// The user is on the deny list ([`Revocations`]).
+    Revoked,
 }
 
 impl Reject {
-    pub const ALL: [Reject; 16] = [
+    pub const ALL: [Reject; 17] = [
         Reject::NoFrame,
         Reject::BadFrame,
         Reject::Malformed,
@@ -123,6 +129,7 @@ impl Reject {
         Reject::ResumeMalformed,
         Reject::ResumeMac,
         Reject::ResumeExpired,
+        Reject::Revoked,
     ];
 
     pub const fn index(self) -> usize {
@@ -147,6 +154,7 @@ impl Reject {
             Reject::ResumeMalformed => "resume_malformed",
             Reject::ResumeMac => "resume_mac",
             Reject::ResumeExpired => "resume_expired",
+            Reject::Revoked => "revoked",
         }
     }
 }
@@ -422,7 +430,7 @@ fn parse_user_id(text: &str) -> Option<u64> {
     canonical
         .then(|| text.parse::<u64>().ok())
         .flatten()
-        .filter(|&u| u != 0)
+        .filter(|u| (1..=MAX_USER_ID).contains(u))
 }
 
 fn parse_jti(text: &str) -> Option<u128> {
@@ -631,6 +639,91 @@ impl ReplaySet {
     }
 }
 
+// ---- deny list --------------------------------------------------------------------------
+
+/// The deny list holds its cap of live entries; the operator must clear one or wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("the revocation list is full")]
+pub struct RevocationsFull;
+
+/// Users refused at login until a given time (an operator's ban or kick). [`Auth`] checks it for
+/// every ticket and resume token; the sockets a user already holds are closed by
+/// `ConnCtx::revoke_user`. In memory only: a restart forgets it, so the operator route must be
+/// repeated (or the portal must stop issuing tickets for that user).
+///
+/// Bounded: an entry past its time is dropped by [`Revocations::prune`] and, when the list is
+/// full, by [`Revocations::revoke`] before it refuses a new user.
+pub struct Revocations {
+    until: Mutex<HashMap<u64, u64>>,
+    len: AtomicUsize,
+    cap: usize,
+}
+
+impl Revocations {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            until: Mutex::new(HashMap::new()),
+            len: AtomicUsize::new(0),
+            cap: cap.max(1),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<u64, u64>> {
+        self.until.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Refuses `user` until `until_ms` (Unix milliseconds; `u64::MAX` is for good), replacing an
+    /// earlier entry of the same user. An `until_ms` not after `now_ms` clears the user.
+    pub fn revoke(&self, user: u64, until_ms: u64, now_ms: u64) -> Result<(), RevocationsFull> {
+        let mut map = self.lock();
+        if until_ms <= now_ms {
+            map.remove(&user);
+        } else {
+            if !map.contains_key(&user) && map.len() >= self.cap {
+                map.retain(|_, until| *until > now_ms);
+                if map.len() >= self.cap {
+                    self.len.store(map.len(), Ordering::Relaxed);
+                    return Err(RevocationsFull);
+                }
+            }
+            map.insert(user, until_ms);
+        }
+        self.len.store(map.len(), Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Lifts the ban of `user`; whether there was one.
+    pub fn clear(&self, user: u64) -> bool {
+        let mut map = self.lock();
+        let was = map.remove(&user).is_some();
+        self.len.store(map.len(), Ordering::Relaxed);
+        was
+    }
+
+    /// Is `user` refused at `now_ms`? Takes no lock while the list is empty (the normal case).
+    pub fn is_revoked(&self, user: u64, now_ms: u64) -> bool {
+        if self.len.load(Ordering::Relaxed) == 0 {
+            return false;
+        }
+        self.lock().get(&user).is_some_and(|&until| until > now_ms)
+    }
+
+    /// Drops the entries that ended by `now_ms` (the housekeeping tick calls this).
+    pub fn prune(&self, now_ms: u64) {
+        let mut map = self.lock();
+        map.retain(|_, until| *until > now_ms);
+        self.len.store(map.len(), Ordering::Relaxed);
+    }
+
+    pub fn len(&self) -> usize {
+        self.len.load(Ordering::Relaxed)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 // ---- the verifier -----------------------------------------------------------------------
 
 #[derive(Deserialize)]
@@ -650,12 +743,20 @@ struct TicketClaims<'a> {
     aud: &'a str,
 }
 
-/// Verifies tickets and resume tokens. Keys can be swapped at runtime (SIGHUP); the replay set
-/// and the boot stamp stay.
+/// Keyring and resume keys that were read and validated but are not in use yet
+/// ([`Auth::prepare`], [`Auth::install`]).
+pub struct PreparedKeys {
+    keyring: Keyring,
+    resume: ResumeKeys,
+}
+
+/// Verifies tickets and resume tokens. Keys can be swapped at runtime (SIGHUP); the replay set,
+/// the deny list and the boot stamp stay.
 pub struct Auth {
     keyring: ArcSwap<Keyring>,
     resume: ArcSwap<ResumeKeys>,
     replay: ReplaySet,
+    revocations: Revocations,
     boot_ms: u64,
     skew_ms: u64,
     resume_ttl_ms: u64,
@@ -670,6 +771,7 @@ impl Auth {
             keyring: ArcSwap::from_pointee(keyring),
             resume: ArcSwap::from_pointee(resume),
             replay: ReplaySet::new(cfg.replay_cap),
+            revocations: Revocations::new(cfg.revocation_cap),
             boot_ms,
             skew_ms: cfg.clock_skew_ms,
             resume_ttl_ms: cfg.resume_ttl_ms,
@@ -680,25 +782,39 @@ impl Auth {
 
     /// Builds the verifier from the keyring in `cfg` and the resume key files.
     pub fn from_config(cfg: &AuthConfig, boot_ms: u64) -> Result<Self, AuthError> {
-        Ok(Self::new(
-            Keyring::from_entries(&cfg.keys)?,
-            ResumeKeys::from_files(cfg)?,
-            boot_ms,
-            cfg,
-        ))
+        let PreparedKeys { keyring, resume } = Self::prepare(cfg)?;
+        Ok(Self::new(keyring, resume, boot_ms, cfg))
+    }
+
+    /// Reads and validates the keyring and the resume key files without installing them: the
+    /// first half of a reload, so a caller can validate everything it reloads before it swaps
+    /// any of it.
+    pub fn prepare(cfg: &AuthConfig) -> Result<PreparedKeys, AuthError> {
+        Ok(PreparedKeys {
+            keyring: Keyring::from_entries(&cfg.keys)?,
+            resume: ResumeKeys::from_files(cfg)?,
+        })
+    }
+
+    /// Installs prepared keys. Cannot fail.
+    pub fn install(&self, keys: PreparedKeys) {
+        self.keyring.store(Arc::new(keys.keyring));
+        self.resume.store(Arc::new(keys.resume));
     }
 
     /// Re-reads keyring and resume keys (SIGHUP). On error nothing changes.
     pub fn reload(&self, cfg: &AuthConfig) -> Result<(), AuthError> {
-        let keyring = Keyring::from_entries(&cfg.keys)?;
-        let resume = ResumeKeys::from_files(cfg)?;
-        self.keyring.store(Arc::new(keyring));
-        self.resume.store(Arc::new(resume));
+        self.install(Self::prepare(cfg)?);
         Ok(())
     }
 
     pub fn replay(&self) -> &ReplaySet {
         &self.replay
+    }
+
+    /// The deny list (slice 7's admin route fills it through `ConnCtx::revoke_user`).
+    pub fn revocations(&self) -> &Revocations {
+        &self.revocations
     }
 
     /// A socket gets a fresh resume token on a heartbeat once its token is this old.
@@ -748,6 +864,9 @@ impl Auth {
             return Err(Reject::BeforeBoot);
         }
         let user = parse_user_id(claims.sub).ok_or(Reject::Claims)?;
+        if self.revocations.is_revoked(user, now_ms) {
+            return Err(Reject::Revoked);
+        }
         let name = sanitise_name(&claims.name).map_err(|_| Reject::Claims)?;
         let jti = parse_jti(claims.jti).ok_or(Reject::Claims)?;
         self.replay.insert(jti, valid_until, now_ms)?;
@@ -830,8 +949,11 @@ impl Auth {
             ))
         })();
         let (user, born_ms, exp_ms, rating_hint, name) = parsed.ok_or(Reject::ResumeMalformed)?;
-        if user == 0 {
+        if !(1..=MAX_USER_ID).contains(&user) {
             return Err(Reject::ResumeMalformed);
+        }
+        if self.revocations.is_revoked(user, now_ms) {
+            return Err(Reject::Revoked);
         }
         if now_ms >= exp_ms || now_ms >= born_ms.saturating_add(self.resume_max_session_ms) {
             return Err(Reject::ResumeExpired);
@@ -1234,6 +1356,9 @@ mod tests {
             "18446744073709551616",
             "0x5",
             " 5",
+            // above 2^53 - 1 the portal (JavaScript) could not have issued it exactly
+            "9007199254740992",
+            "18446744073709551615",
         ] {
             assert_eq!(
                 auth.verify_ticket(&raw(bad.into()), NOW),
@@ -1242,10 +1367,10 @@ mod tests {
             );
         }
         assert_eq!(
-            auth.verify_ticket(&raw("18446744073709551615".into()), NOW)
+            auth.verify_ticket(&raw("9007199254740991".into()), NOW)
                 .unwrap()
                 .user,
-            u64::MAX
+            MAX_USER_ID
         );
     }
 
@@ -1457,6 +1582,113 @@ mod tests {
             auth.verify_resume(&after, NOW).is_ok(),
             "failed reload keeps the old key"
         );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_revoked_user_is_refused_by_ticket_and_by_resume_until_the_time_passes() {
+        let r = rig();
+        let ticket = |user: u64, at: u64| {
+            r.auth
+                .verify_ticket(&r.signer.sign(&TicketSpec::new(user, "x", at)), at)
+        };
+        let token = r
+            .auth
+            .issue_resume(&session(5, "x", NOW), NOW)
+            .unwrap()
+            .token;
+        assert!(r.auth.verify_resume(&token, NOW).is_ok());
+
+        r.auth.revocations().revoke(5, NOW + 60_000, NOW).unwrap();
+        assert_eq!(ticket(5, NOW), Err(Reject::Revoked));
+        assert_eq!(r.auth.verify_resume(&token, NOW), Err(Reject::Revoked));
+        assert!(ticket(6, NOW).is_ok(), "other users are not affected");
+        // A refused ticket is not recorded as used: the deny list answers before the replay set.
+        assert_eq!(r.auth.replay().len(), 1);
+
+        // The ban ends by itself.
+        assert!(ticket(5, NOW + 60_001).is_ok());
+        // Clearing lifts it at once.
+        r.auth.revocations().revoke(5, u64::MAX, NOW).unwrap();
+        assert_eq!(r.auth.verify_resume(&token, NOW), Err(Reject::Revoked));
+        assert!(r.auth.revocations().clear(5));
+        assert!(!r.auth.revocations().clear(5));
+        assert!(r.auth.verify_resume(&token, NOW).is_ok());
+    }
+
+    #[test]
+    fn the_deny_list_is_bounded_and_prunes() {
+        let list = Revocations::new(3);
+        for user in 1..=3 {
+            list.revoke(user, NOW + user * 1_000, NOW).unwrap();
+        }
+        assert_eq!(list.len(), 3);
+        // Full of live entries: a new user is refused, an existing one can be extended.
+        assert_eq!(list.revoke(4, NOW + 9_000, NOW), Err(RevocationsFull));
+        list.revoke(2, NOW + 8_000, NOW).unwrap();
+        assert_eq!(list.len(), 3);
+        // Once an entry ended there is room again (the full list prunes before it refuses).
+        list.revoke(4, NOW + 9_000, NOW + 1_500).unwrap();
+        assert_eq!(list.len(), 3);
+        assert!(!list.is_revoked(1, NOW + 1_500));
+        assert!(list.is_revoked(4, NOW + 1_500));
+        // Housekeeping drops the rest; an `until` that is not in the future clears the user.
+        list.prune(NOW + 8_500);
+        assert_eq!(list.len(), 1);
+        list.revoke(4, NOW, NOW).unwrap();
+        assert!(list.is_empty());
+        assert!(!list.is_revoked(4, 0));
+    }
+
+    #[test]
+    fn user_ids_stop_at_two_to_the_53_minus_1() {
+        assert_eq!(parse_user_id("9007199254740991"), Some(MAX_USER_ID));
+        assert_eq!(parse_user_id("9007199254740992"), None);
+        assert_eq!(parse_user_id("0"), None);
+        assert_eq!(parse_user_id("1"), Some(1));
+        // A resume token minted for an id above the cap (a bug elsewhere, or a leaked key) is
+        // refused as well.
+        let r = rig();
+        let token = r
+            .auth
+            .issue_resume(&session(MAX_USER_ID + 1, "x", NOW), NOW)
+            .unwrap()
+            .token;
+        assert_eq!(
+            r.auth.verify_resume(&token, NOW),
+            Err(Reject::ResumeMalformed)
+        );
+    }
+
+    #[test]
+    fn prepare_validates_without_installing() {
+        let dir = std::env::temp_dir().join(format!("arena-auth-prep-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key_file = dir.join("resume.key");
+        std::fs::write(&key_file, "11".repeat(32)).unwrap();
+        let (signer, public) = TicketSigner::generate("p1").unwrap();
+        let mut c = cfg();
+        c.resume_key_file = key_file.clone();
+        c.keys = vec![KeyEntry {
+            kid: "p1".into(),
+            public_key: hex_encode(&public),
+        }];
+        let auth = Auth::from_config(&c, BOOT).unwrap();
+        let token = auth.issue_resume(&session(1, "a", NOW), NOW).unwrap().token;
+        std::fs::write(&key_file, "22".repeat(32)).unwrap();
+        let prepared = Auth::prepare(&c).unwrap();
+        assert!(
+            auth.verify_resume(&token, NOW).is_ok(),
+            "preparing changes nothing"
+        );
+        auth.install(prepared);
+        assert_eq!(auth.verify_resume(&token, NOW), Err(Reject::ResumeMac));
+        assert!(
+            auth.verify_ticket(&signer.sign(&TicketSpec::new(1, "a", NOW)), NOW)
+                .is_ok()
+        );
+        std::fs::write(&key_file, "short").unwrap();
+        assert!(Auth::prepare(&c).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

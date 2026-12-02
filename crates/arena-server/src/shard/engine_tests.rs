@@ -802,6 +802,297 @@ fn a_game_that_was_already_mated_is_ended_on_recovery() {
     assert!(core.view(recovered(&fx)).unwrap().finished);
 }
 
+fn snapshots(fx: &Effects) -> Vec<SnapshotRec> {
+    fx.journal
+        .iter()
+        .filter_map(|r| match r {
+            JournalRec::Snapshot(s) => Some(s.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_recovered_game_journals_a_snapshot_of_itself_at_once() {
+    let (tail, expected) = four_ply_journal();
+    let mut core = ShardCore::new(ShardConfig::default());
+    let fx = core.step(
+        1_000,
+        recover_input(header_only_snapshot(1, 6_000, 100), tail),
+    );
+    let handle = recovered(&fx);
+    // Its only durable copy is in the tables read at start; the next rotation drops the older
+    // one, so the recovery writes the game into the table the writer is appending to.
+    assert_eq!(fx.journal.len(), 1);
+    assert_eq!(core.journal_seq(), 1);
+    let [snapshot] = snapshots(&fx).try_into().expect("exactly one snapshot");
+    assert_eq!(snapshot.game_id(), 1);
+    assert_eq!(snapshot.moves, core.view(handle).unwrap().game.moves());
+    assert_eq!(snapshot.clk_cs.len(), 4);
+    assert_eq!(
+        [snapshot.white_cs as i32, snapshot.black_cs as i32],
+        [
+            expected.remaining(Color::White),
+            expected.remaining(Color::Black)
+        ]
+    );
+    assert_eq!(snapshot.status, Status::Started);
+    // That snapshot alone rebuilds the same game in the next process.
+    let mut next = ShardCore::new(ShardConfig::default());
+    let again = recovered(&next.step(0, recover_input(snapshot, vec![])));
+    let (a, b) = (core.view(handle).unwrap(), next.view(again).unwrap());
+    assert_eq!(a.game.moves(), b.game.moves());
+    assert_eq!(a.clk_cs, b.clk_cs);
+    for color in [Color::White, Color::Black] {
+        assert_eq!(a.clock.remaining(color), b.clock.remaining(color));
+    }
+    // A game that is over at recovery has its End record instead: no snapshot.
+    let mut mated = ShardCore::new(ShardConfig::default());
+    let mut live = ShardCore::new(ShardConfig::default());
+    let h = new_game(&mut live, 1, 6_000, 0);
+    let mut tail = Vec::new();
+    for (i, uci) in ["f2f3", "e7e5", "g2g4", "d8h4"].iter().enumerate() {
+        let conn = if i % 2 == 0 { WC } else { BC };
+        tail.extend(move_records(
+            &live.step(10 + 10 * i as u64, mv(conn, h, uci, 10)),
+        ));
+    }
+    let fx = mated.step(50, recover_input(header_only_snapshot(1, 6_000, 0), tail));
+    assert!(snapshots(&fx).is_empty());
+    assert!(matches!(fx.journal.as_slice(), [JournalRec::End(_)]));
+}
+
+#[test]
+fn a_game_that_cannot_be_recovered_is_archived_as_aborted_not_dropped() {
+    let aborted = |fx: &Effects, id: u64| {
+        assert!(
+            matches!(fx.journal.as_slice(), [JournalRec::End(e)]
+                if e.game_id == id && e.status == Status::Aborted && e.outcome == Outcome::None),
+            "an End record keeps the next start from trying again: {:?}",
+            fx.journal
+        );
+        let [ended] = fx.ended.as_slice() else {
+            panic!("one archive entry");
+        };
+        assert_eq!(
+            (ended.header.game_id, ended.status, ended.outcome),
+            (id, Status::Aborted, Outcome::None)
+        );
+        assert_eq!(ended.moves.len(), ended.clk_cs.len());
+        assert_eq!(fx.metrics.games_recover_aborted, 1);
+        ended.clone()
+    };
+
+    // A journal with a gap cannot be replayed: archived without moves.
+    let mut core = ShardCore::new(ShardConfig::default());
+    let gap = MoveRec {
+        game_id: 2,
+        ply: 3,
+        packed_move: 12 | (28 << 6),
+        clk_after_cs: 1,
+        recv_ms: 0,
+    };
+    let fx = core.step(
+        500,
+        recover_input(header_only_snapshot(2, 6_000, 0), vec![gap]),
+    );
+    assert!(matches!(
+        fx.notices[0],
+        Notice::RecoverFailed { game_id: 2, .. }
+    ));
+    let ended = aborted(&fx, 2);
+    assert!(ended.moves.is_empty());
+    assert_eq!(ended.rating_hints, [1500, 1500]);
+    assert_eq!(core.games_in_memory(), 0);
+
+    // A shard that is full refuses a game it could replay: archived with its moves.
+    let (tail, _) = four_ply_journal();
+    let mut full = ShardCore::new(ShardConfig {
+        max_games: 0,
+        ..ShardConfig::default()
+    });
+    let fx = full.step(
+        500,
+        recover_input(header_only_snapshot(1, 6_000, 100), tail),
+    );
+    assert!(matches!(
+        fx.notices[0],
+        Notice::RecoverRefused {
+            why: Refusal::Capacity,
+            ..
+        }
+    ));
+    assert_eq!(aborted(&fx, 1).moves.len(), 4);
+
+    // A duplicate is a game that is alive, and a draining shard leaves the game in the journal
+    // for the next start: neither is archived.
+    let mut live = ShardCore::new(ShardConfig::default());
+    new_game(&mut live, 1, 6_000, 0);
+    let fx = live.step(0, recover_input(header_only_snapshot(1, 6_000, 0), vec![]));
+    assert!(fx.journal.is_empty() && fx.ended.is_empty());
+    live.step(1, Input::Drain { after_ms: 0 });
+    let fx = live.step(2, recover_input(header_only_snapshot(2, 6_000, 0), vec![]));
+    assert!(matches!(
+        fx.notices[0],
+        Notice::RecoverRefused {
+            why: Refusal::Draining,
+            ..
+        }
+    ));
+    assert!(fx.journal.is_empty() && fx.ended.is_empty());
+}
+
+#[test]
+fn snapshot_passes_wait_for_announced_recoveries() {
+    let mut core = ShardCore::new(ShardConfig::default());
+    core.step(0, Input::ExpectRecoveries { count: 2 });
+    core.step(0, Input::ExpectRecoveries { count: 1 });
+    assert_eq!(core.recoveries_pending(), 3, "announcements add up");
+
+    // No pass moves while a recovery is outstanding: it cannot wrap, so it cannot be confirmed
+    // and the old table cannot be dropped under a game that is not journaled yet.
+    let fx = pass_step(&mut core, 100, true);
+    let p = fx.snapshot.unwrap();
+    assert!(p.deferred && !p.wrapped && p.failed.is_none());
+    assert!(fx.journal.is_empty());
+
+    // Every outcome counts, refusals and failures too.
+    core.step(0, recover_input(header_only_snapshot(1, 6_000, 0), vec![]));
+    assert_eq!(core.recoveries_pending(), 2);
+    assert!(pass_step(&mut core, 100, false).snapshot.unwrap().deferred);
+    core.step(0, recover_input(header_only_snapshot(1, 6_000, 0), vec![]));
+    let gap = MoveRec {
+        game_id: 2,
+        ply: 3,
+        packed_move: 12 | (28 << 6),
+        clk_after_cs: 1,
+        recv_ms: 0,
+    };
+    core.step(
+        0,
+        recover_input(header_only_snapshot(2, 6_000, 0), vec![gap]),
+    );
+    assert_eq!(core.recoveries_pending(), 0);
+
+    let fx = pass_step(&mut core, 100, true);
+    let p = fx.snapshot.unwrap();
+    assert!(!p.deferred && p.wrapped && p.failed.is_none());
+    assert_eq!(snapshots(&fx).len(), 1, "game 1 is in the pass");
+
+    // An outcome nobody announced does not underflow.
+    core.step(0, recover_input(header_only_snapshot(9, 6_000, 0), vec![]));
+    assert_eq!(core.recoveries_pending(), 0);
+
+    // Shutdown is the last chance to journal every live game: it is never deferred.
+    core.step(0, Input::ExpectRecoveries { count: 5 });
+    let fx = core.step(1, Input::Shutdown);
+    let p = fx.snapshot.unwrap();
+    assert!(!p.deferred && p.wrapped);
+    assert_eq!(snapshots(&fx).len(), 2);
+}
+
+#[test]
+fn unsubscribe_by_id_frees_the_seat_without_a_handle() {
+    let mut core = ShardCore::new(ShardConfig::default());
+    let h = new_game(&mut core, 1, 18_000, 0);
+    core.step(
+        1,
+        Input::Subscribe {
+            conn: S1,
+            game_id: 1,
+            user: None,
+        },
+    );
+    assert_eq!(core.view(h).unwrap().spectators, 1);
+    core.step(
+        2,
+        Input::UnsubscribeId {
+            conn: S1,
+            game_id: 1,
+        },
+    );
+    assert_eq!(core.view(h).unwrap().spectators, 0);
+    // A game that does not exist (or is gone) is a no-op: no frame, no notice, no record.
+    let fx = core.step(
+        3,
+        Input::UnsubscribeId {
+            conn: S1,
+            game_id: 99,
+        },
+    );
+    assert!(fx.frames.is_empty() && fx.notices.is_empty() && fx.journal.is_empty());
+}
+
+#[test]
+fn a_queued_frame_pins_exactly_its_own_bytes() {
+    let mut core = ShardCore::new(ShardConfig::default());
+    let h = new_game(&mut core, 1, 18_000, 0);
+    core.step(
+        1,
+        Input::Subscribe {
+            conn: S1,
+            game_id: 1,
+            user: None,
+        },
+    );
+    // The frames of a stretch of play, kept the way a slow socket's queue keeps them.
+    let mut queue: Vec<Bytes> = Vec::new();
+    let mut t = 10;
+    for (i, uci) in [
+        "e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "g8f6", "d2d3", "f8c5",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let conn = if i % 2 == 0 { WC } else { BC };
+        let fx = core.step(t, mv(conn, h, uci, t));
+        queue.extend(fx.frames.into_iter().map(|f| f.bytes));
+        t += 10;
+    }
+    assert!(queue.len() >= 8);
+    let wire_bytes: usize = queue.iter().map(Bytes::len).sum();
+    // Each frame is the only owner of an allocation as long as its own text: taking it back as
+    // a `BytesMut` fails when it shares a block (the old split-off frames did) and shows the
+    // whole allocation otherwise.
+    let mut pinned = 0;
+    for frame in queue {
+        let len = frame.len();
+        let owned = frame
+            .try_into_mut()
+            .expect("a frame does not share a block with anything else");
+        assert_eq!(owned.capacity(), len);
+        pinned += owned.capacity();
+    }
+    assert_eq!(
+        pinned, wire_bytes,
+        "N queued frames pin the sum of their sizes"
+    );
+}
+
+#[test]
+fn the_scratch_buffer_is_released_after_a_big_frame() {
+    let mut buf = BytesMut::new();
+    let mut fx = Effects::default();
+    let mut seq = 0;
+    let cfg = ShardConfig::default();
+    let mut out = Out {
+        buf: &mut buf,
+        fx: &mut fx,
+        seq: &mut seq,
+        cfg: &cfg,
+    };
+    bytes::BufMut::put_bytes(out.buf, b' ', 3 * SCRATCH_KEEP);
+    out.send_conn(WC, None);
+    assert!(
+        out.buf.capacity() <= SCRATCH_KEEP,
+        "a big frame's buffer is not kept"
+    );
+    assert_eq!(out.fx.frames[0].bytes.len(), 3 * SCRATCH_KEEP);
+    bytes::BufMut::put_bytes(out.buf, b' ', 100);
+    out.send_conn(WC, None);
+    assert!(out.buf.is_empty());
+}
+
 #[test]
 fn finished_games_are_evicted_and_stale_handles_are_harmless() {
     let mut core = ShardCore::new(ShardConfig::default());

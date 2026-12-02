@@ -12,6 +12,9 @@ pub const CLOSE_SLOW: u16 = 4408;
 /// A newer socket of the same user pushed this one out (per-user socket cap). The client must
 /// not reconnect by itself: two tabs would evict each other forever.
 pub const CLOSE_REPLACED: u16 = 4409;
+/// The user's access was revoked by an operator (deny list): the client must not reconnect
+/// until told it may, and a new ticket would be refused as well.
+pub const CLOSE_REVOKED: u16 = 4403;
 /// The socket sent more than its token bucket allows.
 pub const CLOSE_RATE_LIMITED: u16 = 4429;
 /// The server is full, draining or shedding load: retry after the delay in the reason text.
@@ -45,10 +48,12 @@ pub enum CloseReason {
     WriteFailed = 10,
     /// The shard queue is closed: the process is stopping.
     ShardGone = 11,
+    /// The user is on the deny list (4403).
+    Revoked = 12,
 }
 
 impl CloseReason {
-    pub const ALL: [CloseReason; 11] = [
+    pub const ALL: [CloseReason; 12] = [
         CloseReason::PeerClosed,
         CloseReason::BadFrame,
         CloseReason::AuthFailed,
@@ -60,6 +65,7 @@ impl CloseReason {
         CloseReason::Draining,
         CloseReason::WriteFailed,
         CloseReason::ShardGone,
+        CloseReason::Revoked,
     ];
 
     pub const fn as_u8(self) -> u8 {
@@ -89,6 +95,7 @@ impl CloseReason {
             CloseReason::Draining => "draining",
             CloseReason::WriteFailed => "write",
             CloseReason::ShardGone => "shard_gone",
+            CloseReason::Revoked => "revoked",
         }
     }
 
@@ -103,6 +110,7 @@ impl CloseReason {
             CloseReason::RateLimited => Some(CLOSE_RATE_LIMITED),
             CloseReason::Overloaded | CloseReason::ShardGone => Some(CLOSE_OVERLOADED),
             CloseReason::Draining => Some(CLOSE_RESTART),
+            CloseReason::Revoked => Some(CLOSE_REVOKED),
         }
     }
 
@@ -120,6 +128,7 @@ impl CloseReason {
             CloseReason::Replaced => "replaced by a newer socket".to_owned(),
             CloseReason::RateLimited => "rate limited".to_owned(),
             CloseReason::Draining => "restart".to_owned(),
+            CloseReason::Revoked => "access revoked".to_owned(),
             CloseReason::PeerClosed | CloseReason::WriteFailed => String::new(),
         }
     }
@@ -150,6 +159,7 @@ mod tests {
         assert_eq!(CloseReason::Overloaded.code(), Some(4503));
         assert_eq!(CloseReason::Draining.code(), Some(1012));
         assert_eq!(CloseReason::BadFrame.code(), Some(4400));
+        assert_eq!(CloseReason::Revoked.code(), Some(4403));
         assert_eq!(CloseReason::PeerClosed.code(), None);
         assert_eq!(CloseReason::Overloaded.text(30), "retry-after=30");
     }

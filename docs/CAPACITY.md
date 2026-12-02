@@ -356,3 +356,23 @@ one journal table pair per writer (shared tables cannot rotate safely) except wh
 - BEGIN CONCURRENT with W = 2, `wal2` journal mode, and a smaller `wal_checkpoint(RESTART)`
   policy were not tried. The begin-concurrent library was taken from the existing build in the
   quizz repo (the same script and pinned commit), not rebuilt here.
+
+## Shard move path: exact-size frames (slice 6 fix, 2026-12-02)
+
+Command: `cargo test --release -p arena-server --test bench_move -- --ignored --nocapture`, five
+runs each, `ShardCore::step_into` only (no sockets), 2,000 games, 119,372 moves, two recipients per
+frame, reused `Effects`. Box: Apple M2 Pro, macOS (Darwin 25.6.0), release profile.
+
+| frame encoding | ns per move, five runs | median |
+|---|---|---|
+| `BytesMut::split().freeze()` of a 16 KiB block (before) | 464, 502, 476, 471, 460 | 471 |
+| scratch `BytesMut` + `Bytes::copy_from_slice` (after) | 486, 496, 477, 478, 479 | 479 |
+
+The difference of the medians is +1.7 % (inside the run-to-run spread of about 9 %), well below the
+10 % bound. What the change buys is memory, and that is checked by a test, not measured:
+`a_queued_frame_pins_exactly_its_own_bytes` (`src/shard/engine_tests.rs`) takes each queued
+frame back as a `BytesMut` (possible only when the frame owns its allocation) and asserts its
+capacity equals its length, so N queued frames pin the sum of their sizes. With the old encoding
+a queued frame pinned a whole 16 KiB block, so a slow socket holding about 128 frames pinned
+about 2 MiB (arithmetic, not measured). Not measured: the cost of the allocator calls under real
+load (jemalloc, 6 cores), which a soak at the D-20 goal size would show.

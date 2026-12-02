@@ -1,9 +1,11 @@
 //! The `arena` binary: loads the configuration, starts the shards and the WebSocket listener
 //! and runs until SIGTERM or SIGINT. SIGHUP re-reads the certificate, the key files and the
-//! keyring. `arena --check` validates the configuration and key files and exits.
+//! keyring, all or nothing. `arena --check` validates the configuration and key files and exits.
 //!
 //! The journal consumer is still the in-memory test double (`journal_double`): games are not
-//! persisted until the store of slices 4 and 7 replaces it.
+//! persisted until the store of slices 4 and 7 replaces it. The binary therefore **refuses to
+//! start** unless `--dev-memory-journal` (or `dev.memory_journal = true`) says that losing every
+//! game at a restart is intended.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -14,8 +16,10 @@ use arena_server::admin;
 use arena_server::auth::Auth;
 use arena_server::config::Config;
 use arena_server::conn::unix_ms;
+use arena_server::fdlimit::{self, FdCheck};
 use arena_server::journal_double::CommitDouble;
 use arena_server::registry::NoticeHandler;
+use arena_server::reload::reload_keys;
 use arena_server::server::Server;
 use arena_server::tls::TlsState;
 use tikv_jemallocator::Jemalloc;
@@ -28,14 +32,18 @@ static ALLOC: Jemalloc = Jemalloc;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
+const USAGE: &str = "usage: arena [--config PATH] [--check] [--dev-memory-journal]";
+
 struct Args {
     config: Option<PathBuf>,
     check: bool,
+    dev_memory_journal: bool,
 }
 
 fn parse_args() -> Result<Args, BoxError> {
     let mut config = std::env::var_os("ARENA_CONFIG").map(PathBuf::from);
     let mut check = false;
+    let mut dev_memory_journal = false;
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
         match arg.to_str() {
@@ -43,15 +51,15 @@ fn parse_args() -> Result<Args, BoxError> {
                 config = Some(PathBuf::from(args.next().ok_or("--config needs a path")?));
             }
             Some("--check") => check = true,
-            _ => {
-                return Err(format!(
-                    "unknown argument {arg:?}; usage: arena [--config PATH] [--check]"
-                )
-                .into());
-            }
+            Some("--dev-memory-journal") => dev_memory_journal = true,
+            _ => return Err(format!("unknown argument {arg:?}; {USAGE}").into()),
         }
     }
-    Ok(Args { config, check })
+    Ok(Args {
+        config,
+        check,
+        dev_memory_journal,
+    })
 }
 
 /// The process environment as UTF-8 pairs (a variable that is not UTF-8 is skipped, never a
@@ -115,15 +123,11 @@ fn load_keys(config: &Config, boot_ms: u64) -> Result<(Auth, TlsState), BoxError
     Ok((auth, tls))
 }
 
-/// SIGHUP: certificate, key and keyring files again. A failure keeps what is running.
+/// SIGHUP: certificate, key, keyring and resume key files again. Everything is validated first
+/// and swapped together; a failure of any one keeps all that is running.
 fn reload(args: &Args, auth: &Auth, tls: &TlsState) -> Result<(), BoxError> {
     let config = Config::load(args.config.as_deref(), env_pairs())?;
-    auth.reload(&config.auth)?;
-    tls.reload(
-        &config.tls.cert_file,
-        &config.tls.key_file,
-        config.tls.session_tickets,
-    )?;
+    reload_keys(&config, auth, tls)?;
     Ok(())
 }
 
@@ -133,6 +137,34 @@ async fn serve(config: Config, args: Args) -> Result<(), BoxError> {
     if args.check {
         println!("configuration and key files are valid");
         return Ok(());
+    }
+    if !config.allows_memory_journal(args.dev_memory_journal) {
+        return Err(
+            "refusing to start: the persistent store is not wired in yet, so games \
+                    would live in memory only and a restart would lose every one of them. \
+                    For development run with --dev-memory-journal (or dev.memory_journal = true)"
+                .into(),
+        );
+    }
+    tracing::error!(
+        "DEVELOPMENT MODE: the journal is an in-memory test double. Nothing is persisted and a \
+         restart loses every game. Do not run this in production"
+    );
+    match fdlimit::check(config.limits.max_sockets, fdlimit::soft_nofile()) {
+        FdCheck::Enough => {}
+        FdCheck::Unknown => {
+            tracing::info!("the open-file limit cannot be read on this platform; not checked");
+        }
+        FdCheck::TooLow { limit, required } => {
+            return Err(format!(
+                "the open-file limit is {limit} but limits.max_sockets = {max} needs {required} \
+                 (two per socket plus {margin}): raise LimitNOFILE (systemd) or `ulimit -n`, or \
+                 lower limits.max_sockets",
+                max = config.limits.max_sockets,
+                margin = fdlimit::MARGIN,
+            )
+            .into());
+        }
     }
     let (auth, tls) = (Arc::new(auth), Arc::new(tls));
     let listener = listen(config.listen.ws_addr, config.listen.backlog)?;
@@ -145,7 +177,6 @@ async fn serve(config: Config, args: Args) -> Result<(), BoxError> {
         listener,
         notices,
     )?;
-    tracing::warn!("journal consumer is the in-memory test double: games are not persisted");
     let double = CommitDouble::spawn(server.journals(), Duration::from_millis(5));
 
     let (admin_stop, mut admin_stopped) = watch::channel(false);
@@ -170,8 +201,8 @@ async fn serve(config: Config, args: Args) -> Result<(), BoxError> {
     loop {
         tokio::select! {
             _ = hup.recv() => match reload(&args, &auth, &tls) {
-                Ok(()) => tracing::info!("reloaded certificate, key and keyring"),
-                Err(error) => tracing::warn!(%error, "reload failed, keeping the running configuration"),
+                Ok(()) => tracing::info!("reloaded certificate, key, keyring and resume keys"),
+                Err(error) => tracing::warn!(%error, "reload failed, nothing was changed"),
             },
             _ = term.recv() => break,
             _ = int.recv() => break,

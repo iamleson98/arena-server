@@ -15,6 +15,16 @@
 //!   [`SnapshotProgress::wrapped`], (3) confirms the pass (drops the old table) only when
 //!   `Shared::rotation_confirmed` says the writer committed `seq_mark`. A capture failure sets
 //!   [`SnapshotProgress::failed`]: the pass never wraps and must not be confirmed.
+//! - Recovery: a recovered game's only durable copy is in the journal tables the process read at
+//!   start, and the first rotation drops the older one. So every successful `Input::Recover` of
+//!   a live game journals a `Snapshot` of it at once (into the writer's current table), and a
+//!   game that cannot be recovered (corrupt journal, shard full) is ended as aborted and unrated
+//!   (`End` record plus [`Ended`]) so it is archived and not silently lost. The driver sends
+//!   `Input::ExpectRecoveries { count }` before the `count` `Input::Recover`s of a shard; until
+//!   every outcome is known (`ShardCore::recoveries_pending() == 0`, mirrored by
+//!   `Shared::recoveries_pending`) a snapshot pass makes no progress and reports
+//!   [`SnapshotProgress::deferred`], so no rotation can drop the old table under a recovery that
+//!   has not been journaled yet.
 //! - Time is the process-wide monotonic clock (`shard::mono_now_cs`): shard time and the
 //!   `recv_cs` stamps of sockets must come from it.
 
@@ -172,6 +182,12 @@ pub enum Input {
         conn: ConnRef,
         game: GameHandle,
     },
+    /// [`Input::Unsubscribe`] for a socket that no longer has the game's handle (its cache
+    /// forgot it): the shard finds the game by id. A client can always leave a game.
+    UnsubscribeId {
+        conn: ConnRef,
+        game_id: u64,
+    },
     /// The client saw a gap in `v`: always answered with `full`.
     Resync {
         conn: ConnRef,
@@ -189,6 +205,12 @@ pub enum Input {
     /// The timer fired. The caller steps every already queued input first.
     Tick,
     Recover(Box<RecoverIn>),
+    /// `count` [`Input::Recover`]s follow. Until each of them has produced an outcome
+    /// ([`Notice::Recovered`], [`Notice::RecoverRefused`] or [`Notice::RecoverFailed`]) a
+    /// snapshot pass is deferred. Counts add up; send the exact number, or rotation stops.
+    ExpectRecoveries {
+        count: u32,
+    },
     /// Refuse new games and tell every connected client to reconnect after `after_ms`.
     Drain {
         after_ms: u32,
@@ -298,6 +320,8 @@ pub struct Metrics {
     pub heap_compactions: u64,
     pub panics: u64,
     pub spectator_refused: u64,
+    /// Games that could not be recovered and were ended as aborted (archived, unrated).
+    pub games_recover_aborted: u64,
 }
 
 impl Metrics {
@@ -316,6 +340,7 @@ impl Metrics {
         self.heap_compactions += o.heap_compactions;
         self.panics += o.panics;
         self.spectator_refused += o.spectator_refused;
+        self.games_recover_aborted += o.games_recover_aborted;
     }
 }
 
@@ -353,6 +378,9 @@ pub struct SnapshotProgress {
     /// A game whose snapshot could not be captured: the pass failed, it does not wrap and
     /// is never confirmed. The driver aborts the rotation and starts again with `begin`.
     pub failed: Option<u64>,
+    /// Recoveries are still pending (`Input::ExpectRecoveries`): the step did nothing. Repeat
+    /// it once `Shared::recoveries_pending` is zero.
+    pub deferred: bool,
 }
 
 impl Effects {

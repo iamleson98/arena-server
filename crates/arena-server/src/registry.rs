@@ -4,13 +4,16 @@
 //!   a slot is reused with a new generation, so a frame meant for the old occupant is dropped.
 //! * Each socket owns a bounded `mpsc<Bytes>`; the registry holds the only sender, so removing
 //!   the entry ends the socket's queue. The shard `try_send`s; a full queue closes that socket
-//!   with 4408 (the runner calls [`ConnSink::overflow`]).
+//!   with 4408 (the runner calls [`ConnSink::overflow`]). "Full" means 128 frames **or** the byte
+//!   cap (`outbound_queue_bytes`): the socket task gives the bytes back as it takes frames out
+//!   ([`ConnShared::frame_taken`]).
 //! * Liveness is one `AtomicU32` per socket (`last_seen`, seconds). One sweeper per registry shard
 //!   runs every few seconds and closes sockets silent for longer than the idle timeout; there is
 //!   no per-socket timer.
 //! * A user index (`user -> sockets, oldest first`) enforces the per-user socket cap: when a user
-//!   opens one socket too many the oldest one that holds no game is closed with 4409. Slice 7's lobby finds a user's
-//!   socket with [`Registry::newest_conn`] to put into `PlayerInit::conn`.
+//!   opens one socket too many the oldest one that holds no game is closed with 4409. Slice 7's
+//!   lobby finds a user's socket with [`Registry::newest_conn`] to put into `PlayerInit::conn`.
+//!   [`Registry::close_user`] closes every socket of a user (the deny list, 4403).
 //!
 //! Lock order: a registry shard lock and a user-index lock are never held together.
 
@@ -28,11 +31,38 @@ use crate::close::CloseReason;
 use crate::shard::{ConnRef, ConnSink, Delivery, GameHandle, Notice};
 use crate::wire;
 
-/// Game handles a socket remembers; the oldest is forgotten beyond this.
-const MAX_HANDLES: usize = 16;
+/// Game handles a socket remembers; the oldest is forgotten beyond this. The socket task lets a
+/// client hold at most `conn::MAX_SUBS` (16) subscriptions, so the cache has room for those
+/// plus the games a lobby bound to the socket. A forgotten handle is harmless: an unsubscribe
+/// does not need it (`Input::UnsubscribeId`) and a command on it is answered `err gone`.
+const MAX_HANDLES: usize = 32;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A set of shard indexes, so `ConnGone` reaches exactly the shards a socket was involved with.
+#[derive(Default)]
+pub struct ShardSet {
+    words: Vec<u64>,
+}
+
+impl ShardSet {
+    pub fn insert(&mut self, shard: usize) {
+        let word = shard / 64;
+        if self.words.len() <= word {
+            self.words.resize(word + 1, 0);
+        }
+        self.words[word] |= 1 << (shard % 64);
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        self.words.iter().enumerate().flat_map(|(w, &bits)| {
+            (0..64)
+                .filter(move |b| bits & (1 << b) != 0)
+                .map(move |b| w * 64 + b)
+        })
+    }
 }
 
 /// What a socket task and the registry share about one socket.
@@ -41,6 +71,11 @@ pub struct ConnShared {
     reason: AtomicU8,
     wake: Notify,
     handles: Mutex<Vec<(u64, GameHandle)>>,
+    /// Every shard a game was ever bound to this socket from (never shrinks while the socket
+    /// lives): the shards that must hear `ConnGone` even if the socket never wrote to them.
+    bound_shards: Mutex<ShardSet>,
+    /// Bytes of the frames sitting in the socket's queue.
+    queued_bytes: AtomicUsize,
 }
 
 impl ConnShared {
@@ -50,6 +85,25 @@ impl ConnShared {
             reason: AtomicU8::new(0),
             wake: Notify::new(),
             handles: Mutex::new(Vec::new()),
+            bound_shards: Mutex::new(ShardSet::default()),
+            queued_bytes: AtomicUsize::new(0),
+        }
+    }
+
+    /// The socket task took a frame of `len` bytes out of its queue.
+    pub fn frame_taken(&self, len: usize) {
+        self.queued_bytes.fetch_sub(len, Ordering::Relaxed);
+    }
+
+    /// Bytes currently queued for the socket.
+    pub fn queued_bytes(&self) -> usize {
+        self.queued_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Adds the shards of every game ever bound to this socket to `into`.
+    pub fn collect_bound_shards(&self, into: &mut ShardSet) {
+        for shard in lock(&self.bound_shards).iter() {
+            into.insert(shard);
         }
     }
 
@@ -86,6 +140,7 @@ impl ConnShared {
 
     /// Remembers the handle the shard gave this socket for `game_id` (from `Notice::Bound`).
     pub fn bind(&self, game_id: u64, handle: GameHandle) {
+        lock(&self.bound_shards).insert(usize::from(handle.shard));
         let mut handles = lock(&self.handles);
         if let Some(entry) = handles.iter_mut().find(|(id, _)| *id == game_id) {
             entry.1 = handle;
@@ -118,6 +173,30 @@ struct Entry {
     tx: mpsc::Sender<Bytes>,
     shared: Arc<ConnShared>,
     user: u64,
+}
+
+impl Entry {
+    /// Non-blocking enqueue, refused when the queue holds `max_bytes` already. The frame is
+    /// charged first and given back when it is not queued, so the count never undercounts.
+    fn offer(&self, frame: Bytes, max_bytes: usize) -> Delivery {
+        let len = frame.len();
+        let queued = self.shared.queued_bytes.fetch_add(len, Ordering::Relaxed);
+        // A frame into an empty queue always fits: a `full` is never refused for its own size.
+        if queued > 0 && queued.saturating_add(len) > max_bytes {
+            self.shared.frame_taken(len);
+            return Delivery::Full;
+        }
+        match self.tx.try_send(frame) {
+            Ok(()) => Delivery::Sent,
+            Err(error) => {
+                self.shared.frame_taken(len);
+                match error {
+                    TrySendError::Full(_) => Delivery::Full,
+                    TrySendError::Closed(_) => Delivery::Gone,
+                }
+            }
+        }
+    }
 }
 
 struct Slot {
@@ -156,13 +235,15 @@ pub struct Registry {
     live: AtomicUsize,
     users: Box<[Mutex<UserMap>]>,
     queue_depth: usize,
+    queue_bytes: usize,
     per_user: usize,
     epoch: Instant,
 }
 
 impl Registry {
-    /// `shards` is rounded up to a power of two.
-    pub fn new(shards: usize, queue_depth: usize, per_user: usize) -> Self {
+    /// `shards` is rounded up to a power of two. A socket's queue holds `queue_depth` frames and
+    /// `queue_bytes` bytes at most.
+    pub fn new(shards: usize, queue_depth: usize, queue_bytes: usize, per_user: usize) -> Self {
         let n = shards.max(1).next_power_of_two();
         Self {
             shards: (0..n).map(|_| Mutex::default()).collect(),
@@ -172,6 +253,7 @@ impl Registry {
             live: AtomicUsize::new(0),
             users: (0..n).map(|_| Mutex::default()).collect(),
             queue_depth: queue_depth.max(1),
+            queue_bytes: queue_bytes.max(1),
             per_user: per_user.max(1),
             epoch: Instant::now(),
         }
@@ -308,18 +390,27 @@ impl Registry {
 
     /// Non-blocking enqueue, as a game shard does it.
     pub fn try_send(&self, conn: ConnRef, frame: &Bytes) -> Delivery {
-        self.with_entry(conn, |e| match e.tx.try_send(frame.clone()) {
-            Ok(()) => Delivery::Sent,
-            Err(TrySendError::Full(_)) => Delivery::Full,
-            Err(TrySendError::Closed(_)) => Delivery::Gone,
-        })
-        .unwrap_or(Delivery::Gone)
+        self.with_entry(conn, |e| e.offer(frame.clone(), self.queue_bytes))
+            .unwrap_or(Delivery::Gone)
     }
 
     /// Asks the socket to close for `reason`; false when it is gone or already closing.
     pub fn close(&self, conn: ConnRef, reason: CloseReason) -> bool {
         self.with_entry(conn, |e| e.shared.request_close(reason))
             .unwrap_or(false)
+    }
+
+    /// Asks every socket of `user` to close for `reason`; how many it asked. The user index is
+    /// copied first, so no registry lock is held while the sockets are woken.
+    pub fn close_user(&self, user: u64, reason: CloseReason) -> usize {
+        let sockets: Vec<Arc<ConnShared>> = lock(self.user_shard(user))
+            .get(&user)
+            .map(|c| c.iter().map(|c| Arc::clone(&c.shared)).collect())
+            .unwrap_or_default();
+        sockets
+            .iter()
+            .filter(|shared| shared.request_close(reason))
+            .count()
     }
 
     /// Caches the game handle the shard gave `conn`.
@@ -393,7 +484,7 @@ impl Registry {
         self.for_each(|_, e| {
             buf.clear();
             wire::write_reconnect(&mut buf, rng.random_range(0..=spread_ms));
-            if e.tx.try_send(buf.split().freeze()).is_ok() {
+            if e.offer(Bytes::copy_from_slice(&buf), self.queue_bytes) == Delivery::Sent {
                 sent += 1;
             }
         });
@@ -463,7 +554,7 @@ mod tests {
     use super::*;
 
     fn registry(per_user: usize) -> Registry {
-        Registry::new(4, 4, per_user)
+        Registry::new(4, 4, 1 << 20, per_user)
     }
 
     fn frame(text: &str) -> Bytes {
@@ -513,6 +604,89 @@ mod tests {
         assert_eq!(r.try_send(reg.conn, &frame("c")), Delivery::Sent);
         drop(reg.rx);
         assert_eq!(r.try_send(reg.conn, &frame("d")), Delivery::Gone);
+    }
+
+    #[tokio::test]
+    async fn the_queue_is_bounded_by_bytes_as_well_as_frames() {
+        // 100 frames deep, 1,000 bytes: the byte cap bites first.
+        let r = Registry::new(4, 100, 1_000, 4);
+        let mut reg = r.register(1);
+        let of = |n: usize| Bytes::from(vec![b' '; n]);
+        assert_eq!(r.try_send(reg.conn, &of(400)), Delivery::Sent);
+        assert_eq!(r.try_send(reg.conn, &of(400)), Delivery::Sent);
+        assert_eq!(reg.shared.queued_bytes(), 800);
+        assert_eq!(
+            r.try_send(reg.conn, &of(400)),
+            Delivery::Full,
+            "1,200 bytes would pass the cap"
+        );
+        assert_eq!(
+            reg.shared.queued_bytes(),
+            800,
+            "a refused frame is not charged"
+        );
+        assert_eq!(r.try_send(reg.conn, &of(200)), Delivery::Sent);
+        // The socket task gives bytes back as it takes frames out.
+        let first = reg.rx.recv().await.unwrap();
+        reg.shared.frame_taken(first.len());
+        assert_eq!(reg.shared.queued_bytes(), 600);
+        assert_eq!(r.try_send(reg.conn, &of(400)), Delivery::Sent);
+        // Draining the queue empties the count; then even a frame over the cap fits once
+        // (a `full` is never refused for its own size).
+        while let Ok(frame) = reg.rx.try_recv() {
+            reg.shared.frame_taken(frame.len());
+        }
+        assert_eq!(reg.shared.queued_bytes(), 0);
+        assert_eq!(r.try_send(reg.conn, &of(5_000)), Delivery::Sent);
+        assert_eq!(r.try_send(reg.conn, &of(1)), Delivery::Full);
+        // A closed queue gives the charge back too.
+        let mut gone = r.register(2);
+        gone.rx.close();
+        assert_eq!(r.try_send(gone.conn, &of(10)), Delivery::Gone);
+        assert_eq!(gone.shared.queued_bytes(), 0);
+    }
+
+    #[test]
+    fn close_user_closes_every_socket_of_that_user_only() {
+        let r = registry(4);
+        let a = r.register(7);
+        let b = r.register(7);
+        let other = r.register(8);
+        assert_eq!(r.close_user(7, CloseReason::Revoked), 2);
+        assert_eq!(a.shared.close_reason(), Some(CloseReason::Revoked));
+        assert_eq!(b.shared.close_reason(), Some(CloseReason::Revoked));
+        assert!(other.shared.close_reason().is_none());
+        assert_eq!(r.close_user(7, CloseReason::Revoked), 0, "already closing");
+        assert_eq!(r.close_user(99, CloseReason::Revoked), 0, "no such user");
+    }
+
+    #[test]
+    fn bound_shards_are_remembered_even_after_the_handle_is_forgotten() {
+        let r = registry(4);
+        let a = r.register(1);
+        let handle = |shard, key| GameHandle {
+            shard,
+            key,
+            generation: 1,
+        };
+        r.bind(a.conn, 1, handle(5, 0));
+        a.shared.forget(1);
+        for g in 0..40u64 {
+            r.bind(a.conn, 100 + g, handle(9, 1));
+        }
+        let mut set = ShardSet::default();
+        a.shared.collect_bound_shards(&mut set);
+        assert_eq!(set.iter().collect::<Vec<_>>(), vec![5, 9]);
+    }
+
+    #[test]
+    fn shard_set_tracks_any_shard_index() {
+        let mut set = ShardSet::default();
+        assert_eq!(set.iter().count(), 0);
+        for s in [0, 5, 63, 64, 200, 5] {
+            set.insert(s);
+        }
+        assert_eq!(set.iter().collect::<Vec<_>>(), vec![0, 5, 63, 64, 200]);
     }
 
     #[test]
@@ -630,6 +804,10 @@ mod tests {
         }
         assert_eq!(a.shared.handle(10), None, "oldest entries are forgotten");
         assert!(a.shared.handle(139).is_some());
+        assert!(
+            a.shared.handle(107).is_none() && a.shared.handle(108).is_some(),
+            "the cache keeps the newest 32"
+        );
         a.shared.forget(139);
         assert!(a.shared.handle(139).is_none());
         // Binding a dead socket is a no-op.

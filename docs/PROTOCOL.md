@@ -31,8 +31,8 @@ slices.
 
 | `t` | `d` | Notes |
 |---|---|---|
-| `sub` | `{"k":"game","id":"<g>"}` | Join as player (the ticket's user is one of the two) or spectator. Answered with `full`. Other `k` values belong to later slices and are ignored here. |
-| `unsub` | `{"k":"game","id":"<g>"}` | Leave. A player leaving counts as gone. |
+| `sub` | `{"k":"game","id":"<g>"}` | Join as player (the ticket's user is one of the two) or spectator. Answered with `full`. A socket holds **at most 16** subscriptions (each is a spectator seat on that game's shard): a 17th game is answered `err capacity` with that game's id, and subscribing again to a game already held is free (a fresh `full`). Other `k` values belong to later slices and are ignored here. |
+| `unsub` | `{"k":"game","id":"<g>"}` | Leave. A player leaving counts as gone. Always works for a game the socket subscribed to, even if the server's per-socket cache forgot its handle; leaving frees the seat (and one of the 16). A game that finished and left memory still counts until the client unsubscribes. |
 | `move` | `{"g","u":"e2e4","l"?:<lag_cs>,"v"?:<seen_v>}` | `l` is the client's lag claim in centiseconds, capped by the server at `min(claim, RTT, 100)`. `v`, if present, must not predate the last **move** event of the game (offers and other events do not make a move stale), else `err stale` plus a `full`. |
 | `resign`, `abort`, `draw-offer`, `draw-accept`, `draw-decline`, `claim-draw`, `flag`, `claim-abandon` | `{"g"}` | See section 4. |
 | `resync` | `{"g","v"}` | Always answered with `full`. |
@@ -57,7 +57,8 @@ Error codes: `gone` (unknown, finished-and-evicted or reused game handle), `notp
 `noclaim`, `cooldown` (offered again within 20 plies of an offer that was declined),
 `notflagged`, `claimearly`, `present` (opponent is connected), `away` (the socket was marked
 away; resubscribe), `displaced` (another socket of the user took over: this one now only
-watches), `busy` (draining), `capacity`.
+watches), `busy` (draining), `capacity` (a game's spectator cap, or the socket's 16
+subscriptions).
 
 Size: the largest frame the server sends is a `full` of an 18,000-ply game, about 90 KB (the
 move list is capped at that many plies). The connection layer's outbound write cap must be at
@@ -114,7 +115,12 @@ Source: `crates/arena-server/src/{conn,auth,serve,admission,registry}.rs`.
    ```
    Anything else (silence, another message type, a binary frame, both credentials, a bad or
    replayed ticket) closes **4401** with the reason text `unauthorized`: the client is never told
-   which check failed. Fields the client adds (`sub`, `user`, `u`, ...) are ignored; the user of a
+   which check failed. Two refusals are told apart on purpose: a user on the operator's deny
+   list gets **4403** (a new ticket will not help) and a ticket refused only because the
+   server's replay set is full gets **4503** (the server is busy, the ticket was not used up).
+   While the server sheds load (writer lag) the decision to admit comes **after** this check: a
+   user who holds a live game is let in, anyone else gets 4503. A ticket that was verified and
+   then refused for shedding is spent: fetch a new one before retrying (a resume token is not). Fields the client adds (`sub`, `user`, `u`, ...) are ignored; the user of a
    socket comes only from the verified ticket or resume token and is the only identity ever
    passed to a game (the `sub` frame has no user field).
 4. **`hello`**, the first server frame after a good auth frame:
@@ -131,7 +137,7 @@ PASETO **v4.public** (Ed25519). Footer `{"kid":"<key id>"}` names the key in the
 
 | claim | rule |
 |---|---|
-| `sub` | the user id as a decimal string: canonical `u64`, no sign or leading zero, not `0` |
+| `sub` | the user id as a decimal string: canonical, no sign or leading zero, in **`1..=2^53-1`** (`9007199254740991`: the largest integer a JavaScript portal holds exactly; a larger id is refused as a bad claim) |
 | `name` | display name, 1 to 20 characters: Unicode letters and digits plus ASCII `space _ - .`; no leading, trailing or doubled space. Controls, bidi overrides and isolates, zero-width characters, combining marks and blank-looking letters (Hangul fillers) are refused, so the portal must send Unicode **NFC** (Vietnamese precomposed). Look-alike letters are not detected. |
 | `rh` | rating hint (number, optional, default 1500), rounded and clamped to 400..4000. It seeds the rating of a **new** user only and is ignored afterwards (D-09, owner to confirm). |
 | `iat`, `exp` | RFC 3339 strings, strict form `YYYY-MM-DDTHH:MM:SS[.f]` + `Z` or `+HH:MM`. `exp > iat` and `exp - iat <= 60 s`. |
@@ -175,16 +181,18 @@ portal. Rotating the server's resume key invalidates outstanding tokens the same
 | 1012 | the server is restarting (graceful stop) | reconnect after the `reconnect` delay |
 | 4400 | malformed, oversized or binary frame (section 1) | fix the bug; reconnect with backoff |
 | 4401 | not authenticated (see 5.1) | fetch a fresh ticket from the portal |
-| 4408 | slow consumer (outbound queue full, a write timed out) or heartbeat timeout | reconnect, `sub` again (a `full` answers) |
+| 4403 | the user is on the operator's deny list (a ban or kick): sent to every live socket of the user when it is put there, and to every login attempt until it ends | **do not reconnect**: a new ticket or resume token is refused the same way |
+| 4408 | slow consumer (outbound queue full: 128 frames or 256 KiB, whichever first; a write timed out) or heartbeat timeout | reconnect, `sub` again (a `full` answers) |
 | 4409 | a newer socket of the same user pushed this one out (at most 4 sockets per user; the oldest socket that holds no game goes first) | **do not reconnect by itself**: ask the user, or two tabs evict each other forever |
 | 4429 | rate limit | back off, reconnect |
-| 4503 | the server is full, draining or shedding load (`journal_age`); the reason text is `retry-after=<seconds>` | retry after that delay plus jitter |
+| 4503 | the server is full, draining or shedding load (`journal_age`), or its replay set is full; the reason text is `retry-after=<seconds>` | retry after that delay plus jitter (with a new ticket if the first was verified) |
 
 A close frame is followed by the peer's reply or one second at most. A connection can also be
 dropped without a close frame: before TLS when the address has too many connections (200,
 IPv6 per /64) or the network (IPv4 /24, IPv6 /64) opens connections faster than 20 per second
-(burst 40), or when the server holds its maximum of sockets or TLS handshakes in flight. Treat
-a failed connect like 4503: back off with jitter.
+(burst 40; **five times that for the first 90 seconds after the server started**, the reconnect
+storm window), or when the server holds its maximum of sockets or TLS handshakes in flight
+(overall, or 64 from one network). Treat a failed connect like 4503: back off with jitter.
 
 ### 5.6 Reconnect and drain
 

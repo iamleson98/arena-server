@@ -9,7 +9,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -194,6 +194,7 @@ impl JournalBuf {
 pub struct Shared {
     pub journal: JournalBuf,
     totals: Mutex<Metrics>,
+    recoveries_pending: AtomicU32,
     rotation: Mutex<Option<SnapshotProgress>>,
     rotation_changed: Notify,
 }
@@ -201,6 +202,13 @@ pub struct Shared {
 impl Shared {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// Recoveries announced to the shard (`Input::ExpectRecoveries`) that have no outcome yet,
+    /// as of the runner's last loop iteration. The store driver starts no rotation pass while it
+    /// is above zero (the core defers the pass anyway, `SnapshotProgress::deferred`).
+    pub fn recoveries_pending(&self) -> u32 {
+        self.recoveries_pending.load(Ordering::Acquire)
     }
 
     /// Progress of the latest snapshot pass the runner stepped (`None` before any).
@@ -317,6 +325,9 @@ pub async fn run<C: MonoClock, S: ConnSink>(
             core.step_into(now, Input::Tick, &mut fx);
         }
         wake = fx.next_wake;
+        shared
+            .recoveries_pending
+            .store(core.recoveries_pending(), Ordering::Release);
         if let Some(progress) = fx.snapshot {
             *shared
                 .rotation

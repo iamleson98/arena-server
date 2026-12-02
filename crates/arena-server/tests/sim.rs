@@ -22,6 +22,11 @@
 //!   exactly the committed prefix of the live game's moves (so every acked move that was
 //!   committed is present), the same position, and each side's clock equal to its stored value
 //!   after its last journaled move; it is paused until the side to move returns or 30 s pass.
+//! - every recovery of a running game journals a `Snapshot` of it (its only durable copy was in
+//!   the tables read at start), and a game recovered during a rotation pass, in a slot the pass
+//!   already left behind, survives the rotation and a second crash
+//!   (`recovered_games_survive_a_rotation_and_a_second_crash`, with and without the driver
+//!   announcing its recoveries).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -1579,6 +1584,27 @@ impl Sim {
                 Notice::Recovered { .. } => {
                     recovered.push(id);
                     expected.insert(id, (moves.clone(), clocks));
+                    // The recovery journaled the game again: the same moves and clocks.
+                    let own: Vec<&SnapshotRec> = fx
+                        .journal
+                        .iter()
+                        .filter_map(|r| match r {
+                            JournalRec::Snapshot(s) if s.game_id() == id => Some(s),
+                            _ => None,
+                        })
+                        .collect();
+                    let [again] = own.as_slice() else {
+                        self.fail(&format!(
+                            "game {id}: recovery journaled {} snapshots",
+                            own.len()
+                        ));
+                    };
+                    self.check(
+                        again.moves == moves && [again.white_cs, again.black_cs] == clocks,
+                        &format!(
+                            "game {id}: the recovery snapshot differs from the recovered game"
+                        ),
+                    );
                 }
                 Notice::RecoverFailed { error, .. } => {
                     self.fail(&format!("recover of {id} failed: {error}"))
@@ -1675,4 +1701,265 @@ fn the_same_seed_replays_identically() {
         (a.live_at_crash, a.recovered, a.acked_committed_checked),
         (b.live_at_crash, b.recovered, b.acked_committed_checked)
     );
+}
+
+// ---- recovery during rotation ------------------------------------------------------------
+
+/// The journal store as the rotation contract describes it: two tables, a writer appending to
+/// the active one, `begin_rotation` (switch), `finish_rotation` (drop the older table), and
+/// recovery reading the inactive then the active table.
+#[derive(Default)]
+struct Tables {
+    tables: [Vec<JournalRec>; 2],
+    active: usize,
+}
+
+impl Tables {
+    fn commit(&mut self, fx: &Effects) {
+        self.tables[self.active].extend(fx.journal.iter().cloned());
+    }
+
+    fn begin_rotation(&mut self) {
+        self.active ^= 1;
+    }
+
+    fn finish_rotation(&mut self) {
+        self.tables[self.active ^ 1].clear();
+    }
+
+    /// One `Recover` per live game found in the tables.
+    fn recoveries(&self) -> Vec<RecoverIn> {
+        #[derive(Default)]
+        struct Log {
+            header: Option<CreateRec>,
+            snapshot: Option<SnapshotRec>,
+            tail: Vec<MoveRec>,
+            ended: bool,
+        }
+        let mut logs: BTreeMap<u64, Log> = BTreeMap::new();
+        for rec in self.tables[self.active ^ 1]
+            .iter()
+            .chain(&self.tables[self.active])
+        {
+            match rec {
+                JournalRec::Create(c) => {
+                    logs.entry(c.game_id).or_default().header = Some(c.clone())
+                }
+                JournalRec::Snapshot(s) => {
+                    let log = logs.entry(s.game_id()).or_default();
+                    log.snapshot = Some(s.clone());
+                    log.tail.clear();
+                }
+                JournalRec::Move(m) => logs.entry(m.game_id).or_default().tail.push(m.clone()),
+                JournalRec::End(e) => logs.entry(e.game_id).or_default().ended = true,
+            }
+        }
+        let player = |name: &str| PlayerInit {
+            name: name.into(),
+            rating: 1500,
+            conn: None,
+        };
+        logs.into_values()
+            .filter(|log| !log.ended)
+            .filter_map(|log| {
+                let snapshot = log.snapshot.or_else(|| {
+                    let header = log.header?;
+                    let start = ClockConfig::new(header.initial_cs, header.increment_cs).start_cs();
+                    let start = u32::try_from(start).ok()?;
+                    Some(SnapshotRec {
+                        header,
+                        moves: Vec::new(),
+                        clk_cs: Vec::new(),
+                        white_cs: start,
+                        black_cs: start,
+                        status: CStatus::Started,
+                    })
+                })?;
+                Some(RecoverIn {
+                    snapshot,
+                    tail: log.tail,
+                    white: player("w"),
+                    black: player("b"),
+                })
+            })
+            .collect()
+    }
+}
+
+const PLAYED: [&str; 4] = ["e2e4", "e7e5", "g1f3", "b8c6"];
+
+fn uci_move(conn: ConnRef, game: GameHandle, uci: &str, at: u64) -> Input {
+    Input::Move(MoveIn {
+        conn,
+        game,
+        mv: MoveSpec::Uci(UciBuf::new(uci).unwrap()),
+        recv_cs: at,
+        lag_claim_cs: None,
+        server_rtt_cs: None,
+        expected_v: None,
+    })
+}
+
+/// A first process plays four plies in each of `games` games and crashes; the tables hold
+/// everything it journaled.
+fn first_process(games: u64) -> Tables {
+    let mut tables = Tables::default();
+    let mut core = ShardCore::new(ShardConfig::default());
+    for id in 1..=games {
+        let (w, b) = (
+            ConnRef {
+                idx: 2 * id as u32,
+                generation: 1,
+            },
+            ConnRef {
+                idx: 2 * id as u32 + 1,
+                generation: 1,
+            },
+        );
+        let player = |name: &str, conn| PlayerInit {
+            name: name.into(),
+            rating: 1500,
+            conn: Some(conn),
+        };
+        let fx = core.step(
+            0,
+            Input::CreateGame(Box::new(CreateGame {
+                header: CreateRec {
+                    game_id: id,
+                    white: 10 * id,
+                    black: 10 * id + 1,
+                    initial_cs: 18_000,
+                    increment_cs: 0,
+                    rated: false,
+                    perf: 1,
+                    start_ms: 0,
+                    flags: 0,
+                    source_id: 0,
+                },
+                white: player("w", w),
+                black: player("b", b),
+            })),
+        );
+        tables.commit(&fx);
+        let handle = core.handle_of(id).unwrap();
+        for (i, uci) in PLAYED.iter().enumerate() {
+            let at = 10 + 10 * i as u64;
+            let fx = core.step(
+                at,
+                uci_move(if i % 2 == 0 { w } else { b }, handle, uci, at),
+            );
+            tables.commit(&fx);
+        }
+    }
+    tables
+}
+
+/// Everything in `tables` that recovery would find: game id to its moves.
+fn recoverable(tables: &Tables) -> BTreeMap<u64, Vec<u16>> {
+    let mut core = ShardCore::new(ShardConfig::default());
+    let mut found = BTreeMap::new();
+    for r in tables.recoveries() {
+        let id = r.snapshot.game_id();
+        let fx = core.step(0, Input::Recover(Box::new(r)));
+        assert!(
+            fx.notices
+                .iter()
+                .any(|n| matches!(n, Notice::Recovered { .. })),
+            "game {id} does not recover"
+        );
+        let view = core.view(core.handle_of(id).unwrap()).unwrap();
+        found.insert(id, view.game.moves().to_vec());
+    }
+    found
+}
+
+#[test]
+fn recovered_games_survive_a_rotation_and_a_second_crash() {
+    let expected: Vec<u16> = {
+        let mut game = Game::new();
+        PLAYED
+            .iter()
+            .map(|uci| {
+                let packed = game
+                    .legal_moves()
+                    .into_iter()
+                    .find(|&m| game::format_uci(m).is_ok_and(|text| text == *uci))
+                    .unwrap();
+                let by = game.turn();
+                game.apply(Cmd::Move { by, packed }).unwrap();
+                packed
+            })
+            .collect()
+    };
+    for announce in [false, true] {
+        let mut tables = first_process(3);
+        assert_eq!(
+            recoverable(&tables).len(),
+            3,
+            "the first crash loses nothing"
+        );
+
+        // Second process: the driver recovers game by game and a rotation starts meanwhile.
+        let mut core = ShardCore::new(ShardConfig::default());
+        let plans = tables.recoveries();
+        assert_eq!(plans.len(), 3);
+        let mut plans = plans.into_iter();
+        let mut recover = |core: &mut ShardCore, tables: &mut Tables| {
+            let fx = core.step(5_000, Input::Recover(Box::new(plans.next().unwrap())));
+            assert!(
+                fx.notices
+                    .iter()
+                    .any(|n| matches!(n, Notice::Recovered { .. }))
+            );
+            tables.commit(&fx);
+        };
+        if announce {
+            core.step(5_000, Input::ExpectRecoveries { count: 3 });
+        }
+        recover(&mut core, &mut tables);
+        recover(&mut core, &mut tables);
+        // The writer switches tables and the pass begins with only two of three games back.
+        tables.begin_rotation();
+        let fx = core.step(
+            5_001,
+            Input::Snapshot {
+                limit: 100,
+                begin: true,
+            },
+        );
+        let progress = fx.snapshot.unwrap();
+        tables.commit(&fx);
+        if announce {
+            // One recovery is outstanding: the pass does nothing and cannot wrap.
+            assert!(progress.deferred && !progress.wrapped, "{progress:?}");
+            assert!(fx.journal.is_empty());
+            recover(&mut core, &mut tables);
+            let fx = core.step(
+                5_002,
+                Input::Snapshot {
+                    limit: 100,
+                    begin: true,
+                },
+            );
+            assert!(fx.snapshot.unwrap().wrapped);
+            tables.commit(&fx);
+        } else {
+            // A driver that does not announce: the pass wraps over the two games, and the
+            // third is recovered afterwards, into a slot the pass has already left behind.
+            assert!(progress.wrapped && !progress.deferred);
+            recover(&mut core, &mut tables);
+        }
+        // The pass is confirmed and the older table dropped ...
+        tables.finish_rotation();
+        // ... and the process crashes again. Every game must still be there, move for move.
+        let found = recoverable(&tables);
+        assert_eq!(
+            found.keys().copied().collect::<Vec<_>>(),
+            [1, 2, 3],
+            "announce = {announce}: a recovered game was lost by the rotation"
+        );
+        for (id, moves) in &found {
+            assert_eq!(moves, &expected, "announce = {announce}, game {id}");
+        }
+    }
 }

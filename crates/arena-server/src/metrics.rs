@@ -38,6 +38,12 @@ pub struct Metrics {
     pub gone_errs_total: AtomicU64,
     /// Heartbeats answered.
     pub pings_total: AtomicU64,
+    /// Sockets admitted while the server shed load because their user holds a live game.
+    pub shed_admitted_total: AtomicU64,
+    /// `sub` frames refused because the socket held its 16 subscriptions already.
+    pub subs_refused_total: AtomicU64,
+    /// Socket tasks that ended in a panic (their registry entry was still removed).
+    pub task_panics_total: AtomicU64,
 }
 
 pub fn inc(counter: &AtomicU64) {
@@ -82,7 +88,7 @@ impl Metrics {
         &self,
         mut f: impl FnMut(&'static str, Option<(&'static str, &'static str)>, u64),
     ) {
-        let plain: [(&'static str, &AtomicU64); 12] = [
+        let plain: [(&'static str, &AtomicU64); 15] = [
             ("arena_conn_accepted_total", &self.accepted_total),
             ("arena_conn_accept_errors_total", &self.accept_errors_total),
             ("arena_conn_tls_failed_total", &self.tls_failed_total),
@@ -95,6 +101,9 @@ impl Metrics {
             ("arena_conn_frames_in_total", &self.frames_in_total),
             ("arena_conn_frames_out_total", &self.frames_out_total),
             ("arena_conn_gone_errs_total", &self.gone_errs_total),
+            ("arena_conn_shed_admitted_total", &self.shed_admitted_total),
+            ("arena_conn_subs_refused_total", &self.subs_refused_total),
+            ("arena_conn_task_panics_total", &self.task_panics_total),
         ];
         for (name, counter) in plain {
             f(name, None, get(counter));
@@ -141,7 +150,7 @@ mod tests {
         m.visit(|name, label, value| seen.push((name, label, value)));
         assert_eq!(
             seen.len(),
-            13 + Refusal::ALL.len() + Reject::ALL.len() + CloseReason::ALL.len()
+            16 + Refusal::ALL.len() + Reject::ALL.len() + CloseReason::ALL.len()
         );
         let value = |name: &str, label: Option<(&str, &str)>| {
             seen.iter()

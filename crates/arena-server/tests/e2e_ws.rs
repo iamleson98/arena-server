@@ -3,6 +3,7 @@
 //! is a later slice) and played to mate, the journal commit gate, resume tokens, slow consumers,
 //! hostile first frames and the admission limits.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,7 +13,7 @@ use arena_server::admission::Refusal;
 use arena_server::auth::{Auth, Keyring, ResumeKeys, TicketSigner, TicketSpec};
 use arena_server::close::CloseReason;
 use arena_server::config::Config;
-use arena_server::conn::unix_ms;
+use arena_server::conn::{LiveGames, NoLiveGames, unix_ms};
 use arena_server::journal_double::commit_all;
 use arena_server::metrics::get;
 use arena_server::registry::{NoticeHandler, RegistrySink};
@@ -43,6 +44,10 @@ struct Harness {
 
 impl Harness {
     async fn start(tweak: impl FnOnce(&mut Config)) -> Self {
+        Self::start_with(tweak, Arc::new(NoLiveGames)).await
+    }
+
+    async fn start_with(tweak: impl FnOnce(&mut Config), live: Arc<dyn LiveGames>) -> Self {
         let mut config = Config::default();
         config.shards.count = 4;
         config.shards.queue = 256;
@@ -81,7 +86,7 @@ impl Harness {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let notices: NoticeHandler = Arc::new(|_| {});
-        let server = Server::start(&config, auth, tls, listener, notices).unwrap();
+        let server = Server::start_with(&config, auth, tls, listener, notices, live).unwrap();
         Self {
             server: Some(server),
             signer,
@@ -751,4 +756,194 @@ async fn hostile_random_first_frames_never_break_the_server() {
     // ... and the server still serves.
     let (_client, hello) = h.login(1, "still-here").await;
     assert_eq!(hello["t"], "hello");
+}
+
+/// The lobby's answer to "does this user hold a live game?", for the tests.
+struct Playing(HashSet<u64>);
+
+impl LiveGames for Playing {
+    fn has_live_game(&self, user: u64) -> bool {
+        self.0.contains(&user)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn while_shedding_only_users_with_a_live_game_are_admitted() {
+    let h = Harness::start_with(|_| {}, Arc::new(Playing(HashSet::from([1001])))).await;
+    let (_alice, hello) = h.login(1001, "alice").await;
+    let resume = hello["d"]["resume"].as_str().unwrap().to_owned();
+    h.server().ctx.admission.set_shedding(true);
+
+    // A newcomer is turned away, after the ticket was checked (4503, not 4401).
+    let mut bob = h.connect().await;
+    bob.send(json!({"t": "auth", "d": {"ticket": h.ticket(2002, "bob")}}))
+        .await;
+    let (code, reason) = bob.closed().await.expect("close frame");
+    assert_eq!((code, reason.as_str()), (4503, "retry-after=30"));
+
+    // Alice, who holds a live game, is let back in: with her resume token ...
+    let mut again = h.connect().await;
+    again
+        .send(json!({"t": "auth", "d": {"resume": resume}}))
+        .await;
+    let hello = again.recv().await;
+    assert_eq!(
+        (hello["t"].as_str(), hello["d"]["u"].as_str()),
+        (Some("hello"), Some("1001"))
+    );
+    // ... or with a fresh ticket.
+    let mut third = h.connect().await;
+    third
+        .send(json!({"t": "auth", "d": {"ticket": h.ticket(1001, "alice")}}))
+        .await;
+    assert_eq!(third.recv().await["t"], "hello");
+
+    // A bad ticket is still 4401, shedding or not.
+    let mut forged = h.connect().await;
+    forged
+        .send(json!({"t": "auth", "d": {"ticket": "v4.public.AAAA"}}))
+        .await;
+    assert_eq!(forged.closed().await.map(|c| c.0), Some(4401));
+
+    let m = &h.server().ctx.metrics;
+    assert_eq!(get(&m.refused_total[Refusal::Shed.index()]), 1);
+    assert_eq!(get(&m.shed_admitted_total), 2);
+    // When the writer catches up everyone is admitted again.
+    h.server().ctx.admission.set_shedding(false);
+    let (_bob, hello) = h.login(2002, "bob").await;
+    assert_eq!(hello["t"], "hello");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revoked_user_loses_sockets_and_logins_with_4403_until_cleared() {
+    let h = Harness::start(|_| {}).await;
+    let (mut mallory, hello) = h.login(666, "mallory").await;
+    let (mut other_tab, _) = h.login(666, "mallory").await;
+    let (mut alice, _) = h.login(1, "alice").await;
+    let resume = hello["d"]["resume"].as_str().unwrap().to_owned();
+
+    assert_eq!(h.server().ctx.revoke_user(666, u64::MAX).unwrap(), 2);
+    for socket in [&mut mallory, &mut other_tab] {
+        let (code, reason) = socket.closed().await.expect("close frame");
+        assert_eq!((code, reason.as_str()), (4403, "access revoked"));
+    }
+    alice.expect_silence(Duration::from_millis(200)).await;
+
+    // Neither a new ticket nor the resume token gets back in: 4403, not 4401, so the client
+    // knows a new ticket will not help.
+    let mut c = h.connect().await;
+    c.send(json!({"t": "auth", "d": {"ticket": h.ticket(666, "mallory")}}))
+        .await;
+    assert_eq!(c.closed().await.map(|c| c.0), Some(4403));
+    let mut c = h.connect().await;
+    c.send(json!({"t": "auth", "d": {"resume": resume}})).await;
+    assert_eq!(c.closed().await.map(|c| c.0), Some(4403));
+    let m = &h.server().ctx.metrics;
+    assert_eq!(
+        get(&m.auth_rejects_total[arena_server::auth::Reject::Revoked.index()]),
+        2
+    );
+    assert_eq!(get(&m.closed_total[CloseReason::Revoked.index()]), 4);
+
+    // Lifting the ban lets the user back in.
+    assert!(h.server().ctx.clear_revocation(666));
+    let (_back, hello) = h.login(666, "mallory").await;
+    assert_eq!(hello["t"], "hello");
+    h.wait_until("only two sockets are left", |s| s.ctx.registry.len() == 2)
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_replay_set_is_a_busy_server_not_a_bad_ticket() {
+    let h = Harness::start(|c| c.auth.replay_cap = 1).await;
+    let (_first, _) = h.login(1, "first").await;
+    let mut second = h.connect().await;
+    second
+        .send(json!({"t": "auth", "d": {"ticket": h.ticket(2, "second")}}))
+        .await;
+    let (code, reason) = second.closed().await.expect("close frame");
+    assert_eq!((code, reason.as_str()), (4503, "retry-after=30"));
+    let m = &h.server().ctx.metrics;
+    assert_eq!(
+        get(&m.auth_rejects_total[arena_server::auth::Reject::ReplayFull.index()]),
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_socket_cannot_take_more_than_sixteen_spectator_seats() {
+    let h = Harness::start(|_| {}).await;
+    let ids: Vec<u64> = (500..518).collect();
+    for &id in &ids {
+        h.create_game(id, (10_000 + id, "w"), (20_000 + id, "b"))
+            .await;
+    }
+    h.wait_until("all games exist", |s| {
+        s.shards
+            .iter()
+            .map(|shard| shard.shared.metrics().games_created)
+            .sum::<u64>()
+            == ids.len() as u64
+    })
+    .await;
+    let sub = |id: u64| json!({"t": "sub", "d": {"k": "game", "id": gid_text(id)}});
+    let unsub = |id: u64| json!({"t": "unsub", "d": {"k": "game", "id": gid_text(id)}});
+
+    let (mut greedy, _) = h.login(1, "greedy").await;
+    for &id in &ids[..16] {
+        greedy.send(sub(id)).await;
+        let full = greedy.recv_until("full").await;
+        assert_eq!(full["d"]["g"], gid_text(id).as_str());
+        assert_eq!(full["d"]["spec"], 1);
+    }
+    // The 17th and 18th are refused by the socket layer; no shard hears of them.
+    for &id in &ids[16..] {
+        greedy.send(sub(id)).await;
+        let err = greedy.recv_until("err").await;
+        assert_eq!(
+            (err["d"]["c"].as_str(), err["d"]["g"].as_str()),
+            (Some("capacity"), Some(gid_text(id).as_str()))
+        );
+    }
+    assert_eq!(get(&h.server().ctx.metrics.subs_refused_total), 2);
+    // Subscribing again to a game it holds is a fresh `full`, not a new seat.
+    greedy.send(sub(ids[3])).await;
+    assert_eq!(greedy.recv_until("full").await["d"]["spec"], 1);
+    // Leaving a game frees a seat: the 17th can now come in, the 18th still cannot.
+    greedy.send(unsub(ids[0])).await;
+    greedy.send(sub(ids[16])).await;
+    assert_eq!(
+        greedy.recv_until("full").await["d"]["g"],
+        gid_text(ids[16]).as_str()
+    );
+    greedy.send(sub(ids[17])).await;
+    assert_eq!(greedy.recv_until("err").await["d"]["c"], "capacity");
+
+    // The seat it left is really free on the shard, and the ones it holds are held: a second
+    // socket sees one spectator (the greedy one) in game 1 of the held ones and none in the
+    // game that was left.
+    let (mut probe, _) = h.login(2, "probe").await;
+    probe.send(sub(ids[0])).await;
+    assert_eq!(
+        probe.recv_until("full").await["d"]["spec"],
+        1,
+        "only the probe"
+    );
+    probe.send(sub(ids[1])).await;
+    assert_eq!(
+        probe.recv_until("full").await["d"]["spec"],
+        2,
+        "greedy and the probe"
+    );
+
+    // When the greedy socket goes, every seat it held goes with it.
+    drop(greedy);
+    h.wait_until("greedy is gone", |s| s.ctx.registry.len() == 1)
+        .await;
+    // `ConnGone` follows the removal from the registry by an instant.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    probe.send(sub(ids[2])).await;
+    assert_eq!(probe.recv_until("full").await["d"]["spec"], 1);
+    probe.send(sub(ids[1])).await;
+    assert_eq!(probe.recv_until("full").await["d"]["spec"], 1);
 }

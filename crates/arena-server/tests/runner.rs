@@ -3,10 +3,10 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
-use arena_core::codec::{CreateRec, JournalRec};
+use arena_core::codec::{CreateRec, JournalRec, SnapshotRec, Status};
 use arena_server::shard::{
     Action, ConnRef, ConnSink, CreateGame, Delivery, GameHandle, Input, ManualClock, MoveIn,
-    MoveSpec, Notice, PlayerInit, ShardConfig, ShardCore, Shared, UciBuf, run,
+    MoveSpec, Notice, PlayerInit, RecoverIn, ShardConfig, ShardCore, Shared, UciBuf, run,
 };
 use bytes::Bytes;
 use serde_json::Value;
@@ -391,6 +391,85 @@ async fn a_snapshot_pass_is_confirmed_only_after_its_mark_is_committed() {
         .unwrap();
     settle().await;
     assert_eq!(rig.shared.rotation_confirmed(), None);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn announced_recoveries_hold_back_rotation_and_are_visible_to_the_driver() {
+    let rig = rig();
+    assert_eq!(rig.shared.recoveries_pending(), 0);
+    rig.tx
+        .send(Input::ExpectRecoveries { count: 1 })
+        .await
+        .unwrap();
+    settle().await;
+    assert_eq!(rig.shared.recoveries_pending(), 1);
+
+    // A pass that starts now does nothing and is never confirmed.
+    rig.tx
+        .send(Input::Snapshot {
+            limit: 10,
+            begin: true,
+        })
+        .await
+        .unwrap();
+    settle().await;
+    let p = rig.shared.rotation().unwrap();
+    assert!(p.deferred && !p.wrapped);
+    assert_eq!(rig.shared.rotation_confirmed(), None);
+    assert!(rig.shared.journal.take().records.is_empty());
+
+    // The recovery arrives: the count drops and the game is journaled again at once.
+    let player = |name: &str| PlayerInit {
+        name: name.into(),
+        rating: 1500,
+        conn: None,
+    };
+    rig.tx
+        .send(Input::Recover(Box::new(RecoverIn {
+            snapshot: SnapshotRec {
+                header: CreateRec {
+                    game_id: 1,
+                    white: 1,
+                    black: 2,
+                    initial_cs: 18_000,
+                    increment_cs: 0,
+                    rated: true,
+                    perf: 1,
+                    start_ms: 0,
+                    flags: 0,
+                    source_id: 0,
+                },
+                moves: Vec::new(),
+                clk_cs: Vec::new(),
+                white_cs: 18_000,
+                black_cs: 18_000,
+                status: Status::Started,
+            },
+            tail: Vec::new(),
+            white: player("alice"),
+            black: player("bob"),
+        })))
+        .await
+        .unwrap();
+    settle().await;
+    assert_eq!(rig.shared.recoveries_pending(), 0);
+    let batch = rig.shared.journal.take();
+    assert!(matches!(batch.records.as_slice(), [JournalRec::Snapshot(s)] if s.game_id() == 1));
+
+    // Now the pass runs and can be confirmed.
+    rig.tx
+        .send(Input::Snapshot {
+            limit: 10,
+            begin: true,
+        })
+        .await
+        .unwrap();
+    settle().await;
+    let p = rig.shared.rotation().unwrap();
+    assert!(p.wrapped && !p.deferred);
+    let batch = rig.shared.journal.take();
+    rig.shared.journal.commit(batch.mark);
+    assert_eq!(rig.shared.rotation_confirmed(), Some(p.pass));
 }
 
 #[tokio::test(flavor = "current_thread")]

@@ -1,5 +1,5 @@
 //! Admission control before TLS: global socket cap, per-address concurrency, per-network
-//! connection rate and a handshake concurrency limit (`docs/ARCHITECTURE.md` §8).
+//! connection rate and handshake concurrency, global and per network (`docs/ARCHITECTURE.md` §8).
 //!
 //! Nothing here stores or exposes a raw address: addresses are hashed with a per-boot random
 //! salt (`RandomState`) into 64-bit keys that live in memory only. A refused connection is
@@ -7,6 +7,11 @@
 //!
 //! Keys: IPv4 is limited per address and rate-limited per /24; IPv6 per /64 for both (a
 //! subscriber owns at least a /64). IPv4-mapped IPv6 addresses count as IPv4.
+//!
+//! **Reconnect storm.** After a restart every client comes back at once, many of them from shared
+//! (CGNAT) addresses. For `storm_window_ms` after boot the per-network rate and burst are
+//! multiplied by `storm_multiplier`; everything else stays as it is, so the global socket cap,
+//! the per-address cap and the handshake limits still bound the load.
 
 use std::collections::HashMap;
 use std::hash::BuildHasher;
@@ -83,11 +88,16 @@ pub struct Admission {
     per_ip: u32,
     rate_per_s: u32,
     burst: u32,
+    storm_until_ms: u64,
+    storm_multiplier: u32,
+    handshakes_per_net: u32,
     salt: std::hash::RandomState,
     epoch: Instant,
     open: AtomicUsize,
     ip_counts: Box<[CountShard]>,
     nets: Box<[BucketShard]>,
+    /// Handshakes in flight per network.
+    net_handshakes: Box<[CountShard]>,
     handshakes: Arc<Semaphore>,
     draining: AtomicBool,
     shedding: AtomicBool,
@@ -99,18 +109,24 @@ pub struct Admitted {
     admission: Arc<Admission>,
     ip_key: u64,
     handshake: Option<OwnedSemaphorePermit>,
+    /// The network whose in-flight handshake count this connection is part of.
+    net_key: Option<u64>,
 }
 
 impl Admitted {
     /// The WebSocket is up: the handshake budget is free again. Returns whether a permit was
     /// held.
     pub fn finish_handshake(&mut self) -> bool {
+        if let Some(net_key) = self.net_key.take() {
+            self.admission.release_net_handshake(net_key);
+        }
         self.handshake.take().is_some()
     }
 }
 
 impl Drop for Admitted {
     fn drop(&mut self) {
+        self.finish_handshake();
         self.admission.release(self.ip_key);
     }
 }
@@ -122,11 +138,15 @@ impl Admission {
             per_ip: u32::try_from(limits.per_ip_sockets).unwrap_or(u32::MAX),
             rate_per_s: limits.new_conn_per_s,
             burst: limits.new_conn_burst,
+            storm_until_ms: limits.storm_window_ms,
+            storm_multiplier: limits.storm_multiplier.max(1),
+            handshakes_per_net: u32::try_from(limits.handshakes_per_net).unwrap_or(u32::MAX),
             salt: std::hash::RandomState::new(),
             epoch: Instant::now(),
             open: AtomicUsize::new(0),
             ip_counts: (0..SHARDS).map(|_| Mutex::default()).collect(),
             nets: (0..SHARDS).map(|_| Mutex::default()).collect(),
+            net_handshakes: (0..SHARDS).map(|_| Mutex::default()).collect(),
             handshakes: Arc::new(Semaphore::new(limits.handshake_concurrency)),
             draining: AtomicBool::new(false),
             shedding: AtomicBool::new(false),
@@ -162,19 +182,39 @@ impl Admission {
         (key as usize) % SHARDS
     }
 
+    /// Rate and burst of a network's bucket at `now_ms`: multiplied during the boot-time storm
+    /// window.
+    fn net_limits(&self, now_ms: u64) -> (u32, u32) {
+        if now_ms < self.storm_until_ms {
+            (
+                self.rate_per_s.saturating_mul(self.storm_multiplier),
+                self.burst.saturating_mul(self.storm_multiplier),
+            )
+        } else {
+            (self.rate_per_s, self.burst)
+        }
+    }
+
     /// Cheap checks before any TLS work. On success the connection holds an [`Admitted`].
     pub fn admit(self: &Arc<Self>, ip: IpAddr) -> Result<Admitted, Refusal> {
+        self.admit_at(ip, self.now_ms())
+    }
+
+    /// [`Admission::admit`] at an explicit `now_ms` (milliseconds since boot).
+    fn admit_at(self: &Arc<Self>, ip: IpAddr, now_ms: u64) -> Result<Admitted, Refusal> {
         if self.is_draining() {
             return Err(Refusal::Draining);
         }
         let (ip_key, net_key) = self.keys(ip);
         {
-            let now = self.now_ms();
+            let (rate, burst) = self.net_limits(now_ms);
             let mut nets = lock(&self.nets[Self::shard_of(net_key)]);
             let bucket = nets
                 .entry(net_key)
-                .or_insert_with(|| TokenBucket::new(self.rate_per_s, self.burst, now));
-            if !bucket.allow(now) {
+                .or_insert_with(|| TokenBucket::new(rate, burst, now_ms));
+            // A bucket made during the storm window falls back to the normal limits when it ends.
+            bucket.retune(rate, burst);
+            if !bucket.allow(now_ms) {
                 return Err(Refusal::NetRate);
             }
         }
@@ -197,12 +237,36 @@ impl Admission {
             admission: Arc::clone(self),
             ip_key,
             handshake: None,
+            net_key: None,
         };
         let permit = Arc::clone(&self.handshakes)
             .try_acquire_owned()
             .map_err(|_| Refusal::HandshakeCap)?;
+        self.acquire_net_handshake(net_key)?;
         admitted.handshake = Some(permit);
+        admitted.net_key = Some(net_key);
         Ok(admitted)
+    }
+
+    /// One more handshake in flight from `net_key`'s network, unless it holds its share.
+    fn acquire_net_handshake(&self, net_key: u64) -> Result<(), Refusal> {
+        let mut counts = lock(&self.net_handshakes[Self::shard_of(net_key)]);
+        let n = counts.entry(net_key).or_insert(0);
+        if *n >= self.handshakes_per_net {
+            return Err(Refusal::HandshakeCap);
+        }
+        *n += 1;
+        Ok(())
+    }
+
+    fn release_net_handshake(&self, net_key: u64) {
+        let mut counts = lock(&self.net_handshakes[Self::shard_of(net_key)]);
+        if let Some(n) = counts.get_mut(&net_key) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                counts.remove(&net_key);
+            }
+        }
     }
 
     fn release(&self, ip_key: u64) {
@@ -256,6 +320,12 @@ impl Admission {
     fn tracked_networks(&self) -> usize {
         self.nets.iter().map(|s| lock(s).len()).sum()
     }
+
+    /// Networks with a handshake in flight.
+    #[cfg(test)]
+    fn networks_handshaking(&self) -> usize {
+        self.net_handshakes.iter().map(|s| lock(s).len()).sum()
+    }
 }
 
 fn prefix64(ip: Ipv6Addr) -> [u8; 8] {
@@ -276,6 +346,8 @@ mod tests {
             new_conn_per_s: 1000,
             new_conn_burst: 1000,
             handshake_concurrency: 100,
+            // Off: the tests below drive the rates themselves.
+            storm_window_ms: 0,
             ..Limits::default()
         }
     }
@@ -367,6 +439,101 @@ mod tests {
         assert!(one.finish_handshake());
         assert!(!one.finish_handshake());
         assert!(a.admit(v4(1, 0, 3, 1)).is_ok());
+    }
+
+    #[test]
+    fn a_boot_time_storm_window_multiplies_the_network_rate_then_ends() {
+        let a = Admission::new(&Limits {
+            new_conn_per_s: 1,
+            new_conn_burst: 3,
+            per_ip_sockets: 100,
+            storm_window_ms: 60_000,
+            storm_multiplier: 5,
+            ..limits()
+        });
+        let host = |n: u8| v4(198, 51, 100, n);
+        // Inside the window one /24 gets 5 x 3 tokens.
+        let mut kept = Vec::new();
+        for n in 1..=15 {
+            kept.push(a.admit_at(host(n), 0).unwrap());
+        }
+        assert_eq!(a.admit_at(host(16), 0).err(), Some(Refusal::NetRate));
+        // Five times the refill as well: 5 tokens a second.
+        assert!(a.admit_at(host(17), 200).is_ok());
+        assert_eq!(a.admit_at(host(18), 200).err(), Some(Refusal::NetRate));
+        // After the window the same bucket is back to 1 a second, burst 3: it was full, so it
+        // holds 3 tokens, not 15.
+        for n in 20..23 {
+            assert!(a.admit_at(host(n), 61_000).is_ok());
+        }
+        assert_eq!(a.admit_at(host(23), 61_000).err(), Some(Refusal::NetRate));
+        assert!(a.admit_at(host(24), 62_000).is_ok());
+        // A network first seen after the window never had the multiplier.
+        let late = |n: u8| v4(203, 0, 113, n);
+        for n in 1..=3 {
+            assert!(a.admit_at(late(n), 70_000).is_ok());
+        }
+        assert_eq!(a.admit_at(late(4), 70_000).err(), Some(Refusal::NetRate));
+        // The window can be switched off.
+        let off = Admission::new(&Limits {
+            new_conn_per_s: 1,
+            new_conn_burst: 3,
+            storm_window_ms: 0,
+            ..limits()
+        });
+        for n in 1..=3 {
+            assert!(off.admit_at(host(n), 0).is_ok());
+        }
+        assert_eq!(off.admit_at(host(4), 0).err(), Some(Refusal::NetRate));
+    }
+
+    #[test]
+    fn one_network_cannot_hold_every_handshake() {
+        let a = Admission::new(&Limits {
+            handshakes_per_net: 2,
+            handshake_concurrency: 10,
+            per_ip_sockets: 10,
+            ..limits()
+        });
+        let host = |n: u8| v4(198, 51, 100, n);
+        let mut first = a.admit(host(1)).unwrap();
+        let _second = a.admit(host(2)).unwrap();
+        // The /24 holds its two; the global budget is far from used.
+        assert_eq!(a.admit(host(3)).err(), Some(Refusal::HandshakeCap));
+        assert_eq!(a.open(), 2, "the refused one rolled its counts back");
+        assert!(
+            a.admit(v4(203, 0, 113, 1)).is_ok(),
+            "another network is fine"
+        );
+        // A finished handshake gives its share back at once.
+        assert!(first.finish_handshake());
+        let third = a.admit(host(3)).unwrap();
+        assert_eq!(a.admit(host(4)).err(), Some(Refusal::HandshakeCap));
+        // So does a connection that dies during its handshake.
+        drop(third);
+        assert!(a.admit(host(4)).is_ok());
+        // IPv6: one /64 is one network.
+        let v6 = |tail: u16| IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 7, 7, 0, 0, 0, tail));
+        let _x = a.admit(v6(1)).unwrap();
+        let _y = a.admit(v6(2)).unwrap();
+        assert_eq!(a.admit(v6(3)).err(), Some(Refusal::HandshakeCap));
+    }
+
+    #[test]
+    fn handshake_counts_do_not_leak() {
+        let a = Admission::new(&Limits {
+            handshakes_per_net: 3,
+            handshake_concurrency: 2,
+            ..limits()
+        });
+        let host = |n: u8| v4(198, 51, 100, n);
+        let x = a.admit(host(1)).unwrap();
+        let y = a.admit(host(2)).unwrap();
+        // The global semaphore refuses; the per-network count is not charged.
+        assert_eq!(a.admit(host(3)).err(), Some(Refusal::HandshakeCap));
+        drop((x, y));
+        assert_eq!(a.networks_handshaking(), 0);
+        assert_eq!(a.open(), 0);
     }
 
     #[test]
