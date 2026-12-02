@@ -53,6 +53,10 @@ struct GenArgs {
     rotation_period_ms: u64,
     #[arg(long, default_value = "info")]
     log_level: String,
+    /// Extra DNS names or IP addresses for the test certificate (repeatable), for attaching to a
+    /// remote server with `--ca-cert` instead of skipping verification.
+    #[arg(long = "san")]
+    san: Vec<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -523,6 +527,7 @@ fn main() -> ExitCode {
                 spec.shards = a.shards;
                 spec.rotation_period_ms = a.rotation_period_ms;
                 spec.log_level = a.log_level;
+                spec.san = a.san;
                 let generated = generate(&spec)?;
                 println!(
                     "{}",

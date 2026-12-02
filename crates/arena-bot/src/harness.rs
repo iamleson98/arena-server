@@ -26,6 +26,8 @@ pub struct GenSpec {
     /// Fixed ports, or `None` to pick free ones.
     pub ws_port: Option<u16>,
     pub admin_port: Option<u16>,
+    /// Extra names or IP addresses the test certificate is valid for (besides `localhost`).
+    pub san: Vec<String>,
 }
 
 impl GenSpec {
@@ -38,6 +40,7 @@ impl GenSpec {
             log_level: "info".to_owned(),
             ws_port: None,
             admin_port: None,
+            san: Vec::new(),
         }
     }
 }
@@ -118,8 +121,11 @@ pub fn generate(spec: &GenSpec) -> Result<Generated, String> {
     let data = dir.join("data");
     std::fs::create_dir_all(&tls_dir).map_err(|e| io("create tls dir", e))?;
     std::fs::create_dir_all(&data).map_err(|e| io("create data dir", e))?;
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
-        .map_err(|e| io("generate certificate", e))?;
+    let names: Vec<String> = std::iter::once("localhost".to_owned())
+        .chain(spec.san.iter().cloned())
+        .collect();
+    let cert =
+        rcgen::generate_simple_self_signed(names).map_err(|e| io("generate certificate", e))?;
     let write = |path: &Path, text: &str| {
         std::fs::write(path, text).map_err(|e| io(&path.display().to_string(), e))
     };
