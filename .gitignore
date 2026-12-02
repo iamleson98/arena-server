@@ -1,0 +1,10 @@
+/target
+/target-*
+*.db
+*.db-wal
+*.db-shm
+/data
+.env
+*.pem
+*.key
+.DS_Store
