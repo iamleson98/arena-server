@@ -1,0 +1,43 @@
+[package]
+name = "arena-server"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "arena"
+path = "src/main.rs"
+
+[dependencies]
+arc-swap.workspace = true
+arena-core = { path = "../arena-core" }
+axum = { workspace = true, features = ["http1", "tokio", "ws"] }
+bytes.workspace = true
+futures-util = { workspace = true, features = ["sink", "std"] }
+hmac.workspace = true
+hyper = { workspace = true, features = ["http1", "server"] }
+hyper-util = { workspace = true, features = ["tokio", "service"] }
+pasetors = { workspace = true, features = ["v4"] }
+rand.workspace = true
+rustls = { workspace = true, features = ["aws_lc_rs", "std", "tls12", "prefer-post-quantum"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+slab.workspace = true
+thiserror.workspace = true
+tikv-jemallocator.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros", "net", "signal", "io-util"] }
+tokio-rustls = { workspace = true, features = ["aws_lc_rs", "tls12"] }
+toml = { workspace = true, features = ["std", "serde", "parse"] }
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["fmt", "json", "std"] }
+
+[dev-dependencies]
+proptest.workspace = true
+rcgen = { workspace = true, features = ["crypto", "aws_lc_rs", "pem"] }
+tokio-tungstenite = { workspace = true, features = ["handshake"] }

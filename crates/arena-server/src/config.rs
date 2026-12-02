@@ -1,0 +1,564 @@
+//! Process configuration: a TOML file plus environment overrides (`docs/ARCHITECTURE.md` §8).
+//!
+//! The file holds no secrets: certificate, private key and resume key are *paths*; the key
+//! material is read from those files at start and on SIGHUP and is never part of [`Config`], so
+//! `{config:?}` is safe to log. Every key can be overridden from the environment as
+//! `ARENA__<SECTION>__<KEY>=<value>` (double underscores separate the path, case is ignored), for
+//! example `ARENA__LIMITS__PER_USER_SOCKETS=3` or `ARENA__LISTEN__WS_ADDR=0.0.0.0:9443`. A value
+//! is read as a TOML scalar (integer, boolean) and falls back to a plain string. Arrays of
+//! tables (the keyring) come from the file only.
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::Deserialize;
+use thiserror::Error;
+
+use crate::wire::MAX_OUTBOUND_BYTES;
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("cannot read config file {path}: {source}")]
+    Read {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("config file is not valid TOML: {0}")]
+    Parse(String),
+    #[error("environment override {0}: {1}")]
+    Env(String, String),
+    #[error("invalid configuration: {0}")]
+    Invalid(String),
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub listen: Listen,
+    pub tls: Tls,
+    pub auth: AuthConfig,
+    pub limits: Limits,
+    pub shards: Shards,
+    pub log: Log,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Listen {
+    /// The public WebSocket listener (TLS in process).
+    pub ws_addr: SocketAddr,
+    /// Health (and, in a later slice, REST and metrics); plain HTTP, keep it on loopback.
+    pub admin_addr: SocketAddr,
+    /// `listen(2)` backlog of the WebSocket listener (the kernel caps it at `somaxconn`).
+    pub backlog: u32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Tls {
+    /// PEM certificate chain. Re-read on SIGHUP.
+    pub cert_file: PathBuf,
+    /// PEM private key (ECDSA P-256 recommended). Re-read on SIGHUP.
+    pub key_file: PathBuf,
+    /// Stateless TLS 1.3 session tickets (key rotated in memory, never persisted) so a
+    /// reconnecting client skips the certificate signature. Not yet measured, see CAPACITY.md.
+    pub session_tickets: bool,
+}
+
+/// One trusted portal key: tickets name it in their footer (`{"kid":"..."}`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeyEntry {
+    pub kid: String,
+    /// Ed25519 public key, 64 hex characters (not secret).
+    pub public_key: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AuthConfig {
+    /// Keyring. Rotation: add the new key, switch the portal to it, remove the old one after
+    /// the longest ticket lifetime (60 s) plus the skew; SIGHUP applies it without a restart.
+    pub keys: Vec<KeyEntry>,
+    /// File with the resume-token HMAC key: at least 64 hex characters (32 bytes), for example
+    /// `openssl rand -hex 32`. Re-read on SIGHUP.
+    pub resume_key_file: PathBuf,
+    /// Optional previous resume key, accepted for verification only: rotate by moving the
+    /// current key here and putting a fresh one in `resume_key_file`, then SIGHUP.
+    pub resume_key_previous_file: Option<PathBuf>,
+    /// Tolerated clock difference between the portal and this server, in milliseconds.
+    pub clock_skew_ms: u64,
+    /// Most distinct ticket ids remembered for replay protection.
+    pub replay_cap: usize,
+    /// Lifetime of a resume token.
+    pub resume_ttl_ms: u64,
+    /// A chain of refreshed resume tokens ends this long after the original ticket login.
+    pub resume_max_session_ms: u64,
+    /// A connected socket gets a fresh resume token on a heartbeat after this age.
+    pub resume_refresh_ms: u64,
+    /// When non-empty, a WebSocket upgrade that carries an `Origin` header must match one of
+    /// these exactly. Requests without `Origin` (bots, native apps) are not affected.
+    pub allowed_origins: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Limits {
+    /// Cap on open TCP connections (handshaking and authenticated); further ones are dropped
+    /// before TLS. Set from the measured capacity (docs/CAPACITY.md), not the estimate.
+    pub max_sockets: usize,
+    /// Authenticated sockets per user; the oldest is closed with 4409 beyond it.
+    pub per_user_sockets: usize,
+    /// Concurrent connections per client address (IPv6: per /64), sized for CGNAT.
+    pub per_ip_sockets: usize,
+    /// New connections per second per network (IPv4 /24, IPv6 /64) before TLS.
+    pub new_conn_per_s: u32,
+    /// Burst of that bucket.
+    pub new_conn_burst: u32,
+    /// TLS handshakes plus HTTP upgrades in flight at once.
+    pub handshake_concurrency: usize,
+    /// Budget for TLS handshake and HTTP upgrade together.
+    pub handshake_timeout_ms: u64,
+    /// The auth frame must arrive this long after the upgrade.
+    pub first_frame_timeout_ms: u64,
+    /// Heartbeat interval advertised to clients in `hello`.
+    pub heartbeat_ms: u64,
+    /// A socket silent for longer than this is closed (4408).
+    pub idle_timeout_ms: u64,
+    /// How often each registry shard looks for silent sockets.
+    pub sweep_interval_ms: u64,
+    /// A write that cannot finish in this time closes the socket.
+    pub write_timeout_ms: u64,
+    /// `max_write_buffer_size` of the WebSocket; at least `wire::MAX_OUTBOUND_BYTES`.
+    pub write_buffer_cap: usize,
+    /// Frames queued per socket before it is closed as a slow consumer.
+    pub outbound_queue: usize,
+    /// Per-socket token bucket: messages per second and burst.
+    pub msg_per_s: u32,
+    pub msg_burst: u32,
+    /// Per-socket chat bucket (the chat handler of a later slice takes it from here).
+    pub chat_per_s: u32,
+    pub chat_burst: u32,
+    /// Registry shards (power of two, rounded up).
+    pub registry_shards: usize,
+    /// `retry-after` seconds put into a 4503 close reason.
+    pub retry_after_s: u32,
+    /// Time clients get to disconnect after `reconnect` before the rest are closed (1012).
+    pub shutdown_grace_ms: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Shards {
+    /// Game shards `S`; a game lives in `shard_of(game_id, S)`.
+    pub count: u32,
+    /// Bounded input queue of each shard.
+    pub queue: usize,
+    /// Most live games per shard.
+    pub max_games: usize,
+    /// Most spectators per game.
+    pub max_spectators: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Log {
+    /// `error`, `warn`, `info`, `debug` or `trace`.
+    pub level: String,
+}
+
+impl Default for Listen {
+    fn default() -> Self {
+        Self {
+            ws_addr: SocketAddr::from(([0, 0, 0, 0], 8443)),
+            admin_addr: SocketAddr::from(([127, 0, 0, 1], 9090)),
+            backlog: 8192,
+        }
+    }
+}
+
+impl Default for Tls {
+    fn default() -> Self {
+        Self {
+            cert_file: PathBuf::new(),
+            key_file: PathBuf::new(),
+            session_tickets: true,
+        }
+    }
+}
+
+impl Default for AuthConfig {
+    fn default() -> Self {
+        Self {
+            keys: Vec::new(),
+            resume_key_file: PathBuf::new(),
+            resume_key_previous_file: None,
+            clock_skew_ms: 5_000,
+            replay_cap: 1_000_000,
+            resume_ttl_ms: 15 * 60_000,
+            resume_max_session_ms: 4 * 3_600_000,
+            resume_refresh_ms: 10 * 60_000,
+            allowed_origins: Vec::new(),
+        }
+    }
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_sockets: 100_000,
+            per_user_sockets: 4,
+            per_ip_sockets: 200,
+            new_conn_per_s: 20,
+            new_conn_burst: 40,
+            handshake_concurrency: 1024,
+            handshake_timeout_ms: 5_000,
+            first_frame_timeout_ms: 3_000,
+            heartbeat_ms: 10_000,
+            idle_timeout_ms: 30_000,
+            sweep_interval_ms: 5_000,
+            write_timeout_ms: 10_000,
+            write_buffer_cap: MAX_OUTBOUND_BYTES,
+            outbound_queue: 128,
+            msg_per_s: 20,
+            msg_burst: 40,
+            chat_per_s: 1,
+            chat_burst: 3,
+            registry_shards: 64,
+            retry_after_s: 30,
+            shutdown_grace_ms: 2_000,
+        }
+    }
+}
+
+impl Default for Shards {
+    fn default() -> Self {
+        Self {
+            count: 32,
+            queue: 8_192,
+            max_games: 100_000,
+            max_spectators: 200,
+        }
+    }
+}
+
+impl Default for Log {
+    fn default() -> Self {
+        Self {
+            level: "info".to_owned(),
+        }
+    }
+}
+
+impl Limits {
+    pub fn handshake_timeout(&self) -> Duration {
+        Duration::from_millis(self.handshake_timeout_ms)
+    }
+    pub fn first_frame_timeout(&self) -> Duration {
+        Duration::from_millis(self.first_frame_timeout_ms)
+    }
+    pub fn write_timeout(&self) -> Duration {
+        Duration::from_millis(self.write_timeout_ms)
+    }
+    pub fn sweep_interval(&self) -> Duration {
+        Duration::from_millis(self.sweep_interval_ms)
+    }
+    pub fn shutdown_grace(&self) -> Duration {
+        Duration::from_millis(self.shutdown_grace_ms)
+    }
+    /// The bucket a chat handler charges per chat message of one socket.
+    pub fn chat_bucket(&self, now_ms: u64) -> crate::bucket::TokenBucket {
+        crate::bucket::TokenBucket::new(self.chat_per_s, self.chat_burst, now_ms)
+    }
+}
+
+impl Config {
+    /// Reads `path` (when given), applies `ARENA__...` overrides from `env`, validates.
+    pub fn load(
+        path: Option<&Path>,
+        env: impl IntoIterator<Item = (String, String)>,
+    ) -> Result<Self, ConfigError> {
+        let mut table = match path {
+            Some(path) => {
+                let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+                    path: path.to_owned(),
+                    source,
+                })?;
+                text.parse::<toml::Table>()
+                    .map_err(|e| ConfigError::Parse(e.to_string()))?
+            }
+            None => toml::Table::new(),
+        };
+        for (key, value) in env {
+            if let Some(rest) = key.strip_prefix("ARENA__") {
+                apply_override(&mut table, &key, rest, &value)?;
+            }
+        }
+        let config: Config = table
+            .try_into()
+            .map_err(|e: toml::de::Error| ConfigError::Parse(e.to_string()))?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Range checks that do not need the key and certificate files.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let l = &self.limits;
+        let a = &self.auth;
+        let checks: [(bool, &str); 21] = [
+            (
+                (1..=1024).contains(&self.shards.count),
+                "shards.count must be 1..=1024",
+            ),
+            (self.shards.queue >= 64, "shards.queue must be at least 64"),
+            (
+                self.shards.max_games >= 1,
+                "shards.max_games must be at least 1",
+            ),
+            (l.max_sockets >= 1, "limits.max_sockets must be at least 1"),
+            (
+                (1..=64).contains(&l.per_user_sockets),
+                "limits.per_user_sockets must be 1..=64",
+            ),
+            (
+                l.per_ip_sockets >= 1,
+                "limits.per_ip_sockets must be at least 1",
+            ),
+            (
+                l.new_conn_per_s >= 1 && l.new_conn_burst >= 1,
+                "limits.new_conn_per_s and new_conn_burst must be at least 1",
+            ),
+            (
+                l.handshake_concurrency >= 1,
+                "limits.handshake_concurrency must be at least 1",
+            ),
+            (
+                l.handshake_timeout_ms >= 1
+                    && l.first_frame_timeout_ms >= 1
+                    && l.write_timeout_ms >= 1
+                    && l.sweep_interval_ms >= 1,
+                "limits timeouts and intervals must be at least 1 ms",
+            ),
+            (
+                l.idle_timeout_ms > l.heartbeat_ms && l.heartbeat_ms >= 1,
+                "limits.idle_timeout_ms must exceed limits.heartbeat_ms",
+            ),
+            (
+                l.write_buffer_cap >= MAX_OUTBOUND_BYTES,
+                "limits.write_buffer_cap must be at least 131072 (a full of the longest game)",
+            ),
+            (
+                l.outbound_queue >= 2,
+                "limits.outbound_queue must be at least 2",
+            ),
+            (
+                l.msg_per_s >= 1 && l.msg_burst >= 1 && l.chat_per_s >= 1 && l.chat_burst >= 1,
+                "limits message and chat buckets must be at least 1",
+            ),
+            (
+                l.registry_shards >= 1,
+                "limits.registry_shards must be at least 1",
+            ),
+            (
+                (1..=65_535).contains(&self.listen.backlog),
+                "listen.backlog must be 1..=65535",
+            ),
+            (
+                a.clock_skew_ms <= 30_000,
+                "auth.clock_skew_ms must be at most 30000",
+            ),
+            (a.replay_cap >= 1, "auth.replay_cap must be at least 1"),
+            (
+                a.resume_ttl_ms >= 1_000 && a.resume_ttl_ms <= a.resume_max_session_ms,
+                "auth.resume_ttl_ms must be 1 s or more and at most auth.resume_max_session_ms",
+            ),
+            (
+                a.resume_refresh_ms >= 1 && a.resume_refresh_ms < a.resume_ttl_ms,
+                "auth.resume_refresh_ms must be below auth.resume_ttl_ms",
+            ),
+            (
+                a.allowed_origins.iter().all(|o| !o.is_empty()),
+                "auth.allowed_origins must not contain empty strings",
+            ),
+            (
+                matches!(
+                    self.log.level.as_str(),
+                    "error" | "warn" | "info" | "debug" | "trace"
+                ),
+                "log.level must be error, warn, info, debug or trace",
+            ),
+        ];
+        match checks.iter().find(|(ok, _)| !ok) {
+            Some((_, why)) => Err(ConfigError::Invalid((*why).to_owned())),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Sets `table[a][b]... = value` for the path `A__B__...`.
+fn apply_override(
+    table: &mut toml::Table,
+    key: &str,
+    path: &str,
+    value: &str,
+) -> Result<(), ConfigError> {
+    let bad = |why: &str| ConfigError::Env(key.to_owned(), why.to_owned());
+    let segments: Vec<String> = path.split("__").map(str::to_ascii_lowercase).collect();
+    let Some((leaf, parents)) = segments.split_last() else {
+        return Err(bad("empty path"));
+    };
+    if leaf.is_empty() || parents.iter().any(String::is_empty) {
+        return Err(bad("empty path segment"));
+    }
+    let mut cursor = table;
+    for segment in parents {
+        let next = cursor
+            .entry(segment.clone())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        cursor = next
+            .as_table_mut()
+            .ok_or_else(|| bad("a parent of this key is not a table"))?;
+    }
+    cursor.insert(leaf.clone(), scalar(value));
+    Ok(())
+}
+
+/// A TOML integer or boolean when the text is one, a string otherwise.
+fn scalar(text: &str) -> toml::Value {
+    match text {
+        "true" => toml::Value::Boolean(true),
+        "false" => toml::Value::Boolean(false),
+        _ => text.parse::<i64>().map_or_else(
+            |_| toml::Value::String(text.to_owned()),
+            toml::Value::Integer,
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn defaults_are_valid_and_match_the_architecture() {
+        let c = Config::load(None, []).unwrap();
+        assert_eq!(c.shards.count, 32);
+        assert_eq!(c.limits.per_user_sockets, 4);
+        assert_eq!(c.limits.per_ip_sockets, 200);
+        assert_eq!(c.limits.new_conn_per_s, 20);
+        assert_eq!(c.limits.handshake_concurrency, 1024);
+        assert_eq!(c.limits.handshake_timeout_ms, 5_000);
+        assert_eq!(c.limits.first_frame_timeout_ms, 3_000);
+        assert_eq!(c.limits.heartbeat_ms, 10_000);
+        assert_eq!(c.limits.idle_timeout_ms, 30_000);
+        assert_eq!(c.limits.sweep_interval_ms, 5_000);
+        assert_eq!(c.limits.msg_per_s, 20);
+        assert_eq!(c.limits.msg_burst, 40);
+        assert_eq!((c.limits.chat_per_s, c.limits.chat_burst), (1, 3));
+        assert_eq!(c.limits.outbound_queue, 128);
+        assert!(c.limits.write_buffer_cap >= 128 * 1024);
+        assert_eq!(c.auth.replay_cap, 1_000_000);
+        assert_eq!(c.auth.resume_ttl_ms, 900_000);
+        let mut chat = c.limits.chat_bucket(0);
+        assert!(chat.allow(0) && chat.allow(0) && chat.allow(0) && !chat.allow(0));
+    }
+
+    #[test]
+    fn file_and_environment_overrides_merge() {
+        let dir = std::env::temp_dir().join(format!("arena-cfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("arena.toml");
+        std::fs::write(
+            &file,
+            r#"
+            [listen]
+            ws_addr = "127.0.0.1:9443"
+            [limits]
+            per_user_sockets = 2
+            [[auth.keys]]
+            kid = "k1"
+            public_key = "00"
+            "#,
+        )
+        .unwrap();
+        let c = Config::load(
+            Some(&file),
+            env(&[
+                ("ARENA__LIMITS__PER_USER_SOCKETS", "3"),
+                ("ARENA__LIMITS__MAX_SOCKETS", "500"),
+                ("ARENA__TLS__SESSION_TICKETS", "false"),
+                ("ARENA__TLS__CERT_FILE", "/etc/arena/cert.pem"),
+                ("ARENA_CONFIG", "ignored"),
+                ("PATH", "ignored"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(c.listen.ws_addr.port(), 9443);
+        assert_eq!(c.limits.per_user_sockets, 3, "env beats the file");
+        assert_eq!(c.limits.max_sockets, 500);
+        assert!(!c.tls.session_tickets);
+        assert_eq!(c.tls.cert_file, Path::new("/etc/arena/cert.pem"));
+        assert_eq!(c.auth.keys.len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_values_are_refused() {
+        let cases = [
+            ("ARENA__SHARDS__COUNT", "0"),
+            ("ARENA__LIMITS__PER_USER_SOCKETS", "0"),
+            ("ARENA__LIMITS__WRITE_BUFFER_CAP", "65536"),
+            ("ARENA__LIMITS__IDLE_TIMEOUT_MS", "5000"),
+            ("ARENA__LIMITS__OUTBOUND_QUEUE", "1"),
+            ("ARENA__AUTH__CLOCK_SKEW_MS", "60000"),
+            ("ARENA__LOG__LEVEL", "chatty"),
+        ];
+        for (key, value) in cases {
+            let err = Config::load(None, env(&[(key, value)])).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::Invalid(_)),
+                "{key}={value}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_keys_and_bad_types_are_errors() {
+        assert!(matches!(
+            Config::load(None, env(&[("ARENA__LIMITS__NOPE", "1")])),
+            Err(ConfigError::Parse(_))
+        ));
+        assert!(matches!(
+            Config::load(None, env(&[("ARENA__LISTEN__WS_ADDR", "not an address")])),
+            Err(ConfigError::Parse(_))
+        ));
+        assert!(matches!(
+            Config::load(None, env(&[("ARENA__LIMITS__", "1")])),
+            Err(ConfigError::Env(..))
+        ));
+        let scalar_parent = env(&[
+            ("ARENA__SHARDS__COUNT", "4"),
+            ("ARENA__SHARDS__COUNT__X", "1"),
+        ]);
+        assert!(matches!(
+            Config::load(None, scalar_parent),
+            Err(ConfigError::Env(..))
+        ));
+    }
+
+    #[test]
+    fn debug_output_holds_paths_only() {
+        let c = Config::load(None, env(&[("ARENA__AUTH__RESUME_KEY_FILE", "/run/k")])).unwrap();
+        let text = format!("{c:?}");
+        assert!(text.contains("/run/k"));
+        assert!(!text.to_ascii_lowercase().contains("secret"));
+    }
+}

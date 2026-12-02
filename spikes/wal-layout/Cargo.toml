@@ -1,0 +1,17 @@
+[package]
+name = "arena-spike-wal-layout"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+
+rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled", "cache", "hooks"] }
+sqlx = { version = "=0.9.1", default-features = false, features = ["sqlite", "runtime-tokio"] }
+tokio = { version = "=1.54.1", features = ["rt"] }
+cpu-time = "=1.0.0"

@@ -1,0 +1,315 @@
+# Architecture (v1, Opus-advised 2026-12-02)
+
+A standalone Rust game server for live chess. It runs on its own box, keeps every live game
+in memory and uses SQLite as a journal plus archive. It has no accounts: a client app (the
+SvelteKit portal) signs short-lived join tickets. Reference box: 6 vCPU, 12 GB RAM, 1 Gbit/s,
+NVMe, Linux. Goal in order: correct games and clocks, then games and sockets per core and per
+GB, then features. Earlier archived design: `chess-arena/docs/archive/own-platform/`.
+
+## 1. Targets (each proved by `arena-bot`, see `docs/CAPACITY.md`)
+
+| Metric                                         | Target       |
+| ---------------------------------------------- | ------------ |
+| Concurrent sockets (estimate, to be measured)  | 100-150k     |
+| Concurrent live blitz/bullet games (estimate)  | 40-60k       |
+| Move handling server side (recv_at to enqueue) | p99 < 10 ms  |
+| Move round trip on the wire, same region       | p99 < 50 ms  |
+| `journal_age` p99                              | < 50 ms      |
+| Idle authenticated socket                      | ~25 KB, budget 40 KB |
+| Live game in memory                            | ~1 KB typical, <= 2.5 KB worst |
+
+**First goal (D-20, owner, 2026-12-02): host about 5,000 concurrent live games reliably** (about
+10-12k sockets with players, spectators and the portal); if that is not reachable yet, 2,000-3,000
+concurrent games is an acceptable first release. The ceilings above are headroom, not a promise
+and not what v1 optimises for. Reliability wins over micro-optimisation: a memory or CPU saving is
+built only if the soak test (S2 at the goal size, for hours) shows a need. Success is: the goal
+number of games for 4 hours with the move p99 targets held, no lost acknowledged move, a
+`kill -9` restart that resumes every game, and a graceful deploy that reconnects everyone.
+
+Measured memory (Opus research, macOS release build, 2026-12-02): a live game costs about 1.7 KB
+(40 moves) to 2.6 KB (80 moves) of game state (the earlier "~1 KB" row was wrong). Each game also
+holds two sockets at about 16 KB each, so game state is about 5 % of per-game memory: sockets
+dominate, and 5,000 games need roughly 0.2 GB in total. Memory is not the limit at this goal.
+
+Advertised capacity = 60 % of the last load step where every target held and CPU < 70 %.
+All numbers above are estimates until a measurement replaces them.
+
+## 2. Concurrency model: fixed shards (D-01)
+
+- `S = 32` game shards (power of two), each one tokio task on a multi-thread runtime with one
+  worker per core. A shard owns a `Slab<Game>` and a deadline heap. `shard = mix(game_id) & 31`.
+- The shard core is a pure function `fn step(&mut ShardCore, now_cs: u64, Input) -> Effects`
+  with no I/O, so it can be driven by a deterministic simulation. The async wrapper batches
+  with `recv_many(256)`.
+- One tokio task per socket (TLS, WebSocket, parsing, bounded outbound queue). It caches
+  `(shard_tx, slab_key, gen)` for the games it plays.
+- Move path: socket reads, stamps `recv_at`, sends `Cmd::Move` to the shard. The shard checks
+  turn, legality (shakmaty), clock and lag, termination, encodes the frame once into a reusable
+  `BytesMut` (`split().freeze()`), pushes `Bytes` clones to both players' queues and to one lazy
+  per-game `broadcast` for spectators, and appends a `JournalRec` to its swap buffer. The ack
+  never waits for SQLite or for any other shard.
+- Not used: task-per-game actors (a task, an mpsc and a `Sleep` per game, not simulatable),
+  thread-per-core runtimes (sqlx needs tokio, rustls on io_uring is immature, the 1 Gbit NIC
+  caps throughput first).
+- Expected first bottlenecks: packets per second, softirq and per-recipient syscalls in bullet
+  peaks; then TLS handshake CPU in a reconnect storm.
+
+## 3. Socket layer (D-02)
+
+- axum 0.8 `WebSocketUpgrade` (tungstenite) on tokio-rustls with the aws-lc-rs provider, ECDSA
+  P-256 certificate, TLS in process, HTTP/1.1 only on the WS listener. REST and metrics are on a
+  separate listener.
+- Tungstenite config: read buffer 4 KiB (default is 128 KiB), write buffer 0,
+  `max_write_buffer_size` 128 KiB or more (a `full` of an 18,000-ply game is about 90 KB,
+  `docs/PROTOCOL.md`), inbound `max_message_size` and `max_frame_size` 2 KiB, `TCP_NODELAY`.
+- Backpressure: each socket has a bounded `mpsc<Bytes>` (128). `try_send` failure closes the
+  socket with 4408 and the client reconnects to a `full`. A write that cannot finish in 10 s
+  closes. `tcp_notsent_lowat` 16 KiB. The shard never waits.
+- Heartbeat: client `p` every 10 s. The socket stores `last_seen_s: AtomicU32` in a sharded
+  registry; one sweeper per registry shard every 5 s closes sockets silent for > 30 s. No
+  per-socket timer.
+- Cloudflare proxying a WebSocket still costs one TLS connection to the origin per socket; keep it
+  as an emergency toggle only.
+- fastwebsockets is a later swap behind a socket trait if measurement says per-socket RSS or frame
+  CPU matters (spike `ws-mem` decides).
+
+## 4. In-memory game (D-05)
+
+`Game`: `shakmaty::Chess`, `moves: Vec<u16>` (from 6 bits, to 6, promotion 3), `clk_after:
+Vec<u32>` (centiseconds), `hashes: Vec<u64>` (Zobrist, cut at each irreversible move), `Clock` plus two
+`LagTracker`s, two players (`u64` id, `Arc<str>` name, `i16` rating, `Option<ConnRef{idx,gen}>`,
+`gone_since`), meta (id, time control, `v: u32` event sequence, offers bitset, status). Spectators
+and chat are `Option<Box<..>>`, allocated on first use.
+
+- `v` counts events. On any gap the client sends `resync` and the server always answers `full`
+  (1-2 KB, rare). No per-game ring buffer. After recovery `v` differs from the pre-restart value
+  (offers are not journaled): the server answers every reconnect with `full` and clients adopt the
+  server's `v`.
+- A finished game stays in the slab 60 s (late `full`, spectators), then the slot is freed;
+  `gen` stops stale handles reaching a reused slot.
+- Spectators are a lazy list per game (cap `max_spectators`, default 200). Fan-out is per
+  recipient on the shard loop: the event is encoded once, every recipient gets a clone of the
+  same `Bytes` through a recipient span, and a full socket queue closes that socket with a
+  `full` on reconnect. Open item: a very large audience (S3, 10k watchers) may need a relay
+  task per game if S3 shows shard-loop p99 growth; not built yet.
+
+## 5. Timers and clocks
+
+- Per shard `BinaryHeap<Reverse<(deadline_cs, slab_key, gen)>>`, lazy invalidation, compacted
+  when longer than 2x live games, one `sleep_until(min)`. Kinds: flag, first move (abort), abandon
+  claim, recovery pause, eviction. A timer wheel only if profiling shows the heap.
+- Clock: `remaining: [i32; 2]` cs, `inc`, `running: Option<Color>`, `since_cs: u64` from an
+  injected monotonic `Clock` trait. Elapsed time is measured from the socket's `recv_at`. Clock starts
+  after black's first move.
+- Lag (verified against scalachess `LagTracker.scala` / `Clock.scala` by slice 1): `quotaGain =
+  min(100, est_secs * 2 / 5 + 15)` cs (integer division; 15 at 0 s, 39 at 60 s, 87 at 180 s, 100 from
+  213 s); quota starts at 3x gain and is capped at 7x gain; on a timed move `comp = min(lag, quota)`
+  then `quota = min(quota + gain - comp, 7 * gain)`. We additionally cap the claimed lag at
+  `min(client claim, server RTT, 100 cs)` (not in scalachess). Flag grace is `max(lag
+  estimate, min(quota, 50))` cs, the estimate being a decaying one clamped to the quota (scalachess
+  uses `min(quota, 200)`, more lenient). Differences are
+  listed in the `clock.rs` module comment.
+- Flag fairness: the shard arms the flag timer at `deadline + FLAG_DRAIN_SLACK_CS` (default 5 cs,
+  to be set from the measured p99 delay between socket stamp and shard enqueue), then first drains
+  pending commands; a move with `recv_at <= deadline` is processed before the timer, and `on_move`
+  still flags it when its compensated move time is not below the remaining time (as scalachess
+  `Clock.step`). Flag deadline = `since + remaining + grace`. Flag against
+  insufficient mating material is a draw.
+
+## 6. SQLite persistence (D-03, D-04)
+
+- Writer: one dedicated connection (sqlx on stock bundled SQLite), `BEGIN IMMEDIATE`, W = 1
+  (D-18). No `BEGIN CONCURRENT` and no custom SQLite build in production: append-only inserts hit
+  the rightmost page, concurrent writers would conflict every time, and spike `wal-layout` found
+  no win in it. SQLITE_BUSY is retried a bounded number of times, each after a rollback.
+- Journal: `journal_0` / `journal_1` (`seq INTEGER PRIMARY KEY, game_id, kind, ply, payload
+  BLOB`), no secondary index. Kinds: `Create` (header), `Move` (mv, clk_after_cs, recv_ms),
+  `Snapshot`, `End`. Rotation every 20 s (D-17b): shards write a `Snapshot` of each live game into the
+  new table spread across the epoch; when every shard confirms, `DELETE FROM journal_old` (no
+  WHERE, truncate optimisation). The contract: the driver starts a pass (`Input::Snapshot
+  { begin: true }`) only after the writer switched to the new table (`begin_rotation`), steps it
+  until the shard reports `wrapped` with a `seq_mark`, and confirms only when the writer's
+  committed mark for that shard has reached `seq_mark` (`Shared::rotation_confirmed`), then
+  calls `finish_rotation`, which empties the old table and clears the `rotating` flag in one
+  transaction; a snapshot that cannot be captured fails the pass (`failed`), which is never
+  confirmed and is retried with another `begin_rotation`, which does not flip the tables again
+  while `rotating` is set (the old table still holds the only older records).
+- Recovery: read the inactive then the active table in `seq` order (a crash between
+  `begin_rotation` and `finish_rotation` leaves both populated); a Snapshot replaces game state,
+  later Moves apply with dedupe by ply (a gap ends the tail). Games with an `End` are not live;
+  one without an archive row is returned as `needs_archive` and repaired by the writer. Rows that
+  do not decode are skipped and counted. The result also carries the largest game id (`meta`,
+  `game` and the journal) for `GameIdGen::resume`.
+- Shard swap buffers: `Mutex<Vec<JournalRec>>`, appended once per loop iteration; the writer
+  `mem::take`s all buffers every 10 ms or at 2048 records, multi-row inserts of 256/64/16/1 rows
+  with cached statements. After commit it publishes the committed mark; the shard sends `start`
+  only after the game's `Create` record is committed and `end` (and a `full` of a finished game)
+  only after its `End` record is committed, so a crash cannot resurrect a game whose start or
+  result a player has seen. The writer commits **one transaction per taken batch**, covering the
+  journal records and the batch's `Ended` records.
+- Game end, one transaction: insert `game` (packed u16 moves blob, varint cs clocks, rating
+  before and deltas, ~400 B), insert two `user_game(user_id, ended_ms, game_id)` rows, read and
+  update the two `rating(user_id, perf, mu, phi, sigma, nb, last_ms) WITHOUT ROWID` rows with
+  Glicko-2. The shard has already emitted the `End` journal record in the same batch, so the
+  writer appends none.
+- Game ids: `(secs_since_2026 << 17) | feistel17(counter)`, 47 bits, base62 8 chars; time ordered so
+  the portal feed is `GET /games?after=<id>`.
+- Pragmas: `journal_mode=WAL`, `synchronous=NORMAL`, `page_size=4096`, `temp_store=MEMORY`,
+  `journal_size_limit=64MiB`. Writer: `wal_autocheckpoint=0`, `cache_size=-131072`. Checkpoint
+  connection: PASSIVE every 1 s, TRUNCATE when WAL > 64 MB (D-19). Read pool: 4 connections,
+  `query_only=1`, `mmap_size=512MiB`, `busy_timeout=2000`.
+- Loss: a process crash loses uncommitted records (<= 25 ms p99); an OS crash up to ~1 s.
+- Restart rule: each clock returns to its value after the last journaled move; the game stays
+  paused until the side to move reconnects or 30 s pass; abandon timers reset.
+- Shedding by `journal_age` (age of the oldest uncommitted record): > 250 ms new seeks and
+  challenges get `err busy`; > 2 s `/readyz` is 503 and new sockets get 4503. An acked move is
+  never dropped by shedding; the crash window is <= 25 ms p99. Alarm if buffers exceed 256 MB.
+  The first-move timer starts at game creation, before `start` is released, so writer lag eats
+  into it; shedding bounds that.
+
+## 7. Lobby and pairing (D-08)
+
+One lobby task is the only creator of games, which makes "one live game per user" race-free.
+Quick pairing: pools per `(time control, rated)`, a wave every 2 s or at 20 waiting, sort by
+rating, greedy pairing within +-50 widening to +-500 over 30 s, avoid the last opponent, no rated
+pairing of the same IP /24 (/64). Custom seeks: lobby diffs batched once per second. Friend
+links: 128-bit token in memory, 30 min TTL (lost on restart, documented). Arena tournaments come
+after capacity is measured.
+
+## 8. Tickets and abuse (D-07, D-09)
+
+- Ticket: PASETO v4.public (Ed25519), `kid` in the footer, keyring in config. Claims `sub`,
+  `name <= 20`, `rh` (rating hint), `iat`, `exp <= 60 s`, `jti` (128 bit), `aud = arena-ws`.
+- Replay: `jti` set until expiry (cap 1M, refuse beyond); reject `iat < boot - 5 s`.
+- Delivery: ticket in the first WS frame within 3 s, never in the URL. On success the server
+  issues an HMAC resume token (15 min) so reconnect storms do not hit the portal.
+- The rating hint seeds a brand-new user only and is ignored afterwards (owner to confirm).
+- Limits: per socket token bucket 20 msg/s burst 40, chat 1/s burst 3; per user seeks and
+  challenges 10/min, at most 4 sockets; per IP new connections throttled before TLS by /24 (/64)
+  at 20/s (soft), up to 200 sockets (CGNAT). Escalating cooldown for aborts and abandons.
+- Admission: global socket cap from the measured capacity; TLS handshake semaphore 1024 with 5 s
+  timeout then 4503 + Retry-After; on restart `reconnect.after_ms` spread over 0-15 s scaled by
+  socket count. The TLS ticket key is not persisted.
+
+### 8.1 As built (slice 6: `conn`, `serve`, `admission`, `registry`, `auth`, `config`)
+
+- **Path of a connection.** accept, then `Admission::admit` on salted hashes of the address
+  (global cap, per-/24 or /64 rate bucket, per-address count, handshake permit; a refusal drops
+  the TCP connection at once, no TLS work), `TCP_NODELAY`, TLS and HTTP/1.1 upgrade under one 5 s
+  budget, then one task per socket (`conn::run`). The handshake permit is released at the upgrade.
+  No raw address is stored, logged or used as a label.
+- **Policies decided.** Per-user cap: the 5th socket closes the **oldest socket that holds no
+  game** with 4409 (a refused newcomer would lock a user out behind a half-open old socket; the
+  client must not auto-reconnect after 4409). Skew: 5 s each way (`iat <= now + 5 s`,
+  `now <= exp + 5 s`; `jti` kept until `exp + 5 s`). Names: Unicode letters and digits plus
+  `space _ - .`, 1 to 20 characters, NFC (`auth::sanitise_name`). Rating hint: clamped 400..4000,
+  default 1500. Resume token: also carries the hint, refreshed on heartbeats, chain capped at 4 h.
+  A handshake-semaphore overflow drops the connection instead of queueing it; 4503 with
+  `retry-after=<s>` is sent after the upgrade (draining, shedding, which a later slice drives from
+  `journal_age` through `Admission::set_shedding`).
+- **Drain.** `Server::shutdown`: stop accepting, `readyz` false, per-socket jittered `reconnect`
+  (150 ms per 1000 sockets, 0.5 to 15 s), `Input::Drain` to the shards, 2 s grace, close the rest
+  with 1012, wait for every `ConnGone`, `Input::Shutdown` to the shards; the caller then flushes
+  the journal buffers it gets back.
+- **Contract for the next slices.** The lobby sends `Input::CreateGame` to
+  `Server::shard_for(game_id)` with `PlayerInit::conn = Registry::newest_conn(user)` and reads
+  `Created`/`Recovered`/refusals from the `NoticeHandler` given to `Server::start` (`Bound` is the
+  connection layer's own). The store replaces `journal_double` by taking `ShardHandle::shared.journal`
+  (`take`, write, `commit(mark)`; `Ended` rides with the batch). Metrics read `Metrics::visit`.
+  Not wired yet: `Input::ConnBack` (a soft away state), `journal_age` shedding, REST.
+
+### 8.2 Config surface (TOML file, `arena --config PATH`, env `ARENA_CONFIG`)
+
+Every key can be overridden as `ARENA__<SECTION>__<KEY>=value` (`ARENA__LIMITS__MAX_SOCKETS=50000`).
+The file holds paths, never secrets. SIGHUP re-reads the certificate, key, keyring and resume key
+files (a failed reload keeps the running ones); other keys need a restart. `arena --check`
+validates the file and the key files and exits. Durations are in milliseconds (`_ms`).
+
+| key | default | meaning |
+|---|---|---|
+| `listen.ws_addr`, `listen.admin_addr` | `0.0.0.0:8443`, `127.0.0.1:9090` | WebSocket (TLS) and admin (health) listeners |
+| `listen.backlog` | 8192 | `listen(2)` backlog of the WebSocket listener (kernel cap: `somaxconn`) |
+| `tls.cert_file`, `tls.key_file` | required | PEM chain and key |
+| `tls.session_tickets` | `true` | stateless TLS 1.3 tickets, key in memory only (not yet measured) |
+| `auth.keys` | required | `[[auth.keys]] kid, public_key` (Ed25519, 64 hex); several during a rotation |
+| `auth.resume_key_file`, `auth.resume_key_previous_file` | required, none | hex key, at least 64 digits (`openssl rand -hex 32`); the previous one only verifies |
+| `auth.clock_skew_ms`, `auth.replay_cap` | 5000, 1000000 | skew tolerance (max 30000), replay set size |
+| `auth.resume_ttl_ms`, `resume_max_session_ms`, `resume_refresh_ms` | 900000, 14400000, 600000 | resume token life, chain cap, refresh age |
+| `auth.allowed_origins` | `[]` | exact `Origin` values accepted when present |
+| `limits.max_sockets` | 100000 | open connections (set from `docs/CAPACITY.md`) |
+| `limits.per_user_sockets`, `per_ip_sockets` | 4, 200 | per user, per address (IPv6 /64) |
+| `limits.new_conn_per_s`, `new_conn_burst` | 20, 40 | per IPv4 /24 or IPv6 /64, before TLS |
+| `limits.handshake_concurrency`, `handshake_timeout_ms` | 1024, 5000 | TLS plus upgrade in flight and their budget |
+| `limits.first_frame_timeout_ms` | 3000 | the auth frame |
+| `limits.heartbeat_ms`, `idle_timeout_ms`, `sweep_interval_ms` | 10000, 30000, 5000 | heartbeat advertised, silence limit, sweep period |
+| `limits.write_timeout_ms`, `write_buffer_cap`, `outbound_queue` | 10000, 131072, 128 | write limit, WebSocket write cap (at least 128 KiB), queue depth |
+| `limits.msg_per_s`, `msg_burst`, `chat_per_s`, `chat_burst` | 20, 40, 1, 3 | per-socket buckets (chat is for the later chat handler) |
+| `limits.registry_shards`, `retry_after_s`, `shutdown_grace_ms` | 64, 30, 2000 | registry shards, 4503 retry hint, drain grace |
+| `shards.count`, `queue`, `max_games`, `max_spectators` | 32, 8192, 100000, 200 | game shards and their caps |
+| `log.level` | `info` | JSON logs on stdout |
+
+## 9. Operations
+
+Metrics (Prometheus, localhost): sockets (open, handshaking, closed by reason), move latency
+(`recv_at` to enqueue), shard queue depth and loop time, `journal_age`, batch size, commit time,
+WAL bytes, checkpoint time, games live/finished, flags, lag compensation applied, queue-full
+closes, ticket rejects by reason, allocator resident/active. systemd: `LimitNOFILE=262144`,
+`MemoryMax=10G`, `TimeoutStopSec=30`. Kernel: somaxconn and backlog 8192, `tcp_rmem`/`tcp_wmem`
+`4096 16384 1048576`, NOTRACK on the WS port, `nr_open`. Graceful stop: stop accepting, readyz
+false, send `reconnect`, stop shards, flush writer, checkpoint TRUNCATE. Config: TOML plus env.
+Allocator: jemalloc. A panic in a shard is caught per game: that game is aborted and journaled,
+the panic counted (no `panic=abort`).
+
+## 10. Verification
+
+- `arena-bot` from at least 2 hosts with several source IPs. S1 idle sockets 10k -> 200k (RSS per
+  socket, kernel memory). S2 live games, bullet/blitz mix, log-normal move times (server and wire
+  p99, CPU). S3 one game with 10k spectators. S4 `kill -9` with 40k sockets and 15k games (time to
+  resubscribe, lost acked moves, clock error). S5 writer A/B at 5k, 20k, 50k moves/s (append-only
+  rotation vs random-key table; IMMEDIATE W=1 vs CONCURRENT). S6 5 % of clients stop reading.
+- Tests: proptest on Clock and LagTracker (comp <= quota, quota bounds, no negative clock,
+  move-vs-flag order); termination positions (3-/5-fold, 50-/75-move, insufficient material);
+  Glicko-2 against Glickman's worked example; seeded deterministic simulation of `ShardCore`
+  with reordering, disconnects and a crash at any step, then journal replay must satisfy the
+  invariants; a real `kill -9` recovery test (every move acked more than 50 ms before the kill
+  survives).
+
+## 11. Layout and slices
+
+```
+crates/arena-core/    pure: clock, game, glicko2, pairing, ids, codec (no I/O)
+crates/arena-store/   migrations, writer, rotation, recovery, archive, read pool
+crates/arena-server/  shard, conn, registry, auth, lobby, REST/admin, metrics, config
+crates/arena-bot/     load-test bot (S1-S6)
+spikes/ws-mem/        rustls + axum WS idle/fan-out memory and CPU
+spikes/wal-layout/    S5 matrix for the journal layout
+docs/                 ARCHITECTURE, DECISIONS, PROTOCOL, CAPACITY, RUNBOOK
+```
+
+| #  | Slice                                                  | Parallel         | Effort | Opus review |
+| -- | ------------------------------------------------------ | ---------------- | ------ | ----------- |
+| 0a | spike ws-mem                                           | yes              | high   | yes         |
+| 0b | spike wal-layout                                       | yes              | high   | yes         |
+| 1  | core::clock (Clock, LagTracker)                        | yes              | high   | yes         |
+| 2  | core::game (rules, termination, offers, abort, abandon)| yes              | medium | yes         |
+| 3  | core::{glicko2, pairing, ids, codec}                   | yes              | medium | glicko only |
+| 4  | arena-store                                            | after 0b and 3   | high   | yes         |
+| 5  | server::shard + simulation harness                     | after 1 and 2    | high   | yes         |
+| 6  | server::{conn, registry, auth}                         | after 0a         | xhigh  | yes         |
+| 7  | lobby, REST/admin, metrics, config, shutdown           | after 5          | medium | no          |
+| 8  | arena-bot S1-S6                                        | grows with 0a    | medium | no          |
+| 9  | arena tournaments                                      | after capacity   | high   | yes         |
+
+## 12. Not in v1
+
+Arena tournaments before capacity is measured, variants, chess960, berserk, rematch, io_uring or
+thread-per-core, kTLS, persisted TLS ticket key, multiple boxes, binary protocol, spectator delay,
+persisted chat, engine or anti-cheat, IP-bound tickets.
+
+## 13. Top risks
+
+1. Socket memory or handshake CPU worse than estimated (spike 0a).
+2. WAL write amplification or checkpoint stalls raise `journal_age` (spike 0b).
+3. Bugs in clock, lag or restart refunds (prize integrity).
+4. Reconnect storm cascade: TLS, `full` snapshots, the portal issuing tickets.
+5. Trust in the portal signing key; single box is a single point of failure.

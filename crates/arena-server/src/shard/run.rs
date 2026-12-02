@@ -1,0 +1,366 @@
+//! The thin async runner around [`ShardCore`].
+//!
+//! One loop iteration: wait for input, a timer or a journal commit; drain what is already
+//! queued (so moves stamped before a flag deadline are stepped before the timer's [`Input::Tick`]);
+//! step every input; append the journal records to the shared swap buffer **once**; deliver
+//! frames to per-connection bounded queues with `try_send` (a full queue closes that connection
+//! and reports it gone to the shard); release frames gated on the journal when the writer's
+//! committed mark reaches them. The shard never waits for the writer or a socket.
+
+use std::collections::{HashSet, VecDeque};
+use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Duration;
+
+use arena_core::codec::JournalRec;
+use bytes::Bytes;
+use tokio::sync::mpsc::error::TryRecvError;
+use tokio::sync::{Notify, mpsc, watch};
+use tokio::time::Instant;
+
+use super::engine::ShardCore;
+use super::types::{ConnRef, Effects, Ended, Input, Metrics, Notice, SnapshotProgress};
+
+/// Inputs stepped per loop iteration (`recv_many` batch).
+pub const BATCH: usize = 256;
+
+/// Monotonic time in centiseconds, injected so tests can drive the runner.
+pub trait MonoClock: Send + 'static {
+    fn now_cs(&self) -> u64;
+    /// Completes once `now_cs() >= cs`.
+    fn sleep_until(&self, cs: u64) -> impl Future<Output = ()> + Send;
+}
+
+fn mono_base() -> std::time::Instant {
+    static BASE: OnceLock<std::time::Instant> = OnceLock::new();
+    *BASE.get_or_init(std::time::Instant::now)
+}
+
+/// Centiseconds on the process-wide monotonic clock (zero at first use). Shard time
+/// ([`TokioClock`]) and the `recv_cs` stamp of every socket frame must both come from here, so
+/// the flag fairness rule compares like with like.
+pub fn mono_now_cs() -> u64 {
+    u64::try_from(mono_base().elapsed().as_millis() / 10).unwrap_or(u64::MAX)
+}
+
+/// The real clock: [`mono_now_cs`], slept on with tokio's timer.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TokioClock;
+
+impl TokioClock {
+    pub fn new() -> Self {
+        mono_base();
+        Self
+    }
+}
+
+impl MonoClock for TokioClock {
+    fn now_cs(&self) -> u64 {
+        mono_now_cs()
+    }
+
+    fn sleep_until(&self, cs: u64) -> impl Future<Output = ()> + Send {
+        let at = mono_base() + Duration::from_millis(cs.saturating_mul(10));
+        tokio::time::sleep_until(Instant::from_std(at))
+    }
+}
+
+/// A clock a test advances by hand; clones share the same time.
+#[derive(Clone, Debug)]
+pub struct ManualClock {
+    now: Arc<watch::Sender<u64>>,
+}
+
+impl ManualClock {
+    pub fn new(start_cs: u64) -> Self {
+        Self {
+            now: Arc::new(watch::channel(start_cs).0),
+        }
+    }
+
+    /// Moves time to `cs` (never backwards) and wakes sleepers.
+    pub fn advance_to(&self, cs: u64) {
+        self.now.send_modify(|now| *now = (*now).max(cs));
+    }
+}
+
+impl MonoClock for ManualClock {
+    fn now_cs(&self) -> u64 {
+        *self.now.borrow()
+    }
+
+    fn sleep_until(&self, cs: u64) -> impl Future<Output = ()> + Send {
+        let mut rx = self.now.subscribe();
+        async move {
+            let _ = rx.wait_for(|now| *now >= cs).await;
+        }
+    }
+}
+
+/// Result of offering a frame to a connection's bounded queue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Delivery {
+    Sent,
+    /// The queue is full: the runner calls [`ConnSink::overflow`] once.
+    Full,
+    /// The connection no longer exists.
+    Gone,
+}
+
+/// Where frames and notices go: the connection layer (later slice) implements it over its
+/// registry of bounded queues.
+pub trait ConnSink: Send + 'static {
+    /// Non-blocking `try_send` into the connection's queue.
+    fn try_send(&mut self, conn: ConnRef, frame: Bytes) -> Delivery;
+    /// Close `conn` with 4408: its queue overflowed. The runner reports it gone to the shard.
+    fn overflow(&mut self, conn: ConnRef);
+    /// Facts for the lobby and the connection layer (handles, evictions, refusals).
+    fn notice(&mut self, _notice: Notice) {}
+}
+
+/// A taken journal batch.
+#[derive(Debug, Default)]
+pub struct JournalBatch {
+    pub records: Vec<JournalRec>,
+    pub ended: Vec<Ended>,
+    /// Records this shard has handed to the writer so far, this batch included. Pass it to
+    /// [`JournalBuf::commit`] once the batch is durable.
+    pub mark: u64,
+}
+
+#[derive(Default)]
+struct JournalState {
+    records: Vec<JournalRec>,
+    ended: Vec<Ended>,
+    taken: u64,
+}
+
+/// The shard's swap buffer towards the writer. The shard appends once per loop iteration; the
+/// writer takes everything every few milliseconds and publishes the committed mark.
+#[derive(Default)]
+pub struct JournalBuf {
+    state: Mutex<JournalState>,
+    committed: AtomicU64,
+    changed: Notify,
+}
+
+impl JournalBuf {
+    fn lock(&self) -> MutexGuard<'_, JournalState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Moves the records out of `records` and `ended` (their capacity stays with the caller).
+    pub fn append(&self, records: &mut Vec<JournalRec>, ended: &mut Vec<Ended>) {
+        if records.is_empty() && ended.is_empty() {
+            return;
+        }
+        let mut state = self.lock();
+        state.records.append(records);
+        state.ended.append(ended);
+    }
+
+    /// Takes everything appended so far.
+    pub fn take(&self) -> JournalBatch {
+        let mut state = self.lock();
+        let records = std::mem::take(&mut state.records);
+        let ended = std::mem::take(&mut state.ended);
+        state.taken += records.len() as u64;
+        JournalBatch {
+            records,
+            ended,
+            mark: state.taken,
+        }
+    }
+
+    /// Records appended but not yet taken (the shedding input `journal_age` is derived from).
+    pub fn pending(&self) -> usize {
+        self.lock().records.len()
+    }
+
+    /// The writer committed every record up to `mark`; releases gated frames.
+    pub fn commit(&self, mark: u64) {
+        self.committed.fetch_max(mark, Ordering::Release);
+        self.changed.notify_one();
+    }
+
+    pub fn committed(&self) -> u64 {
+        self.committed.load(Ordering::Acquire)
+    }
+}
+
+/// State shared between a shard's runner and the rest of the process.
+#[derive(Default)]
+pub struct Shared {
+    pub journal: JournalBuf,
+    totals: Mutex<Metrics>,
+    rotation: Mutex<Option<SnapshotProgress>>,
+    rotation_changed: Notify,
+}
+
+impl Shared {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Progress of the latest snapshot pass the runner stepped (`None` before any).
+    pub fn rotation(&self) -> Option<SnapshotProgress> {
+        *self.rotation.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Completes when the runner stepped a snapshot pass after the last call; poll
+    /// [`Shared::rotation`] afterwards.
+    pub async fn rotation_changed(&self) {
+        self.rotation_changed.notified().await;
+    }
+
+    /// The pass number whose snapshots are all durable: wrapped, not failed, and the writer
+    /// committed its `seq_mark`. This is the confirmation the store driver waits for before it
+    /// drops the old journal table; check it again after every `JournalBuf::commit`.
+    pub fn rotation_confirmed(&self) -> Option<u64> {
+        let p = self.rotation()?;
+        (p.wrapped && p.failed.is_none() && self.journal.committed() >= p.seq_mark)
+            .then_some(p.pass)
+    }
+
+    /// Running totals of the shard's counters.
+    pub fn metrics(&self) -> Metrics {
+        *self.totals.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+struct Gated {
+    mark: u64,
+    to: Vec<ConnRef>,
+    bytes: Bytes,
+}
+
+/// Connections found full or gone during one loop iteration: each is closed once, reported to
+/// the shard once, and gets no further frames in that iteration.
+#[derive(Default)]
+struct Delivered {
+    closed: HashSet<ConnRef>,
+    order: Vec<ConnRef>,
+}
+
+fn send_all<S: ConnSink>(sink: &mut S, to: &[ConnRef], bytes: &Bytes, out: &mut Delivered) {
+    for &conn in to {
+        if out.closed.contains(&conn) {
+            continue;
+        }
+        match sink.try_send(conn, bytes.clone()) {
+            Delivery::Sent => {}
+            Delivery::Full => {
+                sink.overflow(conn);
+                out.closed.insert(conn);
+                out.order.push(conn);
+            }
+            Delivery::Gone => {
+                out.closed.insert(conn);
+                out.order.push(conn);
+            }
+        }
+    }
+}
+
+/// Drives `core` until the input channel closes or the shard shuts down. Returns the core.
+///
+/// `rx` is the shard's bounded input queue. Frames are delivered through `sink`; journal
+/// records go to `shared.journal`, where the writer takes them and later calls
+/// [`JournalBuf::commit`]; frames marked with a gate wait for that.
+pub async fn run<C: MonoClock, S: ConnSink>(
+    mut core: ShardCore,
+    mut rx: mpsc::Receiver<Input>,
+    clock: C,
+    mut sink: S,
+    shared: Arc<Shared>,
+) -> ShardCore {
+    let mut inbox: Vec<Input> = Vec::with_capacity(BATCH);
+    let mut fx = Effects::default();
+    let mut gated: VecDeque<Gated> = VecDeque::new();
+    let mut delivered = Delivered::default();
+    let mut wake = core.step(clock.now_cs(), Input::Tick).next_wake;
+    let mut closed = false;
+    loop {
+        if inbox.is_empty() && !closed {
+            tokio::select! {
+                n = rx.recv_many(&mut inbox, BATCH) => closed = n == 0,
+                () = clock.sleep_until(wake.unwrap_or(u64::MAX)), if wake.is_some() => {}
+                () = shared.journal.changed.notified(), if !gated.is_empty() => {}
+            }
+        }
+        // Drain what is queued. The timers (`Tick`) are stepped only after the queue was seen
+        // empty: when the batch cap cut the drain short, a move stamped before a deadline may
+        // still be queued behind it and must be stepped first.
+        let mut drained = true;
+        while drained {
+            if inbox.len() >= BATCH {
+                drained = false;
+                break;
+            }
+            match rx.try_recv() {
+                Ok(input) => inbox.push(input),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    closed = true;
+                    break;
+                }
+            }
+        }
+        let now = clock.now_cs();
+        fx.clear();
+        delivered.closed.clear();
+        for input in inbox.drain(..) {
+            core.step_into(now, input, &mut fx);
+        }
+        if drained {
+            core.step_into(now, Input::Tick, &mut fx);
+        }
+        wake = fx.next_wake;
+        if let Some(progress) = fx.snapshot {
+            *shared
+                .rotation
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(progress);
+            shared.rotation_changed.notify_waiters();
+        }
+
+        shared.journal.append(&mut fx.journal, &mut fx.ended);
+        shared
+            .totals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .add(&fx.metrics);
+        for notice in fx.notices.drain(..) {
+            sink.notice(notice);
+        }
+        let committed = shared.journal.committed();
+        let mut i = 0;
+        while i < gated.len() {
+            if gated[i].mark <= committed {
+                if let Some(g) = gated.remove(i) {
+                    send_all(&mut sink, &g.to, &g.bytes, &mut delivered);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        for frame in fx.frames.drain(..) {
+            let to = &fx.conns[frame.to.start as usize..(frame.to.start + frame.to.len) as usize];
+            match frame.gate {
+                Some(mark) if mark > committed => gated.push_back(Gated {
+                    mark,
+                    to: to.to_vec(),
+                    bytes: frame.bytes,
+                }),
+                _ => send_all(&mut sink, to, &frame.bytes, &mut delivered),
+            }
+        }
+        for conn in delivered.order.drain(..) {
+            inbox.push(Input::ConnGone { conn });
+        }
+        if fx.shutdown || (closed && inbox.is_empty()) {
+            return core;
+        }
+    }
+}
