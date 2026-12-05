@@ -1,0 +1,77 @@
+# /etc/systemd/system/arena.service   (docs/RUNBOOK.md)
+[Unit]
+Description=arena live chess game server
+After=network-online.target
+Wants=network-online.target
+# A start that fails five times in five minutes (a corrupt database, a bad config) is left
+# failed for the operator instead of looping for ever.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+# The binary sends READY=1 after recovery is complete and the listeners are open
+# (src/notify.rs), so `systemctl start/restart` returns when the server accepts players.
+Type=notify
+NotifyAccess=main
+# Recovery waits up to 120 s for the shards and 60 s for the start-up records (startup.rs);
+# the default 90 s would kill a slow but healthy start.
+TimeoutStartSec=300
+User=arena
+Group=arena
+ExecStart=/usr/local/bin/arena --config /etc/arena/arena.toml
+# SIGHUP re-reads the certificate, key, keyring and resume keys (all or nothing).
+ExecReload=/bin/kill -HUP $MAINPID
+
+# Any exit, a crash or the process's own fail-fast (a core task died) restarts it; start-up
+# recovery rebuilds the live games from the journal.
+Restart=always
+RestartSec=2
+
+# SIGTERM = graceful: not ready, `reconnect` to every client, shards snapshot, final journal
+# flush, TRUNCATE checkpoint, exit 0. How long that takes at the goal size has NOT been
+# measured (docs/CAPACITY.md, "To measure on the VPS"); the budget is sized from the limits: a
+# 10 s final flush (journal.final_flush_timeout_ms) on top of the 2 s drain grace and the 5 s
+# socket close. A backup copy in progress is cancelled, it never delays the stop. After 45 s
+# systemd sends SIGKILL and the next start recovers from the journal.
+KillSignal=SIGTERM
+TimeoutStopSec=45
+
+LimitNOFILE=262144
+MemoryMax=10G
+UMask=0077
+
+# The database directory (0700) and the backup directory live under /var/lib/arena.
+StateDirectory=arena
+StateDirectoryMode=0700
+ReadWritePaths=/var/lib/arena
+
+# Port 443 without root.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+# Only /proc/<pid> is visible (the binary reads /proc/self/limits).
+ProcSubset=pid
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+# MemoryDenyWriteExecute=yes is left out on purpose: jemalloc, aws-lc and the tokio runtime
+# should not need writable+executable mappings, but that has not been run on Linux. Try it on
+# the first deploy (RUNBOOK section 1) and add it if the server starts and serves.
+
+[Install]
+WantedBy=multi-user.target
