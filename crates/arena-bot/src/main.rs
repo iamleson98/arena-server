@@ -43,7 +43,7 @@ enum Cmd {
     /// Print the text summary of JSON reports.
     Report(ReportArgs),
     /// Compare the players' move round trip p99 of a run with a baseline run (exit 1 when it
-    /// is more than `--max-ratio` times the baseline's).
+    /// is more than `--max-ratio` times the baseline's and more than `--slack-ms` above it).
     Compare(CompareArgs),
 }
 
@@ -289,6 +289,10 @@ struct CompareArgs {
     run: PathBuf,
     #[arg(long, default_value_t = 1.5)]
     max_ratio: f64,
+    /// An increase up to this many milliseconds always passes: on loopback both p99s are
+    /// fractions of a millisecond, where a ratio measures scheduling noise, not the server.
+    #[arg(long, default_value_t = 5.0)]
+    slack_ms: f64,
 }
 
 #[derive(Args)]
@@ -678,14 +682,15 @@ fn cmd_compare(args: &CompareArgs) -> Result<bool, String> {
         return Err("a report has no move round trips to compare".to_owned());
     }
     let ratio = r.p99_ms / b.p99_ms.max(0.001);
-    let ok = ratio <= args.max_ratio;
+    let ok = ratio <= args.max_ratio || r.p99_ms - b.p99_ms <= args.slack_ms;
     println!(
-        "move round trip p99: {} {:.1} ms vs {} {:.1} ms: {ratio:.2}x (limit {}x) {}",
+        "move round trip p99: {} {:.1} ms vs {} {:.1} ms: {ratio:.2}x (limit {}x, or within {} ms) {}",
         run.scenario,
         r.p99_ms,
         base.scenario,
         b.p99_ms,
         args.max_ratio,
+        args.slack_ms,
         if ok { "PASS" } else { "FAIL" }
     );
     Ok(ok)

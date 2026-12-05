@@ -848,6 +848,7 @@ impl Player {
             match code {
                 "gone" => {
                     self.ctx.stats.games_gone.fetch_add(1, Relaxed);
+                    self.ctx.ledger().view_gone(self.user, &id);
                     self.game = None;
                     *seek_at = Some(Instant::now() + self.seek_gap());
                 }

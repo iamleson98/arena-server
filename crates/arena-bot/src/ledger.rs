@@ -13,7 +13,7 @@
 //! tagged with the epoch of the connection it was read from, which is what lets the verifier
 //! separate the moves acked shortly before a kill (which may legitimately be lost) from the rest.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 
@@ -231,6 +231,11 @@ pub struct GameRec {
     pub end: Option<EndRec>,
     #[serde(skip)]
     views: BTreeMap<u64, View>,
+    /// Players whose connection dropped while the game was live: the record is kept until each
+    /// sees the game again (a `full`) or learns it is gone, so a late `full` does not open a
+    /// second record for the same id.
+    #[serde(skip)]
+    awaiting: BTreeSet<u64>,
 }
 
 impl GameRec {
@@ -418,10 +423,20 @@ impl Ledger {
     }
 
     /// The connection of `rx.user` is gone: its views of live games start over at the next
-    /// `full`.
+    /// `full`, and the games it plays wait for that `full` (or a `gone`) before settling.
     pub fn connection_lost(&mut self, user: u64) {
         for rec in self.games.values_mut().filter(|r| r.end.is_none()) {
             rec.views.remove(&user);
+            if rec.side_of(user).is_some() {
+                rec.awaiting.insert(user);
+            }
+        }
+    }
+
+    /// The server answered `gone` to `user` for `game`: no `full` will follow.
+    pub fn view_gone(&mut self, user: u64, game: &str) {
+        if let Some(rec) = self.games.get_mut(game) {
+            rec.awaiting.remove(&user);
         }
     }
 
@@ -481,6 +496,7 @@ impl Ledger {
         rec.init_cs = Some(full.c.init);
         rec.inc_cs = Some(full.c.inc);
         rec.rated = Some(full.rated);
+        rec.awaiting.remove(&rx.user);
         let moves: Vec<&str> = full.moves.split_whitespace().collect();
         let ended = is_end_status(&full.st);
         let clock = Clocks {
@@ -674,9 +690,9 @@ impl Ledger {
         rec.set_end(end, rx.user, found);
     }
 
-    /// Games whose result was seen and whose views are all finished (or silent for `stale_ms`),
-    /// at least `grace_ms` after the result: the grace is the window in which a second `end` or
-    /// a frame after it would still be caught.
+    /// Games whose result was seen and whose views are all finished with no dropped player still
+    /// to reconnect (or silent for `stale_ms`), at least `grace_ms` after the result: the grace
+    /// is the window in which a second `end` or a frame after it would still be caught.
     pub fn take_settled(&mut self, now_ms: u64, grace_ms: u64, stale_ms: u64) -> Vec<GameRec> {
         let ready: Vec<String> = self
             .games
@@ -684,7 +700,9 @@ impl Ledger {
             .filter(|rec| {
                 rec.end.as_ref().is_some_and(|end| {
                     let age = now_ms.saturating_sub(end.recv_ms);
-                    age >= grace_ms && (rec.views.values().all(|v| v.ended) || age >= stale_ms)
+                    age >= grace_ms
+                        && ((rec.awaiting.is_empty() && rec.views.values().all(|v| v.ended))
+                            || age >= stale_ms)
                 })
             })
             .map(|rec| rec.id.clone())
@@ -817,6 +835,66 @@ mod tests {
         let rec = ledger.drain().pop().unwrap();
         let end = rec.end.unwrap();
         assert!(end.arch && end.v == 26 && end.st == "resign");
+    }
+
+    fn reconnect_storm(id: &str, t: u64) -> Ledger {
+        let rx = |user, now_ms| Rx {
+            user,
+            epoch: 0,
+            now_ms,
+        };
+        let full: Frame = serde_json::from_str(&format!(
+            r#"{{"t":"full","d":{{"g":"{id}","v":15,"rated":true,"w":{{"u":"p1","r":1500,"on":true}},"b":{{"u":"p2","r":1500,"on":true}},"moves":"","c":{{"w":100,"b":100,"init":100,"inc":0,"run":null,"ts":1}},"st":"started","res":"*","off":null,"spec":0}}}}"#
+        ))
+        .unwrap();
+        let end: Frame = serde_json::from_str(&format!(
+            r#"{{"t":"end","d":{{"g":"{id}","v":16,"st":"resign","res":"1-0","c":{{"w":100,"b":100}}}}}}"#
+        ))
+        .unwrap();
+        let mut ledger = Ledger::new();
+        ledger.start(rx(1, 10), id, Side::White);
+        ledger.start(rx(2, 10), id, Side::Black);
+        ledger.frame(rx(1, 20), &full);
+        ledger.frame(rx(2, 20), &full);
+        ledger.connection_lost(1);
+        ledger.frame(rx(2, t), &end);
+        assert!(ledger.take_settled(t + 3_500, 3_000, 120_000).is_empty());
+        ledger
+    }
+
+    #[test]
+    fn a_dropped_player_reconnecting_after_the_grace_joins_the_same_record() {
+        let (id, t) = ("0000000b", 1_000);
+        let mut ledger = reconnect_storm(id, t);
+        let last: Frame = serde_json::from_str(&format!(
+            r#"{{"t":"full","d":{{"g":"{id}","v":16,"rated":true,"w":{{"u":"p1","r":1500,"on":true}},"b":{{"u":"p2","r":1500,"on":true}},"moves":"","c":{{"w":100,"b":100,"init":100,"inc":0,"run":null,"ts":1}},"st":"resign","res":"1-0","off":null,"spec":0}}}}"#
+        ))
+        .unwrap();
+        let rx = Rx {
+            user: 1,
+            epoch: 0,
+            now_ms: t + 5_600,
+        };
+        ledger.frame(rx, &last);
+        let settled = ledger.take_settled(t + 9_000, 3_000, 120_000);
+        assert_eq!(settled.len(), 1);
+        assert_eq!(ledger.created(), 1);
+        assert_eq!(ledger.violations().1, 0, "{:?}", ledger.violations().0);
+        let rec = &settled[0];
+        let view = &rec.views[&1];
+        assert!(view.ended && view.last_v == Some(16));
+        let end = rec.end.as_ref().unwrap();
+        assert!(end.st == "resign" && end.res == "1-0" && end.recv_ms == t);
+    }
+
+    #[test]
+    fn a_dropped_player_told_the_game_is_gone_lets_it_settle() {
+        let (id, t) = ("0000000c", 1_000);
+        let mut ledger = reconnect_storm(id, t);
+        ledger.view_gone(1, id);
+        let settled = ledger.take_settled(t + 3_500, 3_000, 120_000);
+        assert_eq!(settled.len(), 1);
+        assert_eq!(ledger.created(), 1);
     }
 
     #[test]
