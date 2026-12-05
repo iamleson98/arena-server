@@ -75,7 +75,7 @@ jobs:
       # The viewer is plain ES modules with no build step; the runner's preinstalled Node runs
       # its tests.
       - name: Viewer tests (node)
-        run: node --test crates/arena-server/viewer/tests/
+        run: node --test crates/arena-server/viewer/tests/chess.test.mjs
 
   long:
     name: long simulation (nightly or manual)
