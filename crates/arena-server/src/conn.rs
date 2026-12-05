@@ -6,6 +6,11 @@
 //! cleanup is a drop guard ([`Cleanup`]): a panic or a cancelled task still removes the socket
 //! from the registry and tells the shards.
 //!
+//! A **guest** socket (`GET /watch`, D-52) skips the auth frame: `hello` goes out at once, and the
+//! socket may only send `p`, `sub`, `unsub` and `resync` (any other known command closes 4400, an
+//! unknown type is ignored as for players), under its own message bucket and subscription cap.
+//! It subscribes as a guest (rated games only, no archive lookup) and never reaches the lobby.
+//!
 //! The seat of a player is derived only from the verified ticket (or resume token): a client
 //! field naming a user is never read. Frames from the shards arrive through the socket's bounded
 //! queue, written to the wire here; the shard never waits for this task.
@@ -25,7 +30,7 @@ use crate::admission::{Admission, Admitted, Refusal};
 use crate::auth::{Auth, Reject, RevocationsFull, Session};
 use crate::bucket::TokenBucket;
 use crate::close::CloseReason;
-use crate::config::Limits;
+use crate::config::{Limits, SpectateSection};
 use crate::lobby::{LobbyHandle, LobbyMsg, Req, Who};
 use crate::metrics::{self, Metrics};
 use crate::registry::{ConnShared, Registration, Registry, ShardSet};
@@ -77,6 +82,8 @@ impl LiveGames for NoLiveGames {
 /// Everything a socket task needs; shared by all of them.
 pub struct ConnCtx {
     pub limits: Limits,
+    /// Caps of guest sockets (`[spectate]`).
+    pub spectate: SpectateSection,
     pub auth: Arc<Auth>,
     pub registry: Arc<Registry>,
     /// Input queue of every game shard, indexed by shard.
@@ -122,7 +129,28 @@ impl Guard {
         Self { admitted, metrics }
     }
 
-    /// The upgrade is complete: the handshake budget is free again.
+    /// The salted key of the connection's network.
+    pub fn net(&self) -> u64 {
+        self.admitted.net()
+    }
+
+    /// Counts the connection as a guest socket (`Admission::admit_guest`).
+    pub fn admit_guest(&mut self, admission: &Admission) -> Result<(), Refusal> {
+        admission.admit_guest(&mut self.admitted)
+    }
+
+    /// Counts the connection as a plain HTTP connection (`Admission::admit_http`).
+    pub fn admit_http(&mut self, admission: &Admission) -> Result<(), Refusal> {
+        admission.admit_http(&mut self.admitted)
+    }
+
+    /// The connection upgrades: it no longer counts as a plain HTTP connection.
+    pub fn end_http(&mut self) {
+        self.admitted.end_http();
+    }
+
+    /// The upgrade is complete, or the request of a plain HTTP connection is read: the
+    /// handshake budget is free again.
     pub fn finish_handshake(&mut self) {
         if self.admitted.finish_handshake() {
             metrics::dec(&self.metrics.handshaking);
@@ -202,15 +230,29 @@ enum LobbyRequest {
     RematchDecline(u64),
 }
 
-/// The facts about a socket that frame routing needs. `user` is the verified identity; `subs`
-/// are the games the socket is subscribed to.
+/// The facts about a socket that frame routing needs. `user` is the verified identity (`None`
+/// for a guest); `subs` are the games the socket is subscribed to, at most `max_subs`.
 struct RouteCtx<'a> {
     conn: ConnRef,
-    user: u64,
+    user: Option<u64>,
     rtt_cs: Option<u32>,
     recv_cs: u64,
     shard_count: u32,
     subs: &'a [u64],
+    max_subs: usize,
+}
+
+/// The frames a guest may send: the heartbeat, watching and resynchronising. `Ignored` (chat,
+/// another topic, an unknown type) is ignored as for any socket.
+fn guest_may_send(frame: &ClientFrame) -> bool {
+    matches!(
+        frame,
+        ClientFrame::Ping
+            | ClientFrame::SubGame { .. }
+            | ClientFrame::UnsubGame { .. }
+            | ClientFrame::Resync { .. }
+            | ClientFrame::Ignored
+    )
 }
 
 /// Maps a validated client frame to the shard input it stands for. Pure: `handle` looks a
@@ -232,7 +274,7 @@ fn route(frame: ClientFrame, ctx: &RouteCtx, handle: impl Fn(u64) -> Option<Game
         ClientFrame::SubGame { game } => {
             // Subscribing again to a game already held (a resubscribe for a fresh `full`) is
             // free; a new one beyond the cap is refused here, before it costs a shard anything.
-            if ctx.subs.len() >= MAX_SUBS && !ctx.subs.contains(&game.get()) {
+            if ctx.subs.len() >= ctx.max_subs && !ctx.subs.contains(&game.get()) {
                 Routed::TooManySubs(game.encode())
             } else {
                 Routed::Shard {
@@ -240,7 +282,8 @@ fn route(frame: ClientFrame, ctx: &RouteCtx, handle: impl Fn(u64) -> Option<Game
                     input: Input::Subscribe {
                         conn,
                         game_id: game.get(),
-                        user: Some(ctx.user),
+                        user: ctx.user,
+                        guest: ctx.user.is_none(),
                     },
                     forget: None,
                 }
@@ -318,11 +361,47 @@ pub async fn run(ctx: Arc<ConnCtx>, mut ws: WebSocket, mut guard: Guard) {
     guard.finish_handshake();
     metrics::inc(&ctx.metrics.upgrades_total);
     let reason = match authenticate(&ctx, &mut ws).await {
-        Ok(session) => serve(&ctx, &mut ws, session).await,
+        Ok(session) => serve(&ctx, &mut ws, Role::Player(session)).await,
         Err(reason) => reason,
     };
     ctx.metrics.closed(reason);
     finish(ws, reason, ctx.limits.retry_after_s).await;
+}
+
+/// Runs a guest socket (`GET /watch`) from the completed upgrade to its end. `guard` was counted
+/// as a guest (`Admission::admit_guest`) before the upgrade and holds its slots until the end.
+pub async fn run_guest(ctx: Arc<ConnCtx>, mut ws: WebSocket, mut guard: Guard) {
+    guard.finish_handshake();
+    metrics::inc(&ctx.metrics.upgrades_total);
+    let reason = if ctx.admission.is_draining() {
+        ctx.metrics.refused(Refusal::Draining);
+        CloseReason::Overloaded
+    } else {
+        serve(&ctx, &mut ws, Role::Guest).await
+    };
+    ctx.metrics.closed(reason);
+    finish(ws, reason, ctx.limits.retry_after_s).await;
+}
+
+/// Who a socket is.
+enum Role {
+    /// Authenticated by a ticket or a resume token.
+    Player(Session),
+    /// A watcher on `/watch` without an identity.
+    Guest,
+}
+
+impl Role {
+    fn user(&self) -> Option<u64> {
+        match self {
+            Role::Player(session) => Some(session.identity.user),
+            Role::Guest => None,
+        }
+    }
+
+    fn is_guest(&self) -> bool {
+        matches!(self, Role::Guest)
+    }
 }
 
 /// What the client is told for a failed authentication. Nearly every failure is the same
@@ -385,21 +464,26 @@ async fn authenticate(ctx: &ConnCtx, ws: &mut WebSocket) -> Result<Session, Clos
     Ok(session)
 }
 
-/// The authenticated phase. Always ends with the socket removed from the registry and
-/// `ConnGone` sent to the shards it used.
-async fn serve(ctx: &Arc<ConnCtx>, ws: &mut WebSocket, session: Session) -> CloseReason {
+/// The registered phase of a player or a guest. Always ends with the socket removed from the
+/// registry and `ConnGone` sent to the shards it used.
+async fn serve(ctx: &Arc<ConnCtx>, ws: &mut WebSocket, role: Role) -> CloseReason {
     let Registration {
         conn,
         mut rx,
         shared,
         evicted: _,
-    } = ctx.registry.register(session.identity.user);
-    metrics::inc(&ctx.metrics.sockets);
+    } = match role.user() {
+        Some(user) => ctx.registry.register(user),
+        None => ctx.registry.register_guest(),
+    };
+    let guest = role.is_guest();
+    metrics::inc(Cleanup::gauge(ctx, guest));
     let cleanup = Cleanup {
         ctx: Arc::clone(ctx),
         conn,
         shared: Arc::clone(&shared),
         touched: ShardSet::default(),
+        guest,
         done: false,
     };
     // A socket that finished authenticating while the server started to drain would miss both
@@ -408,19 +492,27 @@ async fn serve(ctx: &Arc<ConnCtx>, ws: &mut WebSocket, session: Session) -> Clos
         shared.request_close(CloseReason::Overloaded);
     }
     // Likewise a ban that landed between the check of the ticket and the registration.
-    if ctx
-        .auth
-        .revocations()
-        .is_revoked(session.identity.user, unix_ms())
+    if role
+        .user()
+        .is_some_and(|user| ctx.auth.revocations().is_revoked(user, unix_ms()))
     {
         shared.request_close(CloseReason::Revoked);
     }
+    let bucket = if guest {
+        TokenBucket::new(
+            ctx.spectate.guest_msg_per_s,
+            ctx.spectate.guest_msg_burst,
+            0,
+        )
+    } else {
+        TokenBucket::new(ctx.limits.msg_per_s, ctx.limits.msg_burst, 0)
+    };
     let mut live = Live {
         ctx,
         conn,
         shared,
-        session,
-        bucket: TokenBucket::new(ctx.limits.msg_per_s, ctx.limits.msg_burst, 0),
+        role,
+        bucket,
         started: Instant::now(),
         cleanup,
         subs: Vec::new(),
@@ -446,15 +538,26 @@ struct Cleanup {
     shared: Arc<ConnShared>,
     /// Shards the socket sent to.
     touched: ShardSet,
+    /// A guest socket (its own gauge).
+    guest: bool,
     done: bool,
 }
 
 impl Cleanup {
+    /// The socket gauge of a player or a guest.
+    fn gauge(ctx: &ConnCtx, guest: bool) -> &std::sync::atomic::AtomicU64 {
+        if guest {
+            &ctx.metrics.guest_sockets
+        } else {
+            &ctx.metrics.sockets
+        }
+    }
+
     /// Removes the socket and returns the shards that must hear `ConnGone`.
     fn remove(&mut self) -> ShardSet {
         self.done = true;
         self.ctx.registry.remove(self.conn);
-        metrics::dec(&self.ctx.metrics.sockets);
+        metrics::dec(Self::gauge(&self.ctx, self.guest));
         let mut shards = std::mem::take(&mut self.touched);
         self.shared.collect_bound_shards(&mut shards);
         shards
@@ -500,11 +603,12 @@ struct Live<'a> {
     ctx: &'a Arc<ConnCtx>,
     conn: ConnRef,
     shared: Arc<ConnShared>,
-    session: Session,
+    role: Role,
     bucket: TokenBucket,
     started: Instant,
     cleanup: Cleanup,
-    /// Games the socket subscribed to and has not left, at most [`MAX_SUBS`].
+    /// Games the socket subscribed to and has not left, at most [`MAX_SUBS`] (`guest_subs` for
+    /// a guest).
     subs: Vec<u64>,
     /// Smoothed server-measured round trip in centiseconds (WebSocket ping/pong).
     rtt_cs: Option<u32>,
@@ -519,7 +623,10 @@ impl Live<'_> {
         if let Err(reason) = self.send_hello(ws).await {
             return reason;
         }
-        if let Err(reason) = self.send_probe(ws).await {
+        // A guest makes no moves: its round trip is never needed.
+        if !self.role.is_guest()
+            && let Err(reason) = self.send_probe(ws).await
+        {
             return reason;
         }
         let shared = Arc::clone(&self.shared);
@@ -553,9 +660,19 @@ impl Live<'_> {
 
     async fn send_hello(&mut self, ws: &mut WebSocket) -> Result<(), CloseReason> {
         let now = unix_ms();
-        let resume = self.ctx.auth.issue_resume(&self.session, now);
+        let Role::Player(session) = &self.role else {
+            let limits = &self.ctx.limits;
+            wire::write_guest_hello(
+                &mut self.buf,
+                now,
+                limits.heartbeat_ms,
+                limits.idle_timeout_ms,
+            );
+            return self.flush_buf(ws).await;
+        };
+        let resume = self.ctx.auth.issue_resume(session, now);
         self.resume_issued_ms = now;
-        let identity = &self.session.identity;
+        let identity = &session.identity;
         wire::write_hello(
             &mut self.buf,
             &HelloView {
@@ -637,6 +754,10 @@ impl Live<'_> {
         recv_cs: u64,
     ) -> Result<(), CloseReason> {
         let frame = parse_client(text).map_err(|_| CloseReason::BadFrame)?;
+        let guest = self.role.is_guest();
+        if guest && !guest_may_send(&frame) {
+            return Err(CloseReason::BadFrame);
+        }
         // Subscriptions answered without a seat (an archived result, `gone`, `busy`) do not count.
         for released in self.shared.take_released() {
             self.subs.retain(|&g| g != released);
@@ -644,11 +765,16 @@ impl Live<'_> {
         let routed = {
             let ctx = RouteCtx {
                 conn: self.conn,
-                user: self.session.identity.user,
+                user: self.role.user(),
                 rtt_cs: self.rtt_cs,
                 recv_cs,
                 shard_count: self.shard_count(),
                 subs: &self.subs,
+                max_subs: if guest {
+                    self.ctx.spectate.guest_subs
+                } else {
+                    MAX_SUBS
+                },
             };
             route(frame, &ctx, |game_id| self.shared.handle(game_id))
         };
@@ -688,10 +814,10 @@ impl Live<'_> {
         ws: &mut WebSocket,
         request: LobbyRequest,
     ) -> Result<(), CloseReason> {
-        let Some(lobby) = self.ctx.lobby.get() else {
+        let (Some(lobby), Role::Player(session)) = (self.ctx.lobby.get(), &self.role) else {
             return Ok(());
         };
-        let identity = &self.session.identity;
+        let identity = &session.identity;
         let who = Who {
             conn: self.conn,
             user: identity.user,
@@ -746,10 +872,15 @@ impl Live<'_> {
     async fn on_ping(&mut self, ws: &mut WebSocket) -> Result<(), CloseReason> {
         metrics::inc(&self.ctx.metrics.pings_total);
         let now = unix_ms();
-        let fresh = (now.saturating_sub(self.resume_issued_ms)
-            >= self.ctx.auth.resume_refresh_ms())
-        .then(|| self.ctx.auth.issue_resume(&self.session, now))
-        .flatten();
+        let fresh = match &self.role {
+            Role::Player(session)
+                if now.saturating_sub(self.resume_issued_ms)
+                    >= self.ctx.auth.resume_refresh_ms() =>
+            {
+                self.ctx.auth.issue_resume(session, now)
+            }
+            _ => None,
+        };
         if fresh.is_some() {
             self.resume_issued_ms = now;
         }
@@ -762,7 +893,7 @@ impl Live<'_> {
         let probe_free = self
             .probe
             .is_none_or(|(_, sent)| sent.elapsed() > PROBE_TIMEOUT);
-        if probe_free && (self.rtt_cs.is_none() || self.shared.in_game()) {
+        if probe_free && !self.role.is_guest() && (self.rtt_cs.is_none() || self.shared.in_game()) {
             self.send_probe(ws).await?;
         }
         Ok(())
@@ -863,11 +994,12 @@ mod tests {
                 idx: 5,
                 generation: 2,
             },
-            user: 77,
+            user: Some(77),
             rtt_cs: Some(9),
             recv_cs: 1234,
             shard_count: 8,
             subs: &[],
+            max_subs: MAX_SUBS,
         }
     }
 
@@ -906,6 +1038,7 @@ mod tests {
             conn,
             game_id,
             user,
+            guest: false,
         } = input
         else {
             panic!("not a subscribe");
@@ -1016,7 +1149,7 @@ mod tests {
         else {
             panic!("routes as a subscribe");
         };
-        assert_eq!(user, Some(c.user));
+        assert_eq!(user, c.user);
     }
 
     fn game_n(n: u64) -> GameId {
@@ -1088,6 +1221,60 @@ mod tests {
     }
 
     #[test]
+    fn a_guest_subscribes_as_a_guest_under_its_own_cap() {
+        let held: Vec<u64> = (1..=4).collect();
+        let guest = RouteCtx {
+            user: None,
+            subs: &held,
+            max_subs: 4,
+            ..ctx()
+        };
+        let sub = |n: u64| ClientFrame::SubGame { game: game_n(n) };
+        let Routed::TooManySubs(gid) = route(sub(5), &guest, |_| None) else {
+            panic!("the fifth subscription of a guest is refused");
+        };
+        assert_eq!(gid, game_n(5).encode());
+        let Routed::Shard {
+            input: Input::Subscribe { user, guest, .. },
+            ..
+        } = route(sub(3), &guest, |_| None)
+        else {
+            panic!("a held game may be subscribed again");
+        };
+        assert_eq!((user, guest), (None, true));
+    }
+
+    #[test]
+    fn a_guest_may_only_ping_watch_and_resync() {
+        let allowed = [
+            r#"{"t":"p"}"#,
+            r#"{"t":"sub","d":{"k":"game","id":"0000000a"}}"#,
+            r#"{"t":"unsub","d":{"k":"game","id":"0000000a"}}"#,
+            r#"{"t":"resync","d":{"g":"0000000a","v":3}}"#,
+            r#"{"t":"sub","d":{"k":"lobby"}}"#,
+            r#"{"t":"chat","d":{"text":"hi"}}"#,
+            r#"{"t":"no-such-type","d":{}}"#,
+        ];
+        for text in allowed {
+            assert!(guest_may_send(&parse_client(text).unwrap()), "{text}");
+        }
+        let refused = [
+            r#"{"t":"move","d":{"g":"0000000a","u":"e2e4"}}"#,
+            r#"{"t":"resign","d":{"g":"0000000a"}}"#,
+            r#"{"t":"flag","d":{"g":"0000000a"}}"#,
+            r#"{"t":"seek","d":{"t":300,"i":3,"rated":true}}"#,
+            r#"{"t":"seek-cancel"}"#,
+            r#"{"t":"challenge","d":{"t":300,"i":3,"rated":false}}"#,
+            r#"{"t":"challenge-accept","d":{"token":"00112233445566778899aabbccddeeff"}}"#,
+            r#"{"t":"rematch-offer","d":{"g":"0000000a"}}"#,
+        ];
+        for text in refused {
+            let frame = parse_client(text).unwrap_or_else(|e| panic!("{text}: {e:?}"));
+            assert!(!guest_may_send(&frame), "{text}");
+        }
+    }
+
+    #[test]
     fn lobby_frames_route_to_the_lobby_with_the_sockets_own_identity() {
         use arena_core::pairing::ColorPref;
         let seek = ClientFrame::Seek {
@@ -1145,6 +1332,7 @@ mod tests {
         let config = crate::config::Config::default();
         ConnCtx {
             limits: config.limits.clone(),
+            spectate: config.spectate.clone(),
             auth: Arc::new(Auth::new(
                 ring,
                 crate::auth::ResumeKeys::new(vec![1; 32], None).unwrap(),
@@ -1175,20 +1363,21 @@ mod tests {
             conn,
             shared: Arc::clone(&shared),
             touched: ShardSet::default(),
+            guest: false,
             done: false,
         };
         let live = Live {
             ctx,
             conn,
             shared: Arc::clone(&shared),
-            session: Session {
+            role: Role::Player(Session {
                 identity: crate::auth::Identity {
                     user,
                     name: "t".into(),
                     rating_hint: 1500,
                 },
                 born_ms: 0,
-            },
+            }),
             bucket: TokenBucket::new(20, 40, 0),
             started: Instant::now(),
             cleanup,

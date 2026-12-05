@@ -173,12 +173,20 @@ pub enum Input {
         action: Action,
     },
     /// Join a game by id as `user`'s socket: a player when `user` is one of the two players
-    /// (it replaces that player's previous socket), a spectator otherwise. Always answered
-    /// with `full`.
+    /// (it replaces that player's previous socket), a spectator otherwise. Answered with `full`
+    /// (or `err capacity` when the game's watcher cap is reached).
+    ///
+    /// `guest` marks an unauthenticated watcher socket (`/watch`): `user` is ignored, it never
+    /// becomes a player and takes a seat of [`ShardConfig::max_guests_per_game`] instead of
+    /// [`ShardConfig::max_spectators`]. It may watch rated games only (`err private` otherwise),
+    /// and a game this shard does not hold is answered `err gone` at once, never with
+    /// [`Notice::SubMiss`]. Guests count in the `spec` of `full` and get exactly the frames a
+    /// spectator gets.
     Subscribe {
         conn: ConnRef,
         game_id: u64,
         user: Option<u64>,
+        guest: bool,
     },
     Unsubscribe {
         conn: ConnRef,
@@ -291,10 +299,16 @@ pub enum Notice {
         game_id: u64,
         handle: GameHandle,
     },
-    /// A `sub` named a game this shard does not hold (never created, or finished and evicted)
-    /// and [`ShardConfig::sub_miss_notice`] is set: the shard sent nothing, whoever handles the
+    /// A `sub` of a logged-in socket named a game this shard does not hold (never created, or
+    /// finished and evicted) and [`ShardConfig::sub_miss_notice`] is set: the shard sent nothing, whoever handles the
     /// notice answers `conn` (the archive answer task: `end` with `arch`, else `err gone`).
     SubMiss {
+        conn: ConnRef,
+        game_id: u64,
+    },
+    /// A `sub` was answered `err` (`gone`, `private`, `capacity`): `conn` holds no seat in the
+    /// game, so its subscription slot is free again.
+    SubRefused {
         conn: ConnRef,
         game_id: u64,
     },
@@ -333,15 +347,25 @@ pub struct Ended {
     pub clk_cs: Vec<u32>,
     /// Rating hints given at creation, `[white, black]`; they seed brand-new users only.
     pub rating_hints: [i16; 2],
+    /// Display names `[white, black]` of a game created with names (from the lobby). `None`
+    /// for a recovered game: the journal carries no names (D-36), and the archive must not
+    /// overwrite a stored name with the user-id placeholder.
+    pub names: Option<[Arc<str>; 2]>,
 }
 
-/// One live game as `GET /api/v1/live/games` lists it. A shard republishes its rows at most once
-/// a second (`Shared::live`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// One live game as `GET /api/v1/live/games` and `/pub/v1/live` list it. A shard republishes its
+/// rows at most once a second (`Shared::live`).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveRow {
     pub id: u64,
     pub white: u64,
     pub black: u64,
+    /// Display names; a recovered game shows the user ids (D-36).
+    pub white_name: Arc<str>,
+    pub black_name: Arc<str>,
+    /// Ratings the game was created (or recovered) with.
+    pub white_rating: i16,
+    pub black_rating: i16,
     pub initial_cs: u32,
     pub increment_cs: u32,
     pub rated: bool,
@@ -368,6 +392,8 @@ pub struct Metrics {
     pub heap_compactions: u64,
     pub panics: u64,
     pub spectator_refused: u64,
+    /// Guest `sub`s refused at [`ShardConfig::max_guests_per_game`].
+    pub guests_refused: u64,
     /// Games that could not be recovered and were ended as aborted (archived, unrated).
     pub games_recover_aborted: u64,
 }
@@ -388,6 +414,7 @@ impl Metrics {
         self.heap_compactions += o.heap_compactions;
         self.panics += o.panics;
         self.spectator_refused += o.spectator_refused;
+        self.guests_refused += o.guests_refused;
         self.games_recover_aborted += o.games_recover_aborted;
     }
 }
@@ -458,8 +485,10 @@ pub struct ShardConfig {
     pub shard: u16,
     /// Most live (plus not yet evicted) games; further creates are refused.
     pub max_games: usize,
-    /// Most spectators per game (the S3 scenario with 10k watchers raises it).
+    /// Most logged-in spectators per game (the S3 scenario with 10k watchers raises it).
     pub max_spectators: usize,
+    /// Most guest watchers per game, a seat count of its own (`spectate.max_guests_per_game`).
+    pub max_guests_per_game: usize,
     /// A finished game stays this long for late `full` and spectators.
     pub evict_after_cs: u64,
     /// How long a recovered game waits for the side to move before its clock resumes.
@@ -480,6 +509,7 @@ impl Default for ShardConfig {
             shard: 0,
             max_games: 100_000,
             max_spectators: 200,
+            max_guests_per_game: 2_000,
             evict_after_cs: 6_000,
             recovery_pause_cs: 3_000,
             flag_slack_cs: FLAG_DRAIN_SLACK_CS,

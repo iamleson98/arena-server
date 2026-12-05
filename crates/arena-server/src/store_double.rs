@@ -1,12 +1,17 @@
 //! **TEST DOUBLE** of the store for the driver and rotation tests: a [`JournalStore`] that can be
 //! told to fail, hang, refuse one game's items as poison, and that records what it was asked.
+//! A committed rated game reports an applied rating (+8 for white, -8 for black) as the real
+//! writer would.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use arena_core::codec::JournalRec;
-use arena_store::{CommitInfo, EndedGame, RotationBegun, RotationFinished, StoreError};
+use arena_store::{
+    CommitInfo, EndedGame, RatedGame, RatedResult, RatedSide, RotationBegun, RotationFinished,
+    StoreError,
+};
 
 use crate::driver::JournalStore;
 
@@ -87,6 +92,21 @@ async fn outcome<T>(mode: Mode, ok: impl FnOnce() -> T) -> Result<T, StoreError>
     }
 }
 
+fn rated(e: &EndedGame) -> Option<RatedGame> {
+    let side = |delta: i16| RatedSide {
+        before: 1500,
+        after: 1500 + delta,
+        rd: 200,
+        delta,
+    };
+    e.header.rated.then(|| RatedGame {
+        game_id: e.header.game_id,
+        perf: e.header.perf,
+        users: [e.header.white, e.header.black],
+        result: RatedResult::Applied([side(8), side(-8)]),
+    })
+}
+
 impl JournalStore for Double {
     async fn write_batch(
         &mut self,
@@ -110,6 +130,7 @@ impl JournalStore for Double {
             latency: Duration::from_micros(10),
             records: records.len(),
             archived: ended.len(),
+            ratings: ended.iter().filter_map(rated).collect(),
             ..CommitInfo::default()
         })
         .await?;

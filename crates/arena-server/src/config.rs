@@ -12,10 +12,31 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use arena_core::season::SeasonRules;
 use serde::Deserialize;
 use thiserror::Error;
 
+use crate::conn::MAX_SUBS;
+use crate::lobby::Perf;
+use crate::season_task::SEASON_READERS;
 use crate::wire::MAX_OUTBOUND_BYTES;
+
+/// Most `[[season]]` blocks.
+pub const MAX_SEASONS: usize = 16;
+/// Largest `pub.live_limit`.
+pub const MAX_LIVE_LIMIT: usize = 500;
+/// Largest `pub.game_cache`.
+pub const MAX_GAME_CACHE: usize = 65_536;
+/// Largest RD bound of a leaderboard or a season (display scale).
+const MAX_RD: u16 = 500;
+/// Longest activity window, in days.
+const MAX_DAYS: u32 = 3_650;
+/// Largest games bound of a leaderboard or a season.
+const MAX_GAMES: u32 = 100_000;
+/// Largest UTC ms a JSON client reads exactly (2^53 - 1).
+const MAX_SAFE_MS: u64 = 9_007_199_254_740_991;
+/// Largest local-day offset from UTC (UTC+14).
+const MAX_DAY_OFFSET_MS: i64 = 14 * 3_600_000;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -46,6 +67,13 @@ pub struct Config {
     pub lobby: LobbySection,
     pub archive_answer: ArchiveAnswerSection,
     pub api: ApiSection,
+    pub spectate: SpectateSection,
+    /// `[pub]`: the public read API (`pub` is a Rust keyword).
+    #[serde(rename = "pub")]
+    pub public: PubSection,
+    /// `[[season]]`: the season ladders (D-56), at most [`MAX_SEASONS`].
+    #[serde(rename = "season")]
+    pub seasons: Vec<SeasonSection>,
     pub log: Log,
     pub dev: Dev,
 }
@@ -194,7 +222,10 @@ pub struct StoreSection {
     /// The database file. Its directory is created (0700) when missing; `<path>.lock`, `-wal` and
     /// `-shm` live beside it. The service user must be able to write the directory.
     pub path: PathBuf,
-    /// Read pool size (REST reads, recovery, backups).
+    /// Read pool size (recovery, backups, the lobby's rating reads, REST, the archive answer, the
+    /// public API and the season folds). The archive answer takes `archive_answer.permits` of
+    /// them, the public API `pub.read_concurrency` and the season folds
+    /// `season_task::SEASON_READERS`; at least one more must stay for the rest (`validate`).
     pub readers: u32,
     /// Journal rotation period (D-17b).
     pub rotation_period_ms: u64,
@@ -336,6 +367,84 @@ pub struct ApiSection {
     pub rate_burst: u32,
 }
 
+/// Guest watchers: sockets on `GET /watch` without a ticket (D-52). Their caps are their own,
+/// on top of the listener's admission limits, and `validate` keeps them inside
+/// `limits.max_sockets` next to the handshake budget, so guests never take the players' share.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SpectateSection {
+    /// Guest sockets at once (an estimate until measured on the VPS); 0 turns guests away.
+    pub max_guest_sockets: usize,
+    /// Guest sockets at once from one address (IPv6: one /64).
+    pub guest_per_ip: usize,
+    /// Games one guest socket may watch at once (at most `conn::MAX_SUBS`).
+    pub guest_subs: usize,
+    /// Guests per game, a seat count of its own next to `shards.max_spectators`.
+    pub max_guests_per_game: usize,
+    /// Per-guest-socket token bucket: messages per second and burst.
+    pub guest_msg_per_s: u32,
+    pub guest_msg_burst: u32,
+    /// `frame-ancestors` of the viewer's CSP: who may embed the viewer in a frame.
+    pub frame_ancestors: String,
+}
+
+/// The public read API `/pub/v1` on the TLS listener (D-54): unauthenticated, served from
+/// memory snapshots and a bounded cache.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PubSection {
+    /// Serve `/pub/v1` and run the leaderboard refresh. The viewer and `/watch` do not depend
+    /// on it; the season folds run whenever seasons are configured.
+    pub enabled: bool,
+    /// Requests per second per network (IPv4 /24, IPv6 /64), and the burst: beyond them 429.
+    pub rate_per_s: u32,
+    pub rate_burst: u32,
+    /// Requests per second of everyone together: beyond it 503.
+    pub global_rate_per_s: u32,
+    /// Connections serving plain HTTP (the viewer and `/pub/v1`, not upgraded) at once: beyond
+    /// it 503 and the connection closes. Inside `limits.max_sockets` next to the guests and the
+    /// handshake budget, so browsers never take the players' sockets.
+    pub max_http_conns: usize,
+    /// Store reads at once of the public API (cache misses, the leaderboard refresh): a share of
+    /// `store.readers`. The season folds have their own (`season_task::SEASON_READERS`).
+    pub read_concurrency: usize,
+    /// Most games in `/pub/v1/live`.
+    pub live_limit: usize,
+    /// Leaderboard filters: rated games played, highest RD, a rated game within this many days.
+    pub lb_min_games: u32,
+    pub lb_max_rd: u16,
+    pub lb_active_days: u32,
+    /// Seconds between two leaderboard refreshes (one query per perf).
+    pub lb_refresh_s: u64,
+    /// Archived games kept by `/pub/v1/games/{id}`.
+    pub game_cache: usize,
+}
+
+/// One `[[season]]` (D-56). The rules are frozen once the season has started
+/// (`docs/RUNBOOK.md`): changing them changes every standing retroactively.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SeasonSection {
+    /// `[A-Za-z0-9_.-]{1,64}`, unique: the URL of the season.
+    pub id: String,
+    /// Display name, 1..=100 characters, no control characters.
+    pub name: String,
+    /// Perf name of the counted games (`bullet`, `blitz`, ...).
+    pub perf: String,
+    /// The window in UTC ms: a game counts if it started at or after `start_ms` and ended
+    /// before `end_ms`.
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub min_games: u32,
+    pub min_opponents: u32,
+    pub max_rd: u16,
+    pub active_days: u32,
+    pub pair_day_cap: u32,
+    pub min_plies: u32,
+    /// Offset of the local day from UTC (UTC+7 is 25200000).
+    pub day_offset_ms: i64,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Log {
@@ -437,7 +546,7 @@ impl Default for StoreSection {
     fn default() -> Self {
         Self {
             path: PathBuf::new(),
-            readers: 4,
+            readers: 6,
             rotation_period_ms: 20_000,
             writer_busy_timeout_ms: 250,
             busy_retries: 5,
@@ -519,6 +628,58 @@ impl Default for ApiSection {
             read_concurrency: 0,
             rate_per_s: 50,
             rate_burst: 100,
+        }
+    }
+}
+
+impl Default for SpectateSection {
+    fn default() -> Self {
+        Self {
+            max_guest_sockets: 3_000,
+            guest_per_ip: 128,
+            guest_subs: 4,
+            max_guests_per_game: 2_000,
+            guest_msg_per_s: 5,
+            guest_msg_burst: 10,
+            frame_ancestors: "'self'".to_owned(),
+        }
+    }
+}
+
+impl Default for PubSection {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            rate_per_s: 100,
+            rate_burst: 300,
+            global_rate_per_s: 1_000,
+            max_http_conns: 2_000,
+            read_concurrency: 1,
+            live_limit: 100,
+            lb_min_games: 20,
+            lb_max_rd: 110,
+            lb_active_days: 30,
+            lb_refresh_s: 60,
+            game_cache: 2_048,
+        }
+    }
+}
+
+impl Default for SeasonSection {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            perf: String::new(),
+            start_ms: 0,
+            end_ms: 0,
+            min_games: 30,
+            min_opponents: 10,
+            max_rd: 110,
+            active_days: 14,
+            pair_day_cap: 2,
+            min_plies: 10,
+            day_offset_ms: 25_200_000,
         }
     }
 }
@@ -625,6 +786,8 @@ impl Config {
         let lobby = &self.lobby;
         let api = &self.api;
         let archive = &self.archive_answer;
+        let guests = &self.spectate;
+        let public = &self.public;
         let checks: &[(bool, &str)] = &[
             (
                 (1..=1024).contains(&self.shards.count),
@@ -786,8 +949,49 @@ impl Config {
                 "archive_answer.queue must be at least 1 and archive_answer.permits 1..=store.readers",
             ),
             (
-                api.key_file.is_none() || archive.permits < s.readers as usize,
-                "archive_answer.permits must be below store.readers while api.key_file is set: the REST API needs a reader connection of its own",
+                (1..=64).contains(&public.read_concurrency)
+                    && archive
+                        .permits
+                        .saturating_add(public.read_concurrency)
+                        .saturating_add(SEASON_READERS)
+                        < s.readers as usize,
+                "pub.read_concurrency must be 1..=64, and archive_answer.permits plus pub.read_concurrency plus the season folds' reader (1) below store.readers: the lobby, REST and backups need a reader connection of their own",
+            ),
+            (
+                guests
+                    .max_guest_sockets
+                    .saturating_add(public.max_http_conns)
+                    .saturating_add(l.handshake_concurrency)
+                    <= l.max_sockets,
+                "spectate.max_guest_sockets plus pub.max_http_conns plus limits.handshake_concurrency must not exceed limits.max_sockets: guests and browsers must leave the players their sockets",
+            ),
+            (
+                guests.guest_per_ip >= 1
+                    && (1..=MAX_SUBS).contains(&guests.guest_subs)
+                    && guests.max_guests_per_game >= 1
+                    && guests.guest_msg_per_s >= 1
+                    && guests.guest_msg_burst >= 1,
+                "spectate.guest_per_ip, max_guests_per_game, guest_msg_per_s and guest_msg_burst must be at least 1, and guest_subs 1..=16",
+            ),
+            (
+                crate::viewer::content_security_policy(&guests.frame_ancestors).is_ok(),
+                "spectate.frame_ancestors must be non-empty printable ASCII without ';' or ','",
+            ),
+            (
+                public.rate_per_s >= 1 && public.rate_burst >= 1 && public.global_rate_per_s >= 1,
+                "pub.rate_per_s, rate_burst and global_rate_per_s must be at least 1",
+            ),
+            (
+                (1..=MAX_LIVE_LIMIT).contains(&public.live_limit)
+                    && (1..=MAX_GAME_CACHE).contains(&public.game_cache),
+                "pub.live_limit must be 1..=500 and pub.game_cache 1..=65536",
+            ),
+            (
+                (1..=MAX_RD).contains(&public.lb_max_rd)
+                    && (1..=MAX_DAYS).contains(&public.lb_active_days)
+                    && (1..=3_600).contains(&public.lb_refresh_s)
+                    && public.lb_min_games <= MAX_GAMES,
+                "pub.lb_max_rd must be 1..=500, lb_active_days 1..=3650, lb_refresh_s 1..=3600 and lb_min_games at most 100000",
             ),
             (
                 api.rate_per_s >= 1 && api.rate_burst >= 1 && api.read_concurrency <= 1_024,
@@ -801,11 +1005,96 @@ impl Config {
                 "log.level must be error, warn, info, debug or trace",
             ),
         ];
-        match checks.iter().find(|(ok, _)| !ok) {
-            Some((_, why)) => Err(ConfigError::Invalid((*why).to_owned())),
-            None => Ok(()),
+        if let Some((_, why)) = checks.iter().find(|(ok, _)| !ok) {
+            return Err(ConfigError::Invalid((*why).to_owned()));
         }
+        self.validate_seasons()
     }
+
+    /// Every `[[season]]`: a unique id of the URL alphabet, a name, a known perf, a window and
+    /// rules inside sane bounds.
+    fn validate_seasons(&self) -> Result<(), ConfigError> {
+        if self.seasons.len() > MAX_SEASONS {
+            return Err(ConfigError::Invalid(format!(
+                "at most {MAX_SEASONS} [[season]] blocks"
+            )));
+        }
+        for (index, season) in self.seasons.iter().enumerate() {
+            let bad =
+                |why: &str| ConfigError::Invalid(format!("[[season]] number {}: {why}", index + 1));
+            if !is_season_id(&season.id) {
+                return Err(bad("id must be 1..=64 of A-Z a-z 0-9 _ . -"));
+            }
+            if self.seasons[..index].iter().any(|s| s.id == season.id) {
+                return Err(bad("id is used by an earlier season"));
+            }
+            let name_chars = season.name.chars().count();
+            if !(1..=100).contains(&name_chars) || season.name.chars().any(char::is_control) {
+                return Err(bad(
+                    "name must be 1..=100 characters without control characters",
+                ));
+            }
+            if Perf::from_name(&season.perf).is_none() {
+                return Err(bad(
+                    "perf must be ultrabullet, bullet, blitz, rapid or classical",
+                ));
+            }
+            if season.start_ms >= season.end_ms || season.end_ms > MAX_SAFE_MS {
+                return Err(bad(
+                    "start_ms must be below end_ms, and end_ms at most 9007199254740991",
+                ));
+            }
+            let rules_ok = (1..=MAX_GAMES).contains(&season.min_games)
+                && (1..=1_000).contains(&season.min_opponents)
+                && (1..=MAX_RD).contains(&season.max_rd)
+                && (1..=MAX_DAYS).contains(&season.active_days)
+                && (1..=1_000).contains(&season.pair_day_cap)
+                && season.min_plies <= 1_000
+                && season.day_offset_ms.abs() <= MAX_DAY_OFFSET_MS;
+            if !rules_ok {
+                return Err(bad(
+                    "min_games must be 1..=100000, min_opponents 1..=1000, max_rd 1..=500, active_days 1..=3650, pair_day_cap 1..=1000, min_plies at most 1000 and day_offset_ms within 14 hours",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The rules of every configured season, in file order (all valid after [`Config::load`]).
+    pub fn season_rules(&self) -> Vec<SeasonRules> {
+        self.seasons
+            .iter()
+            .filter_map(SeasonSection::rules)
+            .collect()
+    }
+}
+
+impl SeasonSection {
+    /// The fold's rules; `None` for an unknown perf (refused by `validate`).
+    pub fn rules(&self) -> Option<SeasonRules> {
+        Some(SeasonRules {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            perf: Perf::from_name(&self.perf)?.code(),
+            start_ms: self.start_ms,
+            end_ms: self.end_ms,
+            min_games: self.min_games,
+            min_opponents: self.min_opponents,
+            max_rd: self.max_rd,
+            active_days: self.active_days,
+            pair_day_cap: self.pair_day_cap,
+            min_plies: self.min_plies,
+            day_offset_ms: self.day_offset_ms,
+        })
+    }
+}
+
+/// A season id: 1..=64 of `A-Z a-z 0-9 _ . -`, so it can stand in a URL path as it is.
+pub fn is_season_id(text: &str) -> bool {
+    (1..=64).contains(&text.len())
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
 }
 
 /// Sets `table[a][b]... = value` for the path `A__B__...`.
@@ -914,6 +1203,9 @@ mod tests {
             env(&[
                 ("ARENA__LIMITS__PER_USER_SOCKETS", "3"),
                 ("ARENA__LIMITS__MAX_SOCKETS", "500"),
+                ("ARENA__LIMITS__HANDSHAKE_CONCURRENCY", "100"),
+                ("ARENA__SPECTATE__MAX_GUEST_SOCKETS", "300"),
+                ("ARENA__PUB__MAX_HTTP_CONNS", "100"),
                 ("ARENA__TLS__SESSION_TICKETS", "false"),
                 ("ARENA__TLS__CERT_FILE", "/etc/arena/cert.pem"),
                 ("ARENA_CONFIG", "ignored"),
@@ -1065,25 +1357,209 @@ mod tests {
     }
 
     #[test]
-    fn the_archive_answer_leaves_a_reader_connection_to_the_rest_api() {
+    fn the_archive_answer_and_the_public_api_leave_a_reader_connection_to_the_rest() {
+        let c = Config::load(None, []).unwrap();
+        assert_eq!(
+            (
+                c.store.readers,
+                c.archive_answer.permits,
+                c.public.read_concurrency,
+                SEASON_READERS
+            ),
+            (6, 2, 1, 1),
+            "D-54: one reader for the public API, one for the season folds, two left for the lobby, REST and backups"
+        );
         let all = [
-            ("ARENA__STORE__READERS", "4"),
+            ("ARENA__STORE__READERS", "6"),
             ("ARENA__ARCHIVE_ANSWER__PERMITS", "4"),
         ];
-        // Without an API key nothing reads for REST: all of them may go to the archive answer.
-        assert!(Config::load(None, env(&all)).is_ok());
-        let with_key = [all[0], all[1], ("ARENA__API__KEY_FILE", "/run/api.key")];
-        let err = Config::load(None, env(&with_key)).unwrap_err();
+        let err = Config::load(None, env(&all)).unwrap_err();
         let ConfigError::Invalid(message) = err else {
             panic!("expected Invalid");
         };
         assert!(message.contains("archive_answer.permits") && message.contains("store.readers"));
-        let fewer = [
-            ("ARENA__ARCHIVE_ANSWER__PERMITS", "3"),
-            with_key[0],
-            with_key[2],
-        ];
+        let fewer = [all[0], ("ARENA__ARCHIVE_ANSWER__PERMITS", "3")];
         assert!(Config::load(None, env(&fewer)).is_ok());
+        let wider = [all[0], all[1], ("ARENA__PUB__READ_CONCURRENCY", "0")];
+        assert!(Config::load(None, env(&wider)).is_err(), "at least one");
+        assert!(
+            Config::load(None, env(&[("ARENA__STORE__READERS", "4")])).is_err(),
+            "2 + 1 + 1 leave nothing for the rest"
+        );
+    }
+
+    #[test]
+    fn spectate_and_pub_defaults_match_the_decisions_and_bad_values_are_refused() {
+        let c = Config::load(None, []).unwrap();
+        let g = &c.spectate;
+        assert_eq!(
+            (
+                g.max_guest_sockets,
+                g.guest_per_ip,
+                g.guest_subs,
+                g.max_guests_per_game
+            ),
+            (3_000, 128, 4, 2_000),
+            "D-52; an address may be a NAT of a whole audience"
+        );
+        assert_eq!((g.guest_msg_per_s, g.guest_msg_burst), (5, 10));
+        assert_eq!(g.frame_ancestors, "'self'");
+        let p = &c.public;
+        assert!(p.enabled);
+        assert_eq!(
+            (
+                p.rate_per_s,
+                p.rate_burst,
+                p.global_rate_per_s,
+                p.max_http_conns
+            ),
+            (100, 300, 1_000, 2_000),
+            "D-54; a network may be a NAT of a whole audience"
+        );
+        assert_eq!(
+            (p.live_limit, p.game_cache, p.lb_refresh_s),
+            (100, 2_048, 60)
+        );
+        assert_eq!(
+            (p.lb_min_games, p.lb_max_rd, p.lb_active_days),
+            (20, 110, 30)
+        );
+        assert!(c.seasons.is_empty());
+        for (key, value) in [
+            ("ARENA__SPECTATE__GUEST_PER_IP", "0"),
+            ("ARENA__SPECTATE__GUEST_SUBS", "0"),
+            ("ARENA__SPECTATE__GUEST_SUBS", "17"),
+            ("ARENA__SPECTATE__MAX_GUESTS_PER_GAME", "0"),
+            ("ARENA__SPECTATE__GUEST_MSG_PER_S", "0"),
+            ("ARENA__SPECTATE__FRAME_ANCESTORS", "'self'; script-src *"),
+            ("ARENA__SPECTATE__FRAME_ANCESTORS", ""),
+            ("ARENA__PUB__RATE_PER_S", "0"),
+            ("ARENA__PUB__GLOBAL_RATE_PER_S", "0"),
+            ("ARENA__PUB__LIVE_LIMIT", "0"),
+            ("ARENA__PUB__LIVE_LIMIT", "501"),
+            ("ARENA__PUB__GAME_CACHE", "0"),
+            ("ARENA__PUB__LB_REFRESH_S", "0"),
+            ("ARENA__PUB__LB_ACTIVE_DAYS", "0"),
+            ("ARENA__PUB__LB_MAX_RD", "0"),
+        ] {
+            let err = Config::load(None, env(&[(key, value)])).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::Invalid(_)),
+                "{key}={value}: {err}"
+            );
+        }
+        assert!(
+            Config::load(None, env(&[("ARENA__SPECTATE__MAX_GUEST_SOCKETS", "0")])).is_ok(),
+            "0 turns guests away"
+        );
+    }
+
+    #[test]
+    fn guests_http_and_handshakes_must_fit_inside_the_socket_cap() {
+        let fits = [
+            ("ARENA__LIMITS__MAX_SOCKETS", "6024"),
+            ("ARENA__SPECTATE__MAX_GUEST_SOCKETS", "3000"),
+            ("ARENA__PUB__MAX_HTTP_CONNS", "2000"),
+        ];
+        assert!(
+            Config::load(None, env(&fits)).is_ok(),
+            "3000 + 2000 + 1024 = 6024"
+        );
+        for over in [
+            [
+                fits[0],
+                ("ARENA__SPECTATE__MAX_GUEST_SOCKETS", "3001"),
+                fits[2],
+            ],
+            [fits[0], fits[1], ("ARENA__PUB__MAX_HTTP_CONNS", "2001")],
+        ] {
+            let ConfigError::Invalid(message) = Config::load(None, env(&over)).unwrap_err() else {
+                panic!("expected Invalid");
+            };
+            assert!(
+                message.contains("spectate.max_guest_sockets")
+                    && message.contains("pub.max_http_conns"),
+                "{message}"
+            );
+        }
+        let no_http = [fits[0], fits[1], ("ARENA__PUB__MAX_HTTP_CONNS", "0")];
+        assert!(
+            Config::load(None, env(&no_http)).is_ok(),
+            "0 turns browsers away"
+        );
+    }
+
+    fn with_seasons(blocks: &str) -> Result<Config, ConfigError> {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("arena.toml");
+        std::fs::write(&file, blocks).unwrap();
+        Config::load(Some(&file), [])
+    }
+
+    const SEASON: &str = r#"
+        [[season]]
+        id = "s1"
+        name = "Mùa 1"
+        perf = "blitz"
+        start_ms = 1767225600000
+        end_ms = 1775001600000
+        "#;
+
+    #[test]
+    fn seasons_are_read_with_rule_defaults() {
+        let c = with_seasons(SEASON).unwrap();
+        let rules = c.season_rules();
+        assert_eq!(rules.len(), 1);
+        let r = &rules[0];
+        assert_eq!((r.id.as_str(), r.name.as_str()), ("s1", "Mùa 1"));
+        assert_eq!(r.perf, Perf::Blitz.code());
+        assert_eq!(
+            (r.min_games, r.min_opponents, r.max_rd, r.active_days),
+            (30, 10, 110, 14)
+        );
+        assert_eq!((r.pair_day_cap, r.min_plies), (2, 10));
+        assert_eq!(r.day_offset_ms, 25_200_000, "UTC+7");
+        let two = format!("{SEASON}{}", SEASON.replace("\"s1\"", "\"s-2.x_\""));
+        assert_eq!(with_seasons(&two).unwrap().seasons.len(), 2);
+    }
+
+    #[test]
+    fn bad_seasons_are_refused() {
+        let cases = [
+            SEASON.replace("\"s1\"", "\"\""),
+            SEASON.replace("\"s1\"", "\"s 1\""),
+            SEASON.replace("\"s1\"", "\"s/1\""),
+            SEASON.replace("\"s1\"", &format!("\"{}\"", "a".repeat(65))),
+            SEASON.replace("\"Mùa 1\"", "\"\""),
+            SEASON.replace("\"Mùa 1\"", "\"a\\u0007b\""),
+            SEASON.replace("\"blitz\"", "\"chess960\""),
+            SEASON.replace("1775001600000", "1767225600000"),
+            SEASON.replace("1775001600000", "9007199254740992"),
+            format!("{SEASON}min_games = 0"),
+            format!("{SEASON}min_opponents = 0"),
+            format!("{SEASON}max_rd = 501"),
+            format!("{SEASON}active_days = 0"),
+            format!("{SEASON}pair_day_cap = 0"),
+            format!("{SEASON}min_plies = 1001"),
+            format!("{SEASON}day_offset_ms = 50400001"),
+            format!("{SEASON}{SEASON}"),
+            "[[season]]\nid = \"s1\"\n".to_owned(),
+        ];
+        for case in &cases {
+            assert!(
+                matches!(with_seasons(case), Err(ConfigError::Invalid(_))),
+                "{case}"
+            );
+        }
+        assert!(matches!(
+            with_seasons(&format!("{SEASON}nope = 1")),
+            Err(ConfigError::Parse(_))
+        ));
+        let many: String = (0..=MAX_SEASONS)
+            .map(|n| SEASON.replace("\"s1\"", &format!("\"s{n}\"")))
+            .collect();
+        assert!(matches!(with_seasons(&many), Err(ConfigError::Invalid(_))));
+        assert!(is_season_id("A-z_0.9") && !is_season_id("é") && !is_season_id(""));
     }
 
     #[test]

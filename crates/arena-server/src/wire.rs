@@ -354,6 +354,8 @@ pub enum ErrCode {
     /// The rematch slot is unknown, expired, not this user's game, or its game's end is not
     /// durable yet (or was lost in a restart).
     NoRematch,
+    /// A guest watcher asked for a game it may not watch (casual games are not public).
+    Private,
 }
 
 impl ErrCode {
@@ -385,6 +387,7 @@ impl ErrCode {
             ErrCode::RateLimited => "rate-limited",
             ErrCode::NoSuchChallenge => "no-such-challenge",
             ErrCode::NoRematch => "no-rematch",
+            ErrCode::Private => "private",
         }
     }
 
@@ -416,6 +419,7 @@ impl ErrCode {
             ErrCode::RateLimited => "too many seeks or challenges",
             ErrCode::NoSuchChallenge => "no such challenge",
             ErrCode::NoRematch => "no rematch is open for this game",
+            ErrCode::Private => "this game is not public",
         }
     }
 }
@@ -748,6 +752,64 @@ pub fn write_err(buf: &mut BytesMut, gid: Option<&[u8; 8]>, code: ErrCode) {
     close(buf);
 }
 
+/// One player's side of a `rating` frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RatingSideView {
+    pub user: u64,
+    pub before: i16,
+    pub after: i16,
+    pub rd: u16,
+    pub delta: i16,
+}
+
+fn put_i64(buf: &mut BytesMut, n: i64) {
+    if n < 0 {
+        buf.put_u8(b'-');
+    }
+    put_u64(buf, n.unsigned_abs());
+}
+
+fn put_rating_side(buf: &mut BytesMut, side: &RatingSideView) {
+    buf.put_slice(b"{\"u\":\"");
+    put_u64(buf, side.user);
+    buf.put_slice(b"\",\"before\":");
+    put_i64(buf, i64::from(side.before));
+    buf.put_slice(b",\"after\":");
+    put_i64(buf, i64::from(side.after));
+    buf.put_slice(b",\"rd\":");
+    put_u64(buf, u64::from(side.rd));
+    buf.put_slice(b",\"delta\":");
+    put_i64(buf, i64::from(side.delta));
+    buf.put_u8(b'}');
+}
+
+/// `rating`: the archive committed the rated game `gid` (D-57). `sides` is `Some([white, black])`
+/// when both rating rows were updated (`"st":"applied"`, each side
+/// `{"u","before","after","rd","delta"}`); `None` when the update was refused (`"st":"failed"`):
+/// the ratings did not change and the frame carries no `w`/`b`. Sent to the two players only,
+/// after the commit, so it may arrive before or after `end`.
+pub fn write_rating(
+    buf: &mut BytesMut,
+    gid: &[u8; 8],
+    perf: &str,
+    sides: Option<&[RatingSideView; 2]>,
+) {
+    open(buf, "rating");
+    put_gid(buf, gid);
+    buf.put_slice(b",\"perf\":");
+    put_json_str(buf, perf);
+    match sides {
+        Some([white, black]) => {
+            buf.put_slice(b",\"st\":\"applied\",\"w\":");
+            put_rating_side(buf, white);
+            buf.put_slice(b",\"b\":");
+            put_rating_side(buf, black);
+        }
+        None => buf.put_slice(b",\"st\":\"failed\""),
+    }
+    close(buf);
+}
+
 /// `reconnect`: the server is draining; reconnect after `after_ms`.
 pub fn write_reconnect(buf: &mut BytesMut, after_ms: u32) {
     open(buf, "reconnect");
@@ -797,6 +859,19 @@ pub fn write_hello(buf: &mut BytesMut, h: &HelloView<'_>) {
     close(buf);
 }
 
+/// `hello` of a guest socket (`GET /watch`, D-52), sent at once without an auth frame: no user,
+/// name, resume token or game.
+pub fn write_guest_hello(buf: &mut BytesMut, ts_ms: u64, heartbeat_ms: u64, idle_ms: u64) {
+    open(buf, "hello");
+    buf.put_slice(b"\"v\":1,\"guest\":true,\"ts\":");
+    put_u64(buf, ts_ms);
+    buf.put_slice(b",\"hb\":");
+    put_u64(buf, heartbeat_ms);
+    buf.put_slice(b",\"idle\":");
+    put_u64(buf, idle_ms);
+    close(buf);
+}
+
 /// `n`: the answer to a heartbeat, with the server wall clock; a fresh resume token rides along
 /// when the old one is getting old.
 pub fn write_pong(buf: &mut BytesMut, ts_ms: u64, resume: Option<(&str, u64)>) {
@@ -843,10 +918,7 @@ fn put_player(buf: &mut BytesMut, p: &PlayerView<'_>) {
     buf.put_slice(b"{\"u\":");
     put_json_str(buf, p.name);
     buf.put_slice(b",\"r\":");
-    if p.rating < 0 {
-        buf.put_u8(b'-');
-    }
-    put_u64(buf, u64::from(p.rating.unsigned_abs()));
+    put_i64(buf, i64::from(p.rating));
     buf.put_slice(b",\"on\":");
     put_bool(buf, p.online);
     buf.put_u8(b'}');
@@ -1011,6 +1083,52 @@ mod tests {
         buf.clear();
         write_err(&mut buf, None, ErrCode::NoRematch);
         assert_eq!(json(&buf)["d"]["c"], "no-rematch");
+    }
+
+    #[test]
+    fn rating_frames_carry_both_sides_or_only_the_failure() {
+        let gid = GameId::parse(ID).unwrap().encode();
+        let mut buf = BytesMut::new();
+        let side = |user, before, after, delta| RatingSideView {
+            user,
+            before,
+            after,
+            rd: 61,
+            delta,
+        };
+        write_rating(
+            &mut buf,
+            &gid,
+            "blitz",
+            Some(&[side(7, 1500, 1508, 8), side(9, 1490, 1482, -8)]),
+        );
+        let v = json(&buf);
+        assert_eq!(v["t"], "rating");
+        assert_eq!(
+            (v["d"]["g"].as_str(), v["d"]["perf"].as_str()),
+            (Some(ID), Some("blitz"))
+        );
+        assert_eq!(v["d"]["st"], "applied");
+        assert_eq!(
+            v["d"]["w"],
+            serde_json::json!({"u":"7","before":1500,"after":1508,"rd":61,"delta":8})
+        );
+        assert_eq!(
+            v["d"]["b"],
+            serde_json::json!({"u":"9","before":1490,"after":1482,"rd":61,"delta":-8})
+        );
+        buf.clear();
+        write_rating(&mut buf, &gid, "bullet", None);
+        let v = json(&buf);
+        assert_eq!(v["d"]["st"], "failed");
+        assert!(v["d"].get("w").is_none() && v["d"].get("b").is_none());
+        buf.clear();
+        write_err(&mut buf, Some(&gid), ErrCode::Private);
+        let v = json(&buf);
+        assert_eq!(
+            (v["d"]["c"].as_str(), v["d"]["g"].as_str()),
+            (Some("private"), Some(ID))
+        );
     }
 
     #[test]
@@ -1362,6 +1480,14 @@ mod tests {
             },
         );
         assert!(json(&buf)["d"].get("resume").is_none());
+        buf.clear();
+        write_guest_hello(&mut buf, 1_765_000_000_000, 10_000, 30_000);
+        assert_eq!(
+            json(&buf),
+            serde_json::json!({"t": "hello", "d": {
+                "v": 1, "guest": true, "ts": 1_765_000_000_000u64, "hb": 10_000, "idle": 30_000
+            }})
+        );
         buf.clear();
         write_pong(&mut buf, 77, None);
         let v = json(&buf);

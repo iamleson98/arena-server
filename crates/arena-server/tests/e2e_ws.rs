@@ -870,6 +870,8 @@ async fn a_full_replay_set_is_a_busy_server_not_a_bad_ticket() {
     );
 }
 
+/// Longer than a shard serves a cached `full` (1 s), so the next one counts the watchers anew.
+const FULL_CACHE_AGE: Duration = Duration::from_millis(1_100);
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_socket_cannot_take_more_than_sixteen_spectator_seats() {
     let h = Harness::start(|_| {}).await;
@@ -921,7 +923,9 @@ async fn one_socket_cannot_take_more_than_sixteen_spectator_seats() {
 
     // The seat it left is really free on the shard, and the ones it holds are held: a second
     // socket sees one spectator (the greedy one) in game 1 of the held ones and none in the
-    // game that was left.
+    // game that was left. A `full` is cached for up to a second (its `spec` may lag that much),
+    // so the probe joins once the frames the greedy socket got have aged out.
+    tokio::time::sleep(FULL_CACHE_AGE).await;
     let (mut probe, _) = h.login(2, "probe").await;
     probe.send(sub(ids[0])).await;
     assert_eq!(
@@ -940,8 +944,8 @@ async fn one_socket_cannot_take_more_than_sixteen_spectator_seats() {
     drop(greedy);
     h.wait_until("greedy is gone", |s| s.ctx.registry.len() == 1)
         .await;
-    // `ConnGone` follows the removal from the registry by an instant.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // `ConnGone` follows the removal from the registry by an instant; the cached frames age out.
+    tokio::time::sleep(FULL_CACHE_AGE).await;
     probe.send(sub(ids[2])).await;
     assert_eq!(probe.recv_until("full").await["d"]["spec"], 1);
     probe.send(sub(ids[1])).await;

@@ -639,6 +639,7 @@ fn a_new_socket_replaces_the_player_and_the_old_one_watches() {
             conn: fresh,
             game_id: 1,
             user: Some(WHITE_ID),
+            guest: false,
         },
     );
     assert_eq!(kinds(&fx, fresh), ["full", "presence"]);
@@ -704,6 +705,7 @@ fn recovery_pause_resumes_on_the_side_to_move_or_after_thirty_seconds() {
             conn: back,
             game_id: 1,
             user: Some(WHITE_ID),
+            guest: false,
         },
     );
     assert_eq!(kinds(&fx, back), ["full", "presence", "clock"]);
@@ -744,6 +746,7 @@ fn the_side_not_on_move_does_not_resume_a_recovered_clock() {
             conn: bc,
             game_id: 1,
             user: Some(BLACK_ID),
+            guest: false,
         },
     );
     assert_eq!(kinds(&fx, bc), ["full", "presence"]);
@@ -1007,6 +1010,7 @@ fn unsubscribe_by_id_frees_the_seat_without_a_handle() {
             conn: S1,
             game_id: 1,
             user: None,
+            guest: false,
         },
     );
     assert_eq!(core.view(h).unwrap().spectators, 1);
@@ -1039,6 +1043,7 @@ fn a_queued_frame_pins_exactly_its_own_bytes() {
             conn: S1,
             game_id: 1,
             user: None,
+            guest: false,
         },
     );
     // The frames of a stretch of play, kept the way a slow socket's queue keeps them.
@@ -1145,6 +1150,7 @@ fn finished_game_still_answers_full_until_evicted() {
             conn: S1,
             game_id: 1,
             user: None,
+            guest: false,
         },
     );
     let full = &frames_to(&fx, S1)[0];
@@ -1158,6 +1164,7 @@ fn finished_game_still_answers_full_until_evicted() {
             conn: S1,
             game_id: 99,
             user: None,
+            guest: false,
         },
     );
     assert_eq!(err_code(&fx, S1).as_deref(), Some("gone"));
@@ -1213,6 +1220,7 @@ fn spectators_are_capped_and_receive_the_same_frames() {
                 conn: s,
                 game_id: 1,
                 user: None,
+                guest: false,
             },
         );
         assert_eq!(kinds(&fx, s), ["full"]);
@@ -1223,6 +1231,7 @@ fn spectators_are_capped_and_receive_the_same_frames() {
             conn: S3,
             game_id: 1,
             user: None,
+            guest: false,
         },
     );
     assert_eq!(err_code(&fx, S3).as_deref(), Some("capacity"));
@@ -1243,6 +1252,7 @@ fn spectators_are_capped_and_receive_the_same_frames() {
             conn: S3,
             game_id: 1,
             user: None,
+            guest: false,
         },
     );
     assert_eq!(kinds(&fx, S3), ["full"]);
@@ -1263,6 +1273,7 @@ fn drain_tells_everyone_once_and_shutdown_snapshots() {
             conn: S1,
             game_id: 1,
             user: None,
+            guest: false,
         },
     );
     play(&mut core, h, &OPENING, 10);
@@ -1473,6 +1484,7 @@ fn restart_does_not_decide_a_game_by_abandonment_while_the_clock_is_paused() {
             conn: bc,
             game_id: 1,
             user: Some(BLACK_ID),
+            guest: false,
         },
     );
     let presence = frames_to(&fx, bc)
@@ -1602,6 +1614,7 @@ fn a_displaced_socket_is_told_and_an_away_socket_gets_its_own_code() {
             conn: fresh,
             game_id: 1,
             user: Some(WHITE_ID),
+            guest: false,
         },
     );
     assert_eq!(err_code(&fx, WC).as_deref(), Some("displaced"));
@@ -1731,6 +1744,7 @@ fn a_subscribe_miss_and_a_stale_handle_answer_gone_with_the_game_id() {
             conn: S1,
             game_id: 9,
             user: None,
+            guest: false,
         },
     );
     let frames = frames_to(&fx, S1);
@@ -1776,6 +1790,7 @@ fn a_subscribe_miss_is_a_notice_when_the_archive_answers() {
             conn: S1,
             game_id: 9,
             user: None,
+            guest: false,
         },
     );
     assert!(fx.frames.is_empty(), "the answer is the archive's");
@@ -1896,6 +1911,7 @@ fn a_draining_shard_leaves_a_recovered_clock_paused_when_the_side_to_move_subscr
             conn: WC,
             game_id: 1,
             user: Some(WHITE_ID),
+            guest: false,
         },
     );
     assert_eq!(kinds(&fx, WC), ["full", "presence"]);
@@ -1947,4 +1963,484 @@ fn a_drain_answers_a_queued_flag_claim_before_it_freezes() {
     assert_eq!(fx.ended.len(), 1);
     assert_eq!(fx.ended[0].status, Status::OutOfTime);
     assert!(err_code(&fx, BC).is_none());
+}
+
+// ---- guests and the cached `full` ------------------------------------------------------------
+
+fn guest(idx: u32) -> ConnRef {
+    ConnRef {
+        idx: 1_000 + idx,
+        generation: 1,
+    }
+}
+
+fn guest_sub(conn: ConnRef, game_id: u64) -> Input {
+    Input::Subscribe {
+        conn,
+        game_id,
+        user: None,
+        guest: true,
+    }
+}
+
+fn spec_sub(conn: ConnRef, game_id: u64) -> Input {
+    Input::Subscribe {
+        conn,
+        game_id,
+        user: None,
+        guest: false,
+    }
+}
+
+/// The one `full` frame of the step addressed to `conn`, as sent.
+fn full_bytes(fx: &Effects, conn: ConnRef) -> Bytes {
+    let fulls: Vec<&Frame> = fx
+        .frames
+        .iter()
+        .filter(|f| fx.targets(f.to).contains(&conn) && f.bytes.starts_with(b"{\"t\":\"full\""))
+        .collect();
+    assert_eq!(fulls.len(), 1, "one full for {conn:?}");
+    fulls[0].bytes.clone()
+}
+
+fn spec_of(bytes: &Bytes) -> u64 {
+    let v: Value = serde_json::from_slice(bytes).unwrap();
+    v["d"]["spec"].as_u64().unwrap()
+}
+
+fn bound(fx: &Effects) -> bool {
+    fx.notices.iter().any(|n| matches!(n, Notice::Bound { .. }))
+}
+
+/// The step answered `conn`'s `sub` of `game_id` without a seat ([`Notice::SubRefused`]).
+fn released(fx: &Effects, conn: ConnRef, game_id: u64) -> bool {
+    fx.notices.iter().any(
+        |n| matches!(n, Notice::SubRefused { conn: c, game_id: g } if *c == conn && *g == game_id),
+    )
+}
+
+#[test]
+fn guests_count_in_spec_have_their_own_cap_and_unsub_frees_the_seat() {
+    let mut core = ShardCore::new(ShardConfig {
+        max_spectators: 1,
+        max_guests_per_game: 2,
+        ..ShardConfig::default()
+    });
+    let h = new_game(&mut core, 1, 18_000, 0);
+    // Each join 1 s apart, so no cached `full` hides the count.
+    let fx = core.step(100, guest_sub(guest(1), 1));
+    assert_eq!(spec_of(&full_bytes(&fx, guest(1))), 1);
+    assert!(bound(&fx));
+    let fx = core.step(200, guest_sub(guest(2), 1));
+    assert_eq!(spec_of(&full_bytes(&fx, guest(2))), 2);
+    let fx = core.step(300, guest_sub(guest(3), 1));
+    assert_eq!(err_code(&fx, guest(3)).as_deref(), Some("capacity"));
+    assert_eq!(frames_to(&fx, guest(3))[0]["d"]["g"], "00000001");
+    assert_eq!(
+        (fx.metrics.guests_refused, fx.metrics.spectator_refused),
+        (1, 0)
+    );
+    assert!(!bound(&fx));
+    assert!(
+        released(&fx, guest(3), 1),
+        "the socket's slot is free again"
+    );
+    // Logged-in spectators have their own seats.
+    let fx = core.step(400, spec_sub(S1, 1));
+    assert_eq!(spec_of(&full_bytes(&fx, S1)), 3);
+    let fx = core.step(400, spec_sub(S2, 1));
+    assert_eq!(err_code(&fx, S2).as_deref(), Some("capacity"));
+    assert_eq!(fx.metrics.spectator_refused, 1);
+    assert!(released(&fx, S2, 1));
+    let view = core.view(h).unwrap();
+    assert_eq!((view.spectators, view.guests), (3, 2));
+
+    // Guests watch like spectators: the moves reach them.
+    let fx = core.step(500, mv(WC, h, "e2e4", 500));
+    for conn in [guest(1), guest(2), S1] {
+        assert_eq!(kinds(&fx, conn), ["move"]);
+    }
+    assert!(kinds(&fx, guest(3)).is_empty());
+
+    // `unsub` frees the guest seat, also when the socket forgot the handle.
+    core.step(
+        600,
+        Input::Unsubscribe {
+            conn: guest(1),
+            game: h,
+        },
+    );
+    assert_eq!(core.view(h).unwrap().guests, 1);
+    let fx = core.step(700, guest_sub(guest(3), 1));
+    assert_eq!(spec_of(&full_bytes(&fx, guest(3))), 3);
+    core.step(
+        800,
+        Input::UnsubscribeId {
+            conn: guest(2),
+            game_id: 1,
+        },
+    );
+    core.step(800, Input::ConnGone { conn: guest(3) });
+    assert_eq!(core.view(h).unwrap().guests, 0);
+}
+
+#[test]
+fn a_guest_never_becomes_a_player() {
+    let mut core = ShardCore::new(ShardConfig::default());
+    let h = new_game(&mut core, 1, 18_000, 0);
+    let fx = core.step(
+        100,
+        Input::Subscribe {
+            conn: guest(1),
+            game_id: 1,
+            user: Some(WHITE_ID),
+            guest: true,
+        },
+    );
+    assert_eq!(kinds(&fx, guest(1)), ["full"]);
+    assert!(frames_to(&fx, WC).is_empty(), "the player is not displaced");
+    let view = core.view(h).unwrap();
+    assert_eq!((view.conns, view.guests), ([Some(WC), Some(BC)], 1));
+    let fx = core.step(200, mv(guest(1), h, "e2e4", 200));
+    assert_eq!(err_code(&fx, guest(1)).as_deref(), Some("notplayer"));
+}
+
+#[test]
+fn a_guest_may_watch_rated_games_only() {
+    let mut core = ShardCore::new(ShardConfig::default());
+    let mut casual = header(1, 18_000, 0);
+    casual.rated = false;
+    let h = created(&core.step(
+        0,
+        Input::CreateGame(Box::new(CreateGame {
+            header: casual,
+            white: player("alice", Some(WC)),
+            black: player("bob", Some(BC)),
+        })),
+    ));
+    let fx = core.step(100, guest_sub(guest(1), 1));
+    let frames = frames_to(&fx, guest(1));
+    assert_eq!(frames.len(), 1);
+    assert_eq!(
+        (frames[0]["d"]["c"].as_str(), frames[0]["d"]["g"].as_str()),
+        (Some("private"), Some("00000001"))
+    );
+    assert!(!bound(&fx));
+    assert!(released(&fx, guest(1), 1));
+    assert_eq!(core.view(h).unwrap().spectators, 0);
+    // A logged-in spectator may watch it.
+    let fx = core.step(100, spec_sub(S1, 1));
+    assert_eq!(kinds(&fx, S1), ["full"]);
+}
+
+#[test]
+fn a_guest_sub_of_a_game_not_held_is_gone_without_an_archive_lookup() {
+    let mut core = ShardCore::new(ShardConfig {
+        sub_miss_notice: true,
+        ..ShardConfig::default()
+    });
+    let fx = core.step(0, guest_sub(guest(1), 77));
+    let frames = frames_to(&fx, guest(1));
+    assert_eq!(
+        (frames[0]["d"]["c"].as_str(), frames[0]["d"]["g"].as_str()),
+        (
+            Some("gone"),
+            std::str::from_utf8(&GameId::new(77).unwrap().encode()).ok()
+        )
+    );
+    assert!(
+        matches!(
+            fx.notices[..],
+            [Notice::SubRefused { conn, game_id: 77 }] if conn == guest(1)
+        ),
+        "no SubMiss, the slot is released: {:?}",
+        fx.notices
+    );
+    // A logged-in socket still goes to the archive answer.
+    let fx = core.step(0, spec_sub(S1, 77));
+    assert!(fx.frames.is_empty());
+    assert!(matches!(
+        fx.notices[..],
+        [Notice::SubMiss { game_id: 77, .. }]
+    ));
+}
+
+#[test]
+fn a_join_storm_shares_one_encoded_full_until_the_next_event_or_a_second() {
+    let mut core = ShardCore::new(ShardConfig::default());
+    let h = new_game(&mut core, 1, 18_000, 0);
+    play(&mut core, h, &OPENING, 10);
+    let first = full_bytes(&core.step(50, guest_sub(guest(1), 1)), guest(1));
+    for i in 2..=5 {
+        let again = full_bytes(
+            &core.step(50 + u64::from(i), guest_sub(guest(i), 1)),
+            guest(i),
+        );
+        assert_eq!(
+            again.as_ptr(),
+            first.as_ptr(),
+            "the same allocation is shared"
+        );
+    }
+    // An offer changes what `full` shows: the next join gets a new frame with it.
+    core.step(60, act(WC, h, Action::DrawOffer));
+    let offered = full_bytes(&core.step(60, guest_sub(guest(6), 1)), guest(6));
+    assert_ne!(offered.as_ptr(), first.as_ptr());
+    let v: Value = serde_json::from_slice(&offered).unwrap();
+    assert_eq!(v["d"]["off"], "w", "{v}");
+    assert_eq!(v["d"]["spec"], 6);
+    // Presence: the black player's socket goes away.
+    core.step(61, Input::ConnGone { conn: BC });
+    let away = full_bytes(&core.step(61, guest_sub(guest(7), 1)), guest(7));
+    let v: Value = serde_json::from_slice(&away).unwrap();
+    assert_eq!(v["d"]["b"]["on"], false);
+    // Without an event the frame is reused for less than a second, then made again.
+    let same = full_bytes(
+        &core.step(
+            160,
+            Input::Resync {
+                conn: guest(1),
+                game: h,
+                v: 0,
+            },
+        ),
+        guest(1),
+    );
+    assert_eq!(same.as_ptr(), away.as_ptr());
+    let fresh = full_bytes(
+        &core.step(
+            161,
+            Input::Resync {
+                conn: guest(1),
+                game: h,
+                v: 0,
+            },
+        ),
+        guest(1),
+    );
+    assert_ne!(fresh.as_ptr(), away.as_ptr());
+    let v: Value = serde_json::from_slice(&fresh).unwrap();
+    assert_eq!(v["d"]["c"]["ts"], 1_610);
+}
+
+/// Checks every `full` that would be served from the cache at `now` against a fresh encoding
+/// of the current state at the instant the frame was made (with its `spec`, which may lag).
+/// Returns how many caches were live.
+fn check_full_caches(core: &ShardCore, now: u64) -> usize {
+    let mut checked = 0;
+    let mut buf = BytesMut::new();
+    for (_, e) in &core.games {
+        let Some(cache) = e.cached_full(now) else {
+            continue;
+        };
+        let spec = u32::try_from(spec_of(&cache.bytes)).unwrap();
+        let ts = core.cfg.wall_base_ms + cache.made_cs * 10;
+        e.write_full(&mut buf, cache.made_cs, ts, spec);
+        assert_eq!(
+            std::str::from_utf8(&buf).unwrap(),
+            std::str::from_utf8(&cache.bytes).unwrap(),
+            "game {} would serve a stale full at {now}",
+            e.header.game_id
+        );
+        buf.clear();
+        checked += 1;
+    }
+    checked
+}
+
+/// The journaled moves of [`OPENING`] in game `game_id`, as a crash would leave them.
+fn opening_tail(game_id: u64, initial_cs: u32, inc_cs: u32) -> Vec<MoveRec> {
+    let mut live = ShardCore::new(ShardConfig::default());
+    let h = new_game(&mut live, game_id, initial_cs, inc_cs);
+    let mut tail = Vec::new();
+    for (i, uci) in OPENING.iter().enumerate() {
+        let conn = if i % 2 == 0 { WC } else { BC };
+        let t = 10 * (i as u64 + 1);
+        tail.extend(move_records(&live.step(t, mv(conn, h, uci, t))));
+    }
+    tail
+}
+
+/// Deterministic xorshift, so a failing seed replays.
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+}
+
+/// Knight moves that stay legal forever (until a repetition draw ends the game).
+const SHUFFLE: [&str; 4] = ["g1f3", "g8f6", "f3g1", "f6g8"];
+
+#[test]
+fn a_cached_full_is_never_stale_after_any_event() {
+    const GAMES: usize = 4;
+    const STEPS: usize = 3_000;
+    let mut served_from_cache = 0;
+    let mut checked = 0;
+    for seed in 1..=4u64 {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ seed);
+        let mut core = ShardCore::new(ShardConfig {
+            wall_base_ms: 1_700_000_000_000,
+            evict_after_cs: 500,
+            ..ShardConfig::default()
+        });
+        let mut next_id = 1u64;
+        let mut now = 0u64;
+        // A recovered game (paused clock, resumes when the side to move is back) and live ones.
+        let mut handles = vec![recovered(&core.step(
+            now,
+            recover_input(
+                header_only_snapshot(next_id, 30_000, 200),
+                opening_tail(next_id, 30_000, 200),
+            ),
+        ))];
+        while handles.len() < GAMES {
+            next_id += 1;
+            handles.push(created(&core.step(now, create_input(next_id, 30_000, 200))));
+        }
+        let watchers: Vec<ConnRef> = (0..6).map(guest).chain([S1, S2, S3]).collect();
+        for _ in 0..STEPS {
+            now += [0, 0, 0, 1, 7, 40, 99, 100, 250][rng.below(9) as usize];
+            let slot = rng.below(GAMES as u64) as usize;
+            if core.view(handles[slot]).is_none() {
+                next_id += 1;
+                handles[slot] = created(&core.step(now, create_input(next_id, 30_000, 200)));
+            }
+            let h = handles[slot];
+            let player = if rng.below(2) == 0 { WC } else { BC };
+            let watcher = watchers[rng.below(watchers.len() as u64) as usize];
+            let input = match rng.below(16) {
+                0..=2 => {
+                    let ply = core.view(h).unwrap().game.ply() as usize;
+                    let side = if ply.is_multiple_of(2) { WC } else { BC };
+                    mv(side, h, SHUFFLE[ply % 4], now)
+                }
+                3 => act(player, h, Action::DrawOffer),
+                4 => act(player, h, Action::DrawDecline),
+                5 => Input::ConnGone { conn: player },
+                6 => Input::ConnBack { conn: player },
+                7 => Input::Subscribe {
+                    conn: player,
+                    game_id: h.game_id,
+                    user: Some(if player == WC { WHITE_ID } else { BLACK_ID }),
+                    guest: false,
+                },
+                8 | 9 => Input::Subscribe {
+                    conn: watcher,
+                    game_id: h.game_id,
+                    user: None,
+                    guest: watcher.idx >= 1_000,
+                },
+                10 => Input::Unsubscribe {
+                    conn: watcher,
+                    game: h,
+                },
+                11 => Input::Resync {
+                    conn: if rng.below(2) == 0 { watcher } else { player },
+                    game: h,
+                    v: 0,
+                },
+                12 => Input::Tick,
+                13 => act(player, h, Action::Flag),
+                14 => act(player, h, Action::ClaimAbandon),
+                _ => match rng.below(8) {
+                    0 => act(player, h, Action::Resign),
+                    1 => act(player, h, Action::DrawAccept),
+                    2 => act(player, h, Action::Abort),
+                    _ => Input::Tick,
+                },
+            };
+            let before: Vec<Option<Bytes>> = core
+                .games
+                .iter()
+                .map(|(_, e)| e.full_cache.as_ref().map(|c| c.bytes.clone()))
+                .collect();
+            let fx = core.step(now, input);
+            served_from_cache += fx
+                .frames
+                .iter()
+                .filter(|f| {
+                    before
+                        .iter()
+                        .flatten()
+                        .any(|b| b.as_ptr() == f.bytes.as_ptr())
+                })
+                .count();
+            checked += check_full_caches(&core, now);
+        }
+    }
+    assert!(checked > 1_000, "the caches were exercised: {checked}");
+    assert!(served_from_cache > 100, "cache hits: {served_from_cache}");
+}
+
+#[test]
+fn ended_games_carry_names_only_when_created_with_them_and_live_rows_show_players() {
+    let mut core = ShardCore::new(ShardConfig::default());
+    let h = new_game(&mut core, 1, 18_000, 0);
+    let rows = core.live_rows(u64::MAX);
+    assert_eq!(
+        (
+            &*rows[0].white_name,
+            &*rows[0].black_name,
+            rows[0].white_rating,
+            rows[0].rated
+        ),
+        ("alice", "bob", 1500, true)
+    );
+    let fx = core.step(10, act(WC, h, Action::Abort));
+    let names = fx.ended[0].names.as_ref().expect("names of a created game");
+    assert_eq!((&*names[0], &*names[1]), ("alice", "bob"));
+
+    let tail = opening_tail(2, 18_000, 0);
+    let r = recovered(&core.step(20, recover_input(header_only_snapshot(2, 18_000, 0), tail)));
+    let fx = core.step(30, act(BC, r, Action::Resign));
+    assert!(
+        fx.ended.is_empty(),
+        "the recovered players are not connected yet"
+    );
+    core.step(
+        30,
+        Input::Subscribe {
+            conn: BC,
+            game_id: 2,
+            user: Some(BLACK_ID),
+            guest: false,
+        },
+    );
+    let fx = core.step(40, act(BC, r, Action::Resign));
+    assert_eq!(fx.ended.len(), 1);
+    assert!(fx.ended[0].names.is_none(), "a recovered game has no names");
+}
+
+#[test]
+fn a_cached_full_is_dropped_once_too_old_to_serve() {
+    let mut core = ShardCore::new(ShardConfig::default());
+    let h = new_game(&mut core, 1, 18_000, 0);
+    let cached = |core: &ShardCore| core.games.iter().any(|(_, e)| e.full_cache.is_some());
+    let fx = core.step(10, spec_sub(S1, h.game_id));
+    let first = full_bytes(&fx, S1);
+    assert!(cached(&core));
+    assert!(
+        fx.next_wake.is_some_and(|w| w <= 10 + FULL_CACHE_CS),
+        "the shard wakes to drop it: {:?}",
+        fx.next_wake
+    );
+    let fx = core.step(20, spec_sub(S2, h.game_id));
+    assert_eq!(full_bytes(&fx, S2).as_ptr(), first.as_ptr(), "still served");
+    core.step(10 + FULL_CACHE_CS - 1, Input::Tick);
+    assert!(cached(&core));
+    core.step(10 + FULL_CACHE_CS, Input::Tick);
+    assert!(!cached(&core), "no stale frame kept per game");
+    let fx = core.step(10 + FULL_CACHE_CS + 1, spec_sub(S3, h.game_id));
+    assert_ne!(
+        full_bytes(&fx, S3).as_ptr(),
+        first.as_ptr(),
+        "a fresh frame"
+    );
+    assert!(cached(&core));
 }

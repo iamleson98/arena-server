@@ -11,7 +11,9 @@ use axum::routing::get;
 
 use crate::admission::Admission;
 use crate::config::Config;
+use crate::public::BoardRules;
 use crate::rest::{self, ApiKey, RestDeps};
+use crate::season_task::Seasons;
 use crate::startup::Running;
 
 /// `GET /healthz` is 200 while the process runs; `GET /readyz` is 200 once the server has
@@ -25,7 +27,8 @@ pub fn router(admission: Arc<Admission>) -> Router {
 }
 
 /// Everything the admin listener serves: health, metrics, and `/api/v1` when there is an API
-/// key and a store (the in-memory journal has no REST API).
+/// key and a store (the in-memory journal has no REST API). The REST API's default read
+/// concurrency is what the archive answer and the public API leave of `store.readers`.
 pub fn app(running: &Running, config: &Config, key: Option<ApiKey>) -> Router {
     let base = router(Arc::clone(&running.server.ctx.admission))
         .merge(metrics_router(running.metrics_renderer()));
@@ -42,7 +45,13 @@ pub fn app(running: &Running, config: &Config, key: Option<ApiKey>) -> Router {
                 .store
                 .readers
                 .saturating_sub(u32::try_from(config.archive_answer.permits).unwrap_or(u32::MAX))
+                .saturating_sub(u32::try_from(config.public.read_concurrency).unwrap_or(u32::MAX))
                 .max(1),
+            seasons: running
+                .server
+                .public()
+                .map_or_else(|| Arc::new(Seasons::default()), |p| Arc::clone(p.seasons())),
+            board: BoardRules::from_config(&config.public),
         })),
         _ => base,
     }

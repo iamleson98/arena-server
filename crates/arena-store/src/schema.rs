@@ -5,7 +5,10 @@ use sqlx::{Connection, Row, SqliteConnection};
 use crate::error::StoreError;
 
 /// `(version, script)`, ascending. A released script is never edited: add a new one.
-const MIGRATIONS: &[(u32, &str)] = &[(1, include_str!("../migrations/0001_init.sql"))];
+const MIGRATIONS: &[(u32, &str)] = &[
+    (1, include_str!("../migrations/0001_init.sql")),
+    (2, include_str!("../migrations/0002_public.sql")),
+];
 
 pub const SCHEMA_VERSION: u32 = MIGRATIONS[MIGRATIONS.len() - 1].0;
 

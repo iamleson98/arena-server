@@ -6,3 +6,4 @@ pub mod game;
 pub mod glicko2;
 pub mod ids;
 pub mod pairing;
+pub mod season;

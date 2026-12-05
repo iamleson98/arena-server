@@ -99,6 +99,7 @@ pub fn ended(id: u64, white: u64, black: u64, outcome: Outcome, end_ms: u64) -> 
         clk_cs: (1..=16u32).map(|p| 17_000 - p * 10).collect(),
         moves,
         rating_hints: [1500, 1500],
+        names: None,
     }
 }
 

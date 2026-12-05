@@ -149,6 +149,8 @@ struct JournalState {
     taken: u64,
     /// When the oldest record now in `records` or `ended` was appended.
     oldest: Option<StdInstant>,
+    /// The earliest `end_ms` in `ended`.
+    oldest_end_ms: Option<u64>,
 }
 
 /// The shard's swap buffer towards the writer. The shard appends once per loop iteration; the
@@ -174,6 +176,9 @@ impl JournalBuf {
         }
         let mut state = self.lock();
         state.oldest.get_or_insert_with(StdInstant::now);
+        if let Some(end_ms) = ended.iter().map(|e| e.end_ms).min() {
+            state.oldest_end_ms = Some(state.oldest_end_ms.map_or(end_ms, |o| o.min(end_ms)));
+        }
         state.records.append(records);
         state.ended.append(ended);
         if state.records.len() >= FLUSH_RECORDS
@@ -209,6 +214,7 @@ impl JournalBuf {
         }
         let records = std::mem::take(&mut state.records);
         let ended = std::mem::take(&mut state.ended);
+        state.oldest_end_ms = None;
         state.taken += records.len() as u64;
         JournalBatch {
             records,
@@ -228,6 +234,12 @@ impl JournalBuf {
     pub fn pending_since(&self) -> (usize, Option<StdInstant>) {
         let state = self.lock();
         (state.records.len() + state.ended.len(), state.oldest)
+    }
+
+    /// The earliest `end_ms` of the ended games appended but not yet taken (their archive rows
+    /// are not written).
+    pub fn oldest_end_ms(&self) -> Option<u64> {
+        self.lock().oldest_end_ms
     }
 
     /// Records handed to the writer so far (the mark of the last [`JournalBuf::take`]).

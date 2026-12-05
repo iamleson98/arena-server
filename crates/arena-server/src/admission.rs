@@ -8,6 +8,16 @@
 //! Keys: IPv4 is limited per address and rate-limited per /24; IPv6 per /64 for both (a
 //! subscriber owns at least a /64). IPv4-mapped IPv6 addresses count as IPv4.
 //!
+//! **Guests** (`GET /watch`, D-52) are admitted like every connection, then counted once more
+//! when they ask to upgrade: at most `spectate.max_guest_sockets` in all and
+//! `spectate.guest_per_ip` per address. `validate` keeps the guest total plus the handshake budget
+//! inside `limits.max_sockets`, so guests can never fill the socket cap the players need.
+//!
+//! **Plain HTTP connections** (the viewer and `/pub/v1`, D-54, D-55) are counted the same way
+//! from their first request until they close or upgrade: at most `pub.max_http_conns`, also
+//! inside `limits.max_sockets` in `validate`, so a crowd of browsers polling the public API
+//! cannot hold the sockets the players need either.
+//!
 //! **Reconnect storm.** After a restart every client comes back at once, many of them from shared
 //! (CGNAT) addresses. For `storm_window_ms` after boot the per-network rate and burst are
 //! multiplied by `storm_multiplier`; everything else stays as it is, so the global socket cap,
@@ -23,7 +33,7 @@ use std::time::Instant;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::bucket::TokenBucket;
-use crate::config::Limits;
+use crate::config::{Limits, PubSection, SpectateSection};
 
 const SHARDS: usize = 64;
 
@@ -45,10 +55,16 @@ pub enum Refusal {
     Shed = 5,
     /// `Origin` header not in the allow list.
     Origin = 6,
+    /// `spectate.max_guest_sockets` reached.
+    GuestCap = 7,
+    /// Too many guest sockets from one address.
+    GuestPerIp = 8,
+    /// `pub.max_http_conns` reached.
+    HttpCap = 9,
 }
 
 impl Refusal {
-    pub const ALL: [Refusal; 7] = [
+    pub const ALL: [Refusal; 10] = [
         Refusal::Draining,
         Refusal::GlobalCap,
         Refusal::PerIpCap,
@@ -56,6 +72,9 @@ impl Refusal {
         Refusal::HandshakeCap,
         Refusal::Shed,
         Refusal::Origin,
+        Refusal::GuestCap,
+        Refusal::GuestPerIp,
+        Refusal::HttpCap,
     ];
 
     pub const fn index(self) -> usize {
@@ -71,6 +90,9 @@ impl Refusal {
             Refusal::HandshakeCap => "handshake_cap",
             Refusal::Shed => "shed",
             Refusal::Origin => "origin",
+            Refusal::GuestCap => "guest_cap",
+            Refusal::GuestPerIp => "guest_per_ip",
+            Refusal::HttpCap => "http_cap",
         }
     }
 }
@@ -99,6 +121,14 @@ pub struct Admission {
     /// Handshakes in flight per network.
     net_handshakes: Box<[CountShard]>,
     handshakes: Arc<Semaphore>,
+    max_guests: usize,
+    guest_per_ip: u32,
+    /// Guest sockets (upgraded or upgrading on `/watch`).
+    guests: AtomicUsize,
+    guest_counts: Box<[CountShard]>,
+    max_http: usize,
+    /// Connections serving plain HTTP requests (not upgraded).
+    http: AtomicUsize,
     draining: AtomicBool,
     shedding: AtomicBool,
     shed_games: AtomicBool,
@@ -110,12 +140,24 @@ pub struct Admission {
 pub struct Admitted {
     admission: Arc<Admission>,
     ip_key: u64,
+    /// The salted key of the connection's network for the public API's rate limits (IPv4 /24,
+    /// IPv6 /48: one site behind one prefix).
+    net: u64,
     handshake: Option<OwnedSemaphorePermit>,
     /// The network whose in-flight handshake count this connection is part of.
     net_key: Option<u64>,
+    /// Counted as a guest socket ([`Admission::admit_guest`]).
+    guest: bool,
+    /// Counted as a plain HTTP connection ([`Admission::admit_http`]).
+    http: bool,
 }
 
 impl Admitted {
+    /// The salted per-network key (never the address): the public API's rate limits use it.
+    pub fn net(&self) -> u64 {
+        self.net
+    }
+
     /// The WebSocket is up: the handshake budget is free again. Returns whether a permit was
     /// held.
     pub fn finish_handshake(&mut self) -> bool {
@@ -124,17 +166,42 @@ impl Admitted {
         }
         self.handshake.take().is_some()
     }
+
+    /// The connection upgrades or ends: it no longer counts as a plain HTTP connection.
+    pub fn end_http(&mut self) {
+        if std::mem::take(&mut self.http) {
+            self.admission.http.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
 }
 
 impl Drop for Admitted {
     fn drop(&mut self) {
         self.finish_handshake();
+        self.end_http();
+        if self.guest {
+            self.admission.release_guest(self.ip_key);
+        }
         self.admission.release(self.ip_key);
     }
 }
 
 impl Admission {
+    /// Admission with the default guest and HTTP caps (`SpectateSection::default`,
+    /// `PubSection::default`).
     pub fn new(limits: &Limits) -> Arc<Self> {
+        Self::with_guests(
+            limits,
+            &SpectateSection::default(),
+            PubSection::default().max_http_conns,
+        )
+    }
+
+    pub fn with_guests(
+        limits: &Limits,
+        spectate: &SpectateSection,
+        max_http_conns: usize,
+    ) -> Arc<Self> {
         Arc::new(Self {
             max_sockets: limits.max_sockets,
             per_ip: u32::try_from(limits.per_ip_sockets).unwrap_or(u32::MAX),
@@ -150,6 +217,12 @@ impl Admission {
             nets: (0..SHARDS).map(|_| Mutex::default()).collect(),
             net_handshakes: (0..SHARDS).map(|_| Mutex::default()).collect(),
             handshakes: Arc::new(Semaphore::new(limits.handshake_concurrency)),
+            max_guests: spectate.max_guest_sockets,
+            guest_per_ip: u32::try_from(spectate.guest_per_ip).unwrap_or(u32::MAX),
+            guests: AtomicUsize::new(0),
+            guest_counts: (0..SHARDS).map(|_| Mutex::default()).collect(),
+            max_http: max_http_conns,
+            http: AtomicUsize::new(0),
             draining: AtomicBool::new(false),
             shedding: AtomicBool::new(false),
             shed_games: AtomicBool::new(false),
@@ -179,6 +252,19 @@ impl Admission {
                 let net = self.salt.hash_one((64u8, prefix64(v6)));
                 (net, net)
             }
+        }
+    }
+
+    /// The public API's network key: the admission network for IPv4 (`net_key`), the /48 for
+    /// IPv6.
+    fn public_net(&self, ip: IpAddr, net_key: u64) -> u64 {
+        match ip {
+            IpAddr::V6(v6) if v6.to_ipv4_mapped().is_none() => {
+                let o = v6.octets();
+                self.salt
+                    .hash_one((48u8, [o[0], o[1], o[2], o[3], o[4], o[5]]))
+            }
+            _ => net_key,
         }
     }
 
@@ -240,8 +326,11 @@ impl Admission {
         let mut admitted = Admitted {
             admission: Arc::clone(self),
             ip_key,
+            net: self.public_net(ip, net_key),
             handshake: None,
             net_key: None,
+            guest: false,
+            http: false,
         };
         let permit = Arc::clone(&self.handshakes)
             .try_acquire_owned()
@@ -271,6 +360,74 @@ impl Admission {
                 counts.remove(&net_key);
             }
         }
+    }
+
+    /// Counts an admitted connection as a guest socket (`GET /watch`), unless the server is
+    /// draining or shedding, or the guest total or the address's guest share is reached. The
+    /// count is undone when `admitted` drops. Asking twice is a no-op.
+    pub fn admit_guest(&self, admitted: &mut Admitted) -> Result<(), Refusal> {
+        if admitted.guest {
+            return Ok(());
+        }
+        if self.is_draining() {
+            return Err(Refusal::Draining);
+        }
+        if self.is_shedding() {
+            return Err(Refusal::Shed);
+        }
+        if self.guests.fetch_add(1, Ordering::Relaxed) >= self.max_guests {
+            self.guests.fetch_sub(1, Ordering::Relaxed);
+            return Err(Refusal::GuestCap);
+        }
+        let mut counts = lock(&self.guest_counts[Self::shard_of(admitted.ip_key)]);
+        let n = counts.entry(admitted.ip_key).or_insert(0);
+        if *n >= self.guest_per_ip {
+            if *n == 0 {
+                counts.remove(&admitted.ip_key);
+            }
+            drop(counts);
+            self.guests.fetch_sub(1, Ordering::Relaxed);
+            return Err(Refusal::GuestPerIp);
+        }
+        *n += 1;
+        admitted.guest = true;
+        Ok(())
+    }
+
+    fn release_guest(&self, ip_key: u64) {
+        self.guests.fetch_sub(1, Ordering::Relaxed);
+        let mut counts = lock(&self.guest_counts[Self::shard_of(ip_key)]);
+        if let Some(n) = counts.get_mut(&ip_key) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                counts.remove(&ip_key);
+            }
+        }
+    }
+
+    /// Counts an admitted connection as a plain HTTP connection (its first request on a path
+    /// that is not an upgrade), unless `pub.max_http_conns` is reached. The count is undone by
+    /// [`Admitted::end_http`] or when `admitted` drops. Asking twice is a no-op.
+    pub fn admit_http(&self, admitted: &mut Admitted) -> Result<(), Refusal> {
+        if admitted.http {
+            return Ok(());
+        }
+        if self.http.fetch_add(1, Ordering::Relaxed) >= self.max_http {
+            self.http.fetch_sub(1, Ordering::Relaxed);
+            return Err(Refusal::HttpCap);
+        }
+        admitted.http = true;
+        Ok(())
+    }
+
+    /// Plain HTTP connections counted right now.
+    pub fn http_conns(&self) -> usize {
+        self.http.load(Ordering::Relaxed)
+    }
+
+    /// Guest sockets counted right now.
+    pub fn guests(&self) -> usize {
+        self.guests.load(Ordering::Relaxed)
     }
 
     fn release(&self, ip_key: u64) {
@@ -605,5 +762,171 @@ mod tests {
         let (ip_key, net_key) = a.keys(ip);
         assert_ne!(ip_key, net_key);
         assert_eq!(a.keys(v4(10, 1, 2, 4)).1, net_key, "same /24");
+        assert_eq!(a.admit(ip).unwrap().net(), net_key);
+        let v6 = |s: &str| IpAddr::V6(s.parse().unwrap());
+        let site = a.admit(v6("2001:db8:1:2::1")).unwrap().net();
+        assert_eq!(
+            a.admit(v6("2001:db8:1:ffff::9")).unwrap().net(),
+            site,
+            "the public API groups IPv6 by /48"
+        );
+        assert_ne!(a.admit(v6("2001:db8:2:2::1")).unwrap().net(), site);
+        assert_ne!(
+            a.keys(v6("2001:db8:1:2::1")).1,
+            a.keys(v6("2001:db8:1:3::1")).1,
+            "admission keeps the /64"
+        );
+        assert_eq!(
+            a.admit(v6("::ffff:10.1.2.9")).unwrap().net(),
+            net_key,
+            "IPv4-mapped counts as IPv4"
+        );
+    }
+
+    const HTTP: usize = 2_000;
+
+    fn guests(max: usize, per_ip: usize) -> SpectateSection {
+        SpectateSection {
+            max_guest_sockets: max,
+            guest_per_ip: per_ip,
+            ..SpectateSection::default()
+        }
+    }
+
+    /// Admits a connection and counts it as a guest whose upgrade is done.
+    fn guest(a: &Arc<Admission>, ip: IpAddr) -> Result<Admitted, Refusal> {
+        let mut admitted = a.admit(ip)?;
+        a.admit_guest(&mut admitted)?;
+        admitted.finish_handshake();
+        Ok(admitted)
+    }
+
+    #[test]
+    fn guests_have_a_total_and_a_per_address_cap_and_release_on_drop() {
+        let lim = Limits {
+            per_ip_sockets: 100,
+            ..limits()
+        };
+        let a = Admission::with_guests(&lim, &guests(40, 32), HTTP);
+        let ip = v4(10, 0, 0, 1);
+        let mut held: Vec<_> = (0..32).map(|_| guest(&a, ip).unwrap()).collect();
+        let mut third = a.admit(ip).unwrap();
+        assert_eq!(
+            a.admit_guest(&mut third),
+            Err(Refusal::GuestPerIp),
+            "the 33rd"
+        );
+        assert_eq!(a.guests(), 32, "a refusal rolls its count back");
+        assert_eq!(
+            a.open(),
+            33,
+            "the connection itself stays admitted until dropped"
+        );
+        drop(third);
+        for n in 0..8 {
+            held.push(guest(&a, v4(10, 0, 1, n)).unwrap());
+        }
+        assert_eq!(
+            guest(&a, v4(10, 0, 2, 1)).err(),
+            Some(Refusal::GuestCap),
+            "the total cap"
+        );
+        assert_eq!(a.guests(), 40);
+        held.truncate(31);
+        assert!(guest(&a, ip).is_ok(), "a slot of the address came free");
+        drop(held);
+        assert_eq!(a.guests(), 0);
+        assert_eq!(a.open(), 0);
+        assert!(a.guest_counts.iter().all(|s| lock(s).is_empty()));
+    }
+
+    #[test]
+    fn guests_are_refused_while_draining_or_shedding_and_asking_twice_is_free() {
+        let a = Admission::with_guests(&limits(), &guests(10, 2), HTTP);
+        let mut once = a.admit(v4(10, 0, 0, 1)).unwrap();
+        a.admit_guest(&mut once).unwrap();
+        a.admit_guest(&mut once).unwrap();
+        assert_eq!(a.guests(), 1);
+        a.set_shedding(true);
+        let mut shed = a.admit(v4(10, 0, 0, 2)).unwrap();
+        assert_eq!(a.admit_guest(&mut shed), Err(Refusal::Shed));
+        a.set_shedding(false);
+        a.set_draining(true);
+        assert_eq!(a.admit_guest(&mut shed), Err(Refusal::Draining));
+        assert_eq!(a.guests(), 1);
+        let none = Admission::with_guests(&limits(), &guests(0, 2), HTTP);
+        let mut c = none.admit(v4(10, 0, 0, 3)).unwrap();
+        assert_eq!(
+            none.admit_guest(&mut c),
+            Err(Refusal::GuestCap),
+            "0 turns guests away"
+        );
+    }
+
+    /// Admits a connection whose first plain HTTP request was read.
+    fn http(a: &Arc<Admission>, ip: IpAddr) -> Result<Admitted, Refusal> {
+        let mut admitted = a.admit(ip)?;
+        admitted.finish_handshake();
+        a.admit_http(&mut admitted)?;
+        Ok(admitted)
+    }
+
+    #[test]
+    fn http_connections_have_their_own_cap_and_release_on_upgrade_or_drop() {
+        let lim = Limits {
+            per_ip_sockets: 100,
+            ..limits()
+        };
+        let a = Admission::with_guests(&lim, &guests(10, 10), 3);
+        let ip = v4(10, 0, 0, 1);
+        let mut held: Vec<_> = (0..3).map(|_| http(&a, ip).unwrap()).collect();
+        a.admit_http(&mut held[0]).unwrap();
+        assert_eq!(a.http_conns(), 3, "asking twice is free");
+        assert_eq!(http(&a, ip).err(), Some(Refusal::HttpCap));
+        assert_eq!(a.http_conns(), 3, "a refusal rolls its count back");
+        assert_eq!(a.open(), 3, "the refused connection was dropped");
+        // An upgrade (a guest here) no longer counts as HTTP: a slot comes free.
+        a.admit_guest(&mut held[0]).unwrap();
+        held[0].end_http();
+        held[0].end_http();
+        assert_eq!((a.http_conns(), a.guests()), (2, 1));
+        held.push(http(&a, ip).unwrap());
+        drop(held);
+        assert_eq!((a.http_conns(), a.guests(), a.open()), (0, 0, 0));
+    }
+
+    #[test]
+    fn guests_and_http_at_their_caps_never_take_the_players_sockets() {
+        // As `Config::validate` requires: guests, HTTP and the handshake budget fit in the cap.
+        let lim = Limits {
+            max_sockets: 70,
+            per_ip_sockets: 1_000,
+            handshake_concurrency: 20,
+            handshakes_per_net: 1_000,
+            ..limits()
+        };
+        let a = Admission::with_guests(&lim, &guests(40, 1_000), 10);
+        // Crowds of guests and of browsers far larger than the caps: the refused ones are
+        // dropped at once.
+        let mut crowd = Vec::new();
+        for n in 0..200u8 {
+            if let Ok(g) = guest(&a, v4(10, 1, 0, n)) {
+                crowd.push(g);
+            }
+            if let Ok(h) = http(&a, v4(10, 3, 0, n)) {
+                crowd.push(h);
+            }
+        }
+        assert_eq!(crowd.len(), 50);
+        // Every other slot of the socket cap still admits players, handshake budget included.
+        let players: Vec<_> = (0..20u8)
+            .map(|n| {
+                let mut p = a.admit(v4(10, 2, 0, n)).unwrap();
+                p.finish_handshake();
+                p
+            })
+            .collect();
+        assert_eq!(players.len(), 20);
+        assert_eq!(a.open(), lim.max_sockets);
     }
 }

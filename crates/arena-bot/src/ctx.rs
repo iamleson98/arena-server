@@ -103,6 +103,7 @@ pub struct Stats {
     pub games_gone: AtomicU64,
     pub frames_in: AtomicU64,
     pub parse_errors: AtomicU64,
+    pub rating_frames: AtomicU64,
     pub mirror_errors: AtomicU64,
     pub storm_reconnected: AtomicU64,
     pub kill_reconnected: AtomicU64,
@@ -124,7 +125,7 @@ pub struct Stats {
     pub kill_ms: Hist,
 }
 
-fn bump(map: &Mutex<BTreeMap<String, u64>>, key: &str) {
+pub(crate) fn bump(map: &Mutex<BTreeMap<String, u64>>, key: &str) {
     *map.lock()
         .unwrap_or_else(PoisonError::into_inner)
         .entry(key.to_owned())

@@ -1,11 +1,12 @@
 //! The read side: a pool of `query_only` connections. Every query is a constant with bound
 //! parameters.
 
-use std::{path::PathBuf, time::Duration};
+use std::{collections::HashMap, path::PathBuf, time::Duration};
 
 use arena_core::{
     codec::{CreateRec, Outcome, Status, decode_archive},
     glicko2::{Rating, RatingChange},
+    season::SeasonRow,
 };
 use sqlx::{Row, SqlitePool, sqlite::SqlitePoolOptions, sqlite::SqliteRow};
 
@@ -60,6 +61,40 @@ const SELECT_FEED: &str = concat!(
     " FROM game g WHERE g.feed_seq > ? ORDER BY g.feed_seq LIMIT ?"
 );
 
+/// Largest page [`Reader::season_rows`] returns.
+pub const MAX_SEASON_PAGE: u32 = 5000;
+
+/// Default for [`LeaderboardQuery::scan_cap`].
+pub const LEADERBOARD_SCAN: u32 = 5000;
+
+/// Most users one [`Reader::names`] query binds; longer lists are split.
+const NAMES_CHUNK: usize = 500;
+
+/// The best `?2` ratings of perf `?1` in index order (`rating_by_perf`), then filtered, so the
+/// cost is bounded by the scan cap whatever the filters drop.
+/// The rating columns come first, in [`rating_from_row`] order.
+const SELECT_LEADERBOARD: &str = "SELECT r.mu_display, r.rd, r.sigma, r.nb, r.last_ms, r.user_id, \
+    p.name FROM (SELECT user_id, mu_display, rd, sigma, nb, last_ms FROM rating \
+    WHERE perf = ?1 ORDER BY mu_display DESC LIMIT ?2) r \
+    LEFT JOIN player p ON p.user_id = r.user_id \
+    WHERE r.nb >= ?3 AND r.rd <= ?4 AND r.last_ms >= ?5 \
+    ORDER BY r.mu_display DESC, r.user_id LIMIT ?6";
+
+const SELECT_SEASON_ROWS: &str = "SELECT feed_seq, id, white, black, perf, rated, flags, plies, \
+    start_ms, end_ms, outcome FROM game WHERE feed_seq > ? ORDER BY feed_seq LIMIT ?";
+
+/// The cursor before the first game that ended at or after `?`; with no such game, the newest
+/// feed sequence (every later game is archived after it). `INDEXED BY`: without it the planner
+/// walks the `feed_seq` index from the oldest game, which reads every game before the season.
+/// `game_by_end` covers `(end_ms, feed_seq)`: the search never reads a game row.
+const SELECT_SEASON_CURSOR: &str = "SELECT COALESCE(\
+    (SELECT MIN(feed_seq) - 1 FROM game INDEXED BY game_by_end WHERE end_ms >= ?), \
+    (SELECT value FROM meta WHERE key = 'feed_seq'))";
+
+/// `?` is a JSON array of user ids: one constant statement for any list length.
+const SELECT_NAMES: &str =
+    "SELECT user_id, name FROM player WHERE user_id IN (SELECT value FROM json_each(?))";
+
 /// Position in a user's game list: the last item of the previous page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GameCursor {
@@ -100,6 +135,34 @@ pub struct GameEnd {
     /// centiseconds. Time spent after that move is not archived.
     pub white_cs: u32,
     pub black_cs: u32,
+}
+
+/// Filters of [`Reader::leaderboard`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LeaderboardQuery {
+    pub perf: u8,
+    /// Fewest rated games (`nb`).
+    pub min_games: u32,
+    /// Highest stored RD (as of the user's last rated game, not inflated since).
+    pub max_rd: f64,
+    /// Last rated game at or after this UTC ms.
+    pub active_since_ms: u64,
+    /// Most rows returned, capped at [`MAX_PAGE`].
+    pub limit: u32,
+    /// How many of the best ratings of the perf are read before filtering
+    /// ([`LEADERBOARD_SCAN`] by default): a user ranked below it is never listed.
+    pub scan_cap: u32,
+}
+
+/// One row of [`Reader::leaderboard`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct LeaderRow {
+    /// 1 for the best listed user; consecutive.
+    pub rank: u32,
+    pub user: u64,
+    /// Last known display name; `None` when no named game of the user was archived.
+    pub name: Option<String>,
+    pub rating: Rating,
 }
 
 /// An archived game with its decoded moves and clocks.
@@ -160,6 +223,25 @@ fn summary(row: &SqliteRow) -> Result<GameSummary, StoreError> {
         plies: small(row.try_get(13)?, "plies")?,
         rating,
         feed_seq: get(21, "feed seq")?,
+    })
+}
+
+fn season_row(row: &SqliteRow) -> Result<SeasonRow, StoreError> {
+    let get = |i: usize, what: &'static str| -> Result<u64, StoreError> {
+        from_i64(row.try_get(i)?, what)
+    };
+    Ok(SeasonRow {
+        feed_seq: get(0, "feed seq")?,
+        game_id: get(1, "game id")?,
+        white: get(2, "white")?,
+        black: get(3, "black")?,
+        perf: small(row.try_get(4)?, "perf")?,
+        rated: row.try_get(5)?,
+        flags: small(row.try_get(6)?, "flags")?,
+        plies: small(row.try_get(7)?, "plies")?,
+        start_ms: get(8, "start_ms")?,
+        end_ms: get(9, "end_ms")?,
+        outcome: outcome_from_i64(row.try_get(10)?)?,
     })
 }
 
@@ -318,6 +400,84 @@ impl Reader {
             .transpose()
     }
 
+    /// The best ratings of a perf that pass the filters, best first (rating desc, then user id),
+    /// with each user's last known name. Reads at most `scan_cap` rating rows.
+    pub async fn leaderboard(&self, q: &LeaderboardQuery) -> Result<Vec<LeaderRow>, StoreError> {
+        let rows = sqlx::query(SELECT_LEADERBOARD)
+            .bind(i64::from(q.perf))
+            .bind(i64::from(q.scan_cap))
+            .bind(i64::from(q.min_games))
+            .bind(q.max_rd)
+            .bind(to_i64(q.active_since_ms, "active since")?)
+            .bind(i64::from(q.limit.min(MAX_PAGE)))
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter()
+            .zip(1u32..)
+            .map(|(row, rank)| {
+                Ok(LeaderRow {
+                    rank,
+                    user: from_i64(row.try_get(5)?, "user id")?,
+                    name: row.try_get(6)?,
+                    rating: rating_from_row(row)?,
+                })
+            })
+            .collect()
+    }
+
+    /// What the season fold reads of every game archived after `after_seq`, in commit order, at
+    /// most `limit` (capped at [`MAX_SEASON_PAGE`]). Continue with the last
+    /// [`SeasonRow::feed_seq`]; a short page means the fold caught up.
+    pub async fn season_rows(
+        &self,
+        after_seq: u64,
+        limit: u32,
+    ) -> Result<Vec<SeasonRow>, StoreError> {
+        sqlx::query(SELECT_SEASON_ROWS)
+            .bind(to_i64(after_seq, "feed seq")?)
+            .bind(i64::from(limit.min(MAX_SEASON_PAGE)))
+            .fetch_all(&self.pool)
+            .await?
+            .iter()
+            .map(season_row)
+            .collect()
+    }
+
+    /// Where a season replay starts reading ([`Reader::season_rows`]'s `after_seq`): just
+    /// before the first archived game that ended at or after `start_ms`. A counted game started
+    /// at or after the season start, so it also ended after it and is never skipped. With no
+    /// such game yet, the newest feed sequence.
+    pub async fn season_cursor(&self, start_ms: u64) -> Result<u64, StoreError> {
+        let seq: i64 = sqlx::query_scalar(SELECT_SEASON_CURSOR)
+            .bind(to_i64(start_ms, "season start")?)
+            .fetch_one(&self.pool)
+            .await?;
+        from_i64(seq, "feed seq")
+    }
+
+    /// The stored display names of `users`; a user without one is absent from the map.
+    pub async fn names(&self, users: &[u64]) -> Result<HashMap<u64, String>, StoreError> {
+        let mut out = HashMap::with_capacity(users.len());
+        for chunk in users.chunks(NAMES_CHUNK) {
+            let mut ids = String::from("[");
+            for (i, user) in chunk.iter().enumerate() {
+                if i > 0 {
+                    ids.push(',');
+                }
+                ids.push_str(&to_i64(*user, "user id")?.to_string());
+            }
+            ids.push(']');
+            let rows = sqlx::query(SELECT_NAMES)
+                .bind(ids)
+                .fetch_all(&self.pool)
+                .await?;
+            for row in &rows {
+                out.insert(from_i64(row.try_get(0)?, "user id")?, row.try_get(1)?);
+            }
+        }
+        Ok(out)
+    }
+
     /// The game as PGN, with `[%clk]` comments.
     pub async fn pgn(&self, id: u64) -> Result<Option<String>, StoreError> {
         self.game(id)
@@ -329,5 +489,46 @@ impl Reader {
     /// Rebuilds the live games from the journal (see [`Recovery`]).
     pub async fn recover(&self) -> Result<Recovery, StoreError> {
         recovery::recover(&self.pool).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Store, StoreConfig};
+
+    /// The `detail` lines of `EXPLAIN QUERY PLAN` for `sql`.
+    async fn plan(pool: &SqlitePool, sql: &str) -> Vec<String> {
+        sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
+            .bind(0_i64)
+            .bind(1_i64)
+            .fetch_all(pool)
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.get::<String, _>("detail"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_season_reads_are_index_searches_and_the_cursor_never_reads_a_game_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&StoreConfig::new(dir.path().join("arena.db")))
+            .await
+            .unwrap();
+        let cursor = plan(&store.reader.pool, SELECT_SEASON_CURSOR).await;
+        assert!(
+            cursor
+                .iter()
+                .any(|d| d == "SEARCH game USING COVERING INDEX game_by_end (end_ms>?)"),
+            "{cursor:?}"
+        );
+        let rows = plan(&store.reader.pool, SELECT_SEASON_ROWS).await;
+        assert!(
+            rows.iter()
+                .any(|d| d.starts_with("SEARCH game USING INDEX") && d.ends_with("(feed_seq>?)")),
+            "{rows:?}"
+        );
+        assert!(!rows.iter().any(|d| d.contains("TEMP B-TREE")), "{rows:?}");
     }
 }

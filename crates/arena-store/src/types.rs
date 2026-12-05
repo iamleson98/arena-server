@@ -1,5 +1,7 @@
 //! Plain types shared by the writer, recovery and the read side.
 
+use std::sync::Arc;
+
 use arena_core::{
     codec::{CodecError, CreateRec, Outcome, Status},
     glicko2::RatingChange,
@@ -28,6 +30,43 @@ pub struct EndedGame {
     /// Rating hints given at creation, `[white, black]`; they seed users without a rating row.
     /// A value `<= 0` means "no hint" (1500).
     pub rating_hints: [i16; 2],
+    /// Display names, `[white, black]`, as the players' tickets carried them; the archive
+    /// transaction upserts them into `player`. `None` for a game rebuilt from the journal
+    /// (recovery knows no names), which never overwrites a stored name.
+    pub names: Option<[Arc<str>; 2]>,
+}
+
+/// One side of an applied rating update, as pushed to the players.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RatedSide {
+    /// Display rating before the game (after inactivity inflation of the RD).
+    pub before: i16,
+    /// Display rating after the game.
+    pub after: i16,
+    /// Display RD after the game.
+    pub rd: u16,
+    /// `after - before` as stored in the archive row.
+    pub delta: i16,
+}
+
+/// The rating result of one archived rated game.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RatedResult {
+    /// Both rating rows were updated; `[white, black]`.
+    Applied([RatedSide; 2]),
+    /// The update was refused (`RatingError` or self play); both rating rows are unchanged.
+    Failed,
+}
+
+/// A rated game archived by a commit, for the rating push (D-57). Casual games and games
+/// without a result are not listed; neither are replayed ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RatedGame {
+    pub game_id: u64,
+    pub perf: u8,
+    /// `[white, black]`.
+    pub users: [u64; 2],
+    pub result: RatedResult,
 }
 
 /// Why one item of a batch can never be stored. Retrying it cannot help.
@@ -65,6 +104,9 @@ pub struct CommitInfo {
     /// Archived games whose rating update failed (`RatingError` or self play): both rating
     /// rows were left unchanged.
     pub rating_failures: usize,
+    /// Every rated game archived by this commit, in batch order (applied and failed alike).
+    /// Valid only once the commit returned: a rolled-back attempt reports nothing.
+    pub ratings: Vec<RatedGame>,
     /// SQLITE_BUSY retries before the commit succeeded.
     pub retries: u32,
     /// Items set aside because they can never be stored (not part of `records`/`archived`).

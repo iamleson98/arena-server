@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use arena_core::codec::{FLAG_CHALLENGE, FLAG_REMATCH};
+use arena_core::ids::GameId;
 use arena_server::admin;
 use arena_server::auth::{Auth, Keyring, ResumeKeys, TicketSigner, TicketSpec};
 use arena_server::config::Config;
@@ -15,6 +17,7 @@ use arena_server::registry::NoticeHandler;
 use arena_server::rest::ApiKey;
 use arena_server::startup::{Running, StartParams, recover_and_start};
 use arena_server::tls::{TlsState, server_config};
+use arena_store::ArchivedGame;
 use futures_util::{SinkExt, StreamExt};
 use rustls::RootCertStore;
 use rustls::crypto::aws_lc_rs;
@@ -631,6 +634,12 @@ async fn a_friend_challenge_link_starts_a_game_once() {
     assert_eq!(eve.recv_until("err").await["d"]["c"], "bad-time-control");
     eve.seek(300, 0, false).await;
     eve.recv_until("seek-ok").await;
+
+    // The archive keeps the game's origin: a challenge, which the season ladder excludes.
+    alice.send(json!({"t": "abort", "d": {"g": gid}})).await;
+    assert_eq!(alice.recv_until("end").await["d"]["st"], "aborted");
+    let game = archived(running, gid).await;
+    assert_eq!(game.summary.header.flags, FLAG_CHALLENGE);
     drop((alice, bob, eve));
     up.running.shutdown().await;
 }
@@ -891,4 +900,42 @@ async fn a_rematch_swaps_the_colours_once_both_players_agree() {
         .send(json!({"t": "rematch-accept", "d": {"g": gid}}))
         .await;
     assert_eq!(black.recv_until("err").await["d"]["c"], "no-rematch");
+
+    // The archive marks the rematch, not the pool game, and keeps the ticket names.
+    let rematch = start_white["d"]["g"].as_str().unwrap();
+    white.send(json!({"t": "abort", "d": {"g": rematch}})).await;
+    assert_eq!(white.recv_until("end").await["d"]["st"], "aborted");
+    assert_eq!(
+        archived(running, rematch).await.summary.header.flags,
+        FLAG_REMATCH
+    );
+    assert_eq!(archived(running, &gid).await.summary.header.flags, 0);
+    let names = running
+        .reader
+        .as_ref()
+        .unwrap()
+        .names(&[1001, 1002])
+        .await
+        .unwrap();
+    assert_eq!(
+        (names[&1001].as_str(), names[&1002].as_str()),
+        ("alice", "bob")
+    );
+}
+
+/// The archived game `gid`, once its commit lands.
+async fn archived(running: &Running, gid: &str) -> ArchivedGame {
+    let reader = running.reader.as_ref().unwrap();
+    let id = GameId::parse(gid).unwrap().get();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(game) = reader.game(id).await.unwrap() {
+            return game;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{gid} never archived"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }

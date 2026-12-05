@@ -175,6 +175,7 @@ impl Running {
         let store = self.store_metrics.clone();
         let lobby = Arc::clone(&self.lobby_stats);
         let archive = self.archive.clone();
+        let public = self.server.public().map(|p| Arc::clone(p.metrics()));
         Arc::new(move || {
             expose::render(
                 &ctx,
@@ -182,6 +183,7 @@ impl Running {
                 store.as_deref(),
                 Some(&lobby),
                 archive.as_deref(),
+                public.as_deref(),
             )
         })
     }
@@ -333,7 +335,7 @@ pub fn start_memory(config: &Config, params: StartParams) -> Result<Running, Sta
     let double = CommitDouble::spawn(server.journals(), Duration::from_millis(5));
     let id_gen = Arc::new(Mutex::new(GameIdGen::new(config.store.game_id_key)));
     let lobby = parts.spawn(config, &server, &id_gen, None, &supervisor);
-    server.serve(params.listener)?;
+    server.serve(params.listener, None)?;
     Ok(Running {
         server,
         id_gen,
@@ -432,6 +434,8 @@ pub async fn recover_and_start(
             metrics: Arc::clone(&metrics),
             flush_wake: Arc::clone(&server.flush_wake),
             supervisor: supervisor.clone(),
+            registry: Arc::clone(&server.ctx.registry),
+            backlog: Arc::clone(&server.backlog),
         },
     );
     wait_durable(&server).await?;
@@ -489,7 +493,7 @@ pub async fn recover_and_start(
         Some(Arc::clone(&reader)),
         &supervisor,
     );
-    server.serve(params.listener)?;
+    server.serve(params.listener, Some(Arc::clone(&reader)))?;
     server.ctx.admission.set_unready(false);
     tracing::info!(
         recovered,

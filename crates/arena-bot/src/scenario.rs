@@ -1,5 +1,5 @@
 //! The scenarios: S1 idle sockets, S2 games, S4 crash and restart, S6 slow readers, S7 reconnect
-//! storm. Every scenario ends in the verifier; the report says what was measured and what
+//! storm, S8 audience (guests and the public API beside the players). Every scenario ends in the verifier; the report says what was measured and what
 //! failed.
 
 use std::collections::BTreeMap;
@@ -18,21 +18,25 @@ use tokio::time::{sleep, timeout};
 use crate::archive::{Archived, Metrics};
 use crate::ctx::{Ctx, PlayCfg};
 use crate::harness::Server;
+use crate::hist::Hist;
 use crate::ledger::{CloseLog, GameRec, Kill};
-use crate::net::Target;
+use crate::net::{OpenError, Target, https_get, open_at};
 use crate::player::Player;
 use crate::probe::ClientProbe;
 use crate::report::*;
 use crate::rest::Api;
 use crate::stats::ServerProbe;
 use crate::verify::{Opts, ServerFacts, Verifier, VerifyReport};
-use crate::watcher::{self, Mode};
+use crate::watcher::{self, Audience, GuestRole, Mode, guest_hello};
 
 const PLAYER_BASE: u64 = 1_000;
 const IDLE_BASE: u64 = 10_000_000;
 const WATCH_BASE: u64 = 20_000_000;
 const SLOW_BASE: u64 = 30_000_000;
 const PROBE_BASE: u64 = 40_000_000;
+const GUEST_BASE: u64 = 50_000_000;
+/// The leaderboard refresh reads the store once per perf.
+const PERFS: u64 = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scenario {
@@ -41,6 +45,7 @@ pub enum Scenario {
     Crash,
     Slow,
     Storm,
+    Audience,
 }
 
 impl Scenario {
@@ -51,6 +56,7 @@ impl Scenario {
             Scenario::Crash => "crash",
             Scenario::Slow => "slow",
             Scenario::Storm => "storm",
+            Scenario::Audience => "audience",
         }
     }
 }
@@ -102,6 +108,31 @@ pub struct RunCfg {
     pub defer_verify: bool,
     /// The server of an attached run.
     pub attach: Option<AttachInfo>,
+    /// `audience`: the guests, the probes and the pass limits.
+    pub audience: Option<AudienceCfg>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AudienceCfg {
+    /// Guests on the one hot game; they all join within `storm_window`.
+    pub hot_guests: usize,
+    /// Guests spread over the other live rated games.
+    pub spread_guests: usize,
+    pub storm_window: Duration,
+    /// The server's `spectate.max_guest_sockets`; the cap probe tries `cap_extra` beyond it.
+    pub guest_cap: usize,
+    pub cap_extra: usize,
+    /// The `/pub` probe: requests per second and for how long.
+    pub pub_rate_per_s: u32,
+    pub pub_seconds: u64,
+    /// The server's `pub.rate_per_s` (per network) and `pub.lb_refresh_s`.
+    pub net_rate_per_s: u32,
+    pub lb_refresh_s: u64,
+    /// The bot started the server on this host with raised per-address limits.
+    pub loopback: bool,
+    pub max_hot_fanout_p99_ms: f64,
+    pub max_fanout_p99_ms: f64,
+    pub max_storm_p99_ms: f64,
 }
 
 fn log(t0: Instant, message: &str) {
@@ -407,6 +438,7 @@ struct Extras {
     crash: Option<CrashStats>,
     slow: Option<SlowStats>,
     storm: Option<StormStats>,
+    audience: Option<AudienceStats>,
     failures: Vec<String>,
 }
 
@@ -483,6 +515,7 @@ pub async fn run(
     let ramp_started = Instant::now();
     let extras = match cfg.scenario {
         Scenario::Idle => run_idle(&cfg, &ctx, &api, &probe, t0, ramp_started).await,
+        Scenario::Audience => run_audience(&cfg, &ctx, &api, t0).await?,
         _ => run_games(&cfg, &ctx, &mut server, &pid, t0).await?,
     };
     let mut extras = extras;
@@ -608,6 +641,7 @@ pub async fn run(
             server_errs: stats.errs.lock().map(|m| m.clone()).unwrap_or_default(),
             parse_errors: stats.parse_errors.load(Relaxed),
             mirror_errors: stats.mirror_errors.load(Relaxed),
+            rating_frames: stats.rating_frames.load(Relaxed),
         },
         server: server_stats,
         idle: extras.idle,
@@ -617,6 +651,7 @@ pub async fn run(
         }),
         slow: extras.slow,
         storm: extras.storm,
+        audience: extras.audience,
         ok: (cfg.defer_verify || verify.ok) && extras.failures.is_empty(),
         failures: extras.failures,
         verify_deferred: cfg.defer_verify,
@@ -688,8 +723,42 @@ async fn run_idle(
         crash: None,
         slow: None,
         storm: None,
+        audience: None,
         failures,
     }
+}
+
+/// Stops the seeking, lets the running games finish within `cfg.drain`, then resigns what is
+/// left; ends with the hard stop set.
+async fn drain_players(
+    cfg: &RunCfg,
+    ctx: &Ctx,
+    players: &mut JoinSet<()>,
+    failures: &mut Vec<String>,
+    t0: Instant,
+) {
+    log(t0, "no new games; letting the running ones finish");
+    ctx.stop_seeking.store(true, Relaxed);
+    let finished = timeout(cfg.drain, async {
+        while players.join_next().await.is_some() {}
+    })
+    .await;
+    if finished.is_err() {
+        log(t0, "drain time is over: resigning what is left");
+        ctx.hard_stop.store(true, Relaxed);
+        let more = timeout(Duration::from_secs(60), async {
+            while players.join_next().await.is_some() {}
+        })
+        .await;
+        if more.is_err() {
+            failures.push(format!(
+                "{} players did not finish after the hard stop",
+                players.len()
+            ));
+            players.abort_all();
+        }
+    }
+    ctx.hard_stop.store(true, Relaxed);
 }
 
 async fn run_games(
@@ -855,28 +924,7 @@ async fn run_games(
         _ => sleep(cfg.duration).await,
     }
 
-    log(t0, "no new games; letting the running ones finish");
-    ctx.stop_seeking.store(true, Relaxed);
-    let finished = timeout(cfg.drain, async {
-        while players.join_next().await.is_some() {}
-    })
-    .await;
-    if finished.is_err() {
-        log(t0, "drain time is over: resigning what is left");
-        ctx.hard_stop.store(true, Relaxed);
-        let more = timeout(Duration::from_secs(60), async {
-            while players.join_next().await.is_some() {}
-        })
-        .await;
-        if more.is_err() {
-            failures.push(format!(
-                "{} players did not finish after the hard stop",
-                players.len()
-            ));
-            players.abort_all();
-        }
-    }
-    ctx.hard_stop.store(true, Relaxed);
+    drain_players(cfg, ctx, &mut players, &mut failures, t0).await;
     let _ = timeout(Duration::from_secs(30), async {
         while extras_set.join_next().await.is_some() {}
     })
@@ -921,6 +969,422 @@ async fn run_games(
         crash,
         slow: slow_stats,
         storm,
+        audience: None,
         failures,
     })
+}
+
+// ---- S8 audience --------------------------------------------------------------------------
+
+#[derive(serde::Deserialize)]
+struct LiveList {
+    games: Vec<LiveGame>,
+}
+
+#[derive(serde::Deserialize)]
+struct LiveGame {
+    id: String,
+    ply: u32,
+}
+
+/// Picks the hot game and the spread list from `/pub/v1/live` once a second, as a viewer
+/// would. The hot game changes when it ends (a guest saw its `end`) or has been missing from
+/// the list for 10 polls; the newest game that is under way (two plies) takes its place.
+async fn control_loop(target: Target, aud: Arc<Audience>, stop: Arc<AtomicBool>) -> u64 {
+    let mut hot_games = 0u64;
+    let mut missing = 0u32;
+    while !stop.load(Relaxed) {
+        if let Ok((200, body)) = https_get(&target, "/pub/v1/live").await
+            && let Ok(live) = serde_json::from_str::<LiveList>(&body)
+        {
+            let open: Vec<&LiveGame> = live
+                .games
+                .iter()
+                .filter(|g| !aud.has_ended(&g.id))
+                .collect();
+            let mut hot = aud
+                .hot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let listed = hot
+                .as_ref()
+                .is_some_and(|h| open.iter().any(|g| g.id == *h));
+            missing = if listed { 0 } else { missing + 1 };
+            let replace = match hot.as_ref() {
+                None => true,
+                Some(h) => aud.has_ended(h) || missing >= 10,
+            };
+            if replace && let Some(next) = open.iter().filter(|g| g.ply >= 2).min_by_key(|g| g.ply)
+            {
+                *hot = Some(next.id.clone());
+                hot_games += 1;
+                missing = 0;
+            }
+            let spread: Vec<String> = open
+                .iter()
+                .filter(|g| hot.as_ref() != Some(&g.id))
+                .map(|g| g.id.clone())
+                .collect();
+            drop(hot);
+            *aud.spread
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = spread;
+        }
+        sleep(Duration::from_secs(1)).await;
+    }
+    hot_games
+}
+
+enum Probed {
+    Accepted(Box<crate::net::Ws>),
+    Refused,
+    Failed,
+}
+
+/// Opens guest sockets until `cap_extra` beyond the cap; exactly `cap_extra` must be refused.
+async fn cap_probe(ctx: &Ctx, api: &Api, aud: &Audience, a: &AudienceCfg) -> CapProbe {
+    let open_before = api
+        .metrics()
+        .await
+        .ok()
+        .and_then(|m| m.get("arena_conn_guest_sockets"))
+        .map_or_else(|| aud.stats.open.load(Relaxed).max(0) as u64, |v| v as u64);
+    let tried = (a.guest_cap as u64).saturating_sub(open_before) + a.cap_extra as u64;
+    let results: Vec<Probed> = stream::iter(0..tried)
+        .map(|_| async {
+            match open_at(&ctx.target, "/watch", None).await {
+                Ok(mut ws) => match guest_hello(&mut ws).await {
+                    Ok(_) => Probed::Accepted(Box::new(ws)),
+                    Err(Some(4503)) => Probed::Refused,
+                    Err(_) => Probed::Failed,
+                },
+                Err(OpenError::Status(503)) => Probed::Refused,
+                Err(_) => Probed::Failed,
+            }
+        })
+        .buffer_unordered(128)
+        .collect()
+        .await;
+    let mut probe = CapProbe {
+        cap: a.guest_cap as u64,
+        open_before,
+        tried,
+        ..CapProbe::default()
+    };
+    let mut held = Vec::new();
+    for result in results {
+        match result {
+            Probed::Accepted(ws) => {
+                probe.accepted += 1;
+                held.push(ws);
+            }
+            Probed::Refused => probe.refused += 1,
+            Probed::Failed => probe.failed += 1,
+        }
+    }
+    for mut ws in held {
+        let _ = ws.close(None).await;
+    }
+    probe
+}
+
+/// `rate_per_s` public requests a second for `seconds` over the live list, a leaderboard, the
+/// seasons and games that ended at least 5 s ago; the store must only be read by the refreshes
+/// and the first miss of each game.
+async fn pub_probe(ctx: &Ctx, api: &Api, aud: &Audience, a: &AudienceCfg) -> PubProbe {
+    let games: Vec<String> = aud
+        .ended
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .order
+        .iter()
+        .filter(|(_, at)| at.elapsed() > Duration::from_secs(5))
+        .take(8)
+        .map(|(g, _)| g.clone())
+        .collect();
+    let mut paths: Vec<String> = [
+        "/pub/v1/live",
+        "/pub/v1/leaderboard/blitz",
+        "/pub/v1/seasons",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    paths.extend(games.iter().map(|g| format!("/pub/v1/games/{g}")));
+    let reads = |m: &Metrics| m.get("arena_pub_store_reads_total").unwrap_or(0.0) as u64;
+    let before = api.metrics().await.unwrap_or_default();
+    let latency = Arc::new(Hist::new());
+    let total = u64::from(a.pub_rate_per_s) * a.pub_seconds;
+    let mut tick = tokio::time::interval(Duration::from_secs(1) / a.pub_rate_per_s.max(1));
+    let mut set = JoinSet::new();
+    let began = Instant::now();
+    for i in 0..total {
+        tick.tick().await;
+        let (target, path, latency) = (
+            ctx.target.clone(),
+            paths[i as usize % paths.len()].clone(),
+            Arc::clone(&latency),
+        );
+        set.spawn(async move {
+            let sent = Instant::now();
+            let result = https_get(&target, &path).await;
+            latency.record(sent.elapsed());
+            result.map_or_else(|_| "error".to_owned(), |(status, _)| status.to_string())
+        });
+    }
+    let mut statuses = BTreeMap::new();
+    let _ = timeout(Duration::from_secs(30), async {
+        while let Some(done) = set.join_next().await {
+            *statuses
+                .entry(done.unwrap_or_else(|_| "error".to_owned()))
+                .or_insert(0) += 1;
+        }
+    })
+    .await;
+    set.abort_all();
+    let seconds = began.elapsed().as_secs_f64();
+    let after = api.metrics().await.unwrap_or_default();
+    let store_reads = reads(&after).saturating_sub(reads(&before));
+    let window = seconds.ceil() as u64;
+    PubProbe {
+        rate_per_s: a.pub_rate_per_s,
+        seconds,
+        net_rate_per_s: a.net_rate_per_s,
+        requests: total,
+        statuses,
+        latency: latency.summary(),
+        games_probed: games.len() as u64,
+        store_reads,
+        // A refresh may start on each side of the window; a probed game is missed once and
+        // whatever its answer, cached for at least 5 s.
+        store_reads_allowed: PERFS * (window / a.lb_refresh_s.max(1) + 2)
+            + games.len() as u64 * (window / 5 + 1),
+        store_reads_per_s: store_reads as f64 / seconds.max(0.001),
+    }
+}
+
+async fn run_audience(
+    cfg: &RunCfg,
+    ctx: &Arc<Ctx>,
+    api: &Api,
+    t0: Instant,
+) -> Result<Extras, String> {
+    let a = cfg
+        .audience
+        .as_ref()
+        .ok_or("the audience scenario needs its settings")?;
+    let mut failures = Vec::new();
+    let aud = Arc::new(Audience::default());
+    let mut players = JoinSet::new();
+    spawn_ramp(cfg.games * 2, cfg.ramp_per_s, |i| {
+        let player = Player::new(Arc::clone(ctx), cfg.user_offset + PLAYER_BASE + i as u64, i);
+        players.spawn(player.run());
+    })
+    .await;
+    let control_stop = Arc::new(AtomicBool::new(false));
+    let controller = tokio::spawn(control_loop(
+        ctx.target.clone(),
+        Arc::clone(&aud),
+        Arc::clone(&control_stop),
+    ));
+    let limit = Instant::now() + Duration::from_secs(60);
+    let has_hot = || {
+        aud.hot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    };
+    while !has_hot() && Instant::now() < limit {
+        sleep(Duration::from_millis(200)).await;
+    }
+    let mut guests = JoinSet::new();
+    let mut storm = JoinStorm {
+        guests: a.hot_guests as u64,
+        window_s: a.storm_window.as_secs_f64(),
+        ..JoinStorm::default()
+    };
+    let (mut cap, mut public) = (CapProbe::default(), PubProbe::default());
+    if has_hot() {
+        log(
+            t0,
+            &format!(
+                "join storm: {} guests on one game within {:.0} s",
+                a.hot_guests,
+                a.storm_window.as_secs_f64()
+            ),
+        );
+        let storm_at = Instant::now();
+        let per_s = (a.hot_guests as f64 / a.storm_window.as_secs_f64().max(0.1)).ceil() as usize;
+        spawn_ramp(a.hot_guests, per_s, |i| {
+            guests.spawn(watcher::guest(
+                Arc::clone(ctx),
+                Arc::clone(&aud),
+                cfg.user_offset + GUEST_BASE + i as u64,
+                GuestRole::Hot,
+            ));
+        })
+        .await;
+        let deadline = storm_at + a.storm_window + Duration::from_secs(10);
+        while (aud.stats.storm_full.load(Relaxed) as usize) < a.hot_guests
+            && Instant::now() < deadline
+        {
+            sleep(Duration::from_millis(100)).await;
+        }
+        storm.got_full = aud.stats.storm_full.load(Relaxed);
+        storm.full_ms = aud.stats.storm_full_ms.summary();
+        log(
+            t0,
+            &format!(
+                "{} of {} got full (p99 {:.0} ms); {} guests over the other games",
+                storm.got_full, a.hot_guests, storm.full_ms.p99_ms, a.spread_guests
+            ),
+        );
+        spawn_ramp(a.spread_guests, cfg.ramp_per_s, |i| {
+            guests.spawn(watcher::guest(
+                Arc::clone(ctx),
+                Arc::clone(&aud),
+                cfg.user_offset + GUEST_BASE + (a.hot_guests + i) as u64,
+                GuestRole::Spread,
+            ));
+        })
+        .await;
+        sleep(cfg.duration).await;
+        log(t0, "cap probe");
+        cap = cap_probe(ctx, api, &aud, a).await;
+        log(
+            t0,
+            &format!(
+                "cap probe: {} tried, {} refused; /pub probe at {}/s for {} s",
+                cap.tried, cap.refused, a.pub_rate_per_s, a.pub_seconds
+            ),
+        );
+        public = pub_probe(ctx, api, &aud, a).await;
+    } else {
+        failures.push("no rated game was listed by /pub/v1/live within 60 s".to_owned());
+    }
+    drain_players(cfg, ctx, &mut players, &mut failures, t0).await;
+    let _ = timeout(Duration::from_secs(30), async {
+        while guests.join_next().await.is_some() {}
+    })
+    .await;
+    guests.abort_all();
+    control_stop.store(true, Relaxed);
+    let hot_games = controller.await.unwrap_or(0);
+
+    let s = &aud.stats;
+    let stats = AudienceStats {
+        loopback: a.loopback,
+        hot_guests: a.hot_guests as u64,
+        spread_guests: a.spread_guests as u64,
+        hot_games,
+        guests_peak: s.open_peak.load(Relaxed),
+        guest_connects: s.connects.load(Relaxed),
+        guest_connect_failures: s.connect_failures.load(Relaxed),
+        guest_refused: s.refused.load(Relaxed),
+        frames: s.frames.load(Relaxed),
+        parse_errors: s.parse_errors.load(Relaxed),
+        violations: s.violations.load(Relaxed),
+        violation_examples: s.examples.lock().map(|e| e.clone()).unwrap_or_default(),
+        fanout_hot: s.fanout_hot.summary(),
+        fanout_all: s.fanout_all.summary(),
+        closes: s.closes.lock().map(|m| m.clone()).unwrap_or_default(),
+        closed_4408: s.closed_4408.load(Relaxed),
+        errs: s.errs.lock().map(|m| m.clone()).unwrap_or_default(),
+        storm,
+        cap,
+        public,
+    };
+    failures.extend(audience_failures(&stats, a));
+    Ok(Extras {
+        idle: None,
+        crash: None,
+        slow: None,
+        storm: None,
+        audience: Some(stats),
+        failures,
+    })
+}
+
+/// The pass criteria of S8.
+fn audience_failures(st: &AudienceStats, a: &AudienceCfg) -> Vec<String> {
+    let mut failures = Vec::new();
+    let mut check = |ok: bool, what: String| {
+        if !ok {
+            failures.push(what);
+        }
+    };
+    check(
+        st.violations == 0,
+        format!("{} v gaps or duplicates among the guests", st.violations),
+    );
+    check(
+        st.parse_errors == 0,
+        format!("{} guest frames could not be parsed", st.parse_errors),
+    );
+    check(
+        st.fanout_hot.count > 0 && st.fanout_hot.p99_ms <= a.max_hot_fanout_p99_ms,
+        format!(
+            "hot game fan-out p99 {:.1} ms over {} moves (limit {} ms)",
+            st.fanout_hot.p99_ms, st.fanout_hot.count, a.max_hot_fanout_p99_ms
+        ),
+    );
+    check(
+        st.fanout_all.count > 0 && st.fanout_all.p99_ms <= a.max_fanout_p99_ms,
+        format!(
+            "fan-out p99 {:.1} ms over {} moves (limit {} ms)",
+            st.fanout_all.p99_ms, st.fanout_all.count, a.max_fanout_p99_ms
+        ),
+    );
+    check(
+        st.closed_4408 == 0,
+        format!(
+            "{} reading guests were closed as slow (4408)",
+            st.closed_4408
+        ),
+    );
+    check(
+        st.storm.got_full == st.storm.guests && st.storm.full_ms.p99_ms <= a.max_storm_p99_ms,
+        format!(
+            "join storm: {} of {} guests got full, p99 {:.0} ms (limit {} ms)",
+            st.storm.got_full, st.storm.guests, st.storm.full_ms.p99_ms, a.max_storm_p99_ms
+        ),
+    );
+    check(
+        st.cap.refused == a.cap_extra as u64 && st.cap.failed == 0,
+        format!(
+            "cap probe: {} of {} refused and {} failed, expected exactly {} refused",
+            st.cap.refused, st.cap.tried, st.cap.failed, a.cap_extra
+        ),
+    );
+    let p = &st.public;
+    let limited = p.statuses.get("429").copied().unwrap_or(0);
+    let expect_429 = p.rate_per_s > p.net_rate_per_s;
+    let other: u64 = p
+        .statuses
+        .iter()
+        .filter(|(code, _)| !matches!(code.as_str(), "200" | "429"))
+        .map(|(_, n)| n)
+        .sum();
+    check(
+        other == 0,
+        format!("/pub probe: unexpected answers {:?}", p.statuses),
+    );
+    check(
+        if expect_429 {
+            limited > 0
+        } else {
+            limited == 0
+        },
+        format!(
+            "/pub probe at {}/s against a per-network rate of {}/s: {limited} answers 429",
+            p.rate_per_s, p.net_rate_per_s
+        ),
+    );
+    check(
+        p.store_reads <= p.store_reads_allowed,
+        format!(
+            "/pub probe: {} store reads, more than the {} the refreshes and cache misses allow",
+            p.store_reads, p.store_reads_allowed
+        ),
+    );
+    failures
 }

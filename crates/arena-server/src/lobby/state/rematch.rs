@@ -8,6 +8,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
+use arena_core::codec::FLAG_REMATCH;
 use arena_core::game::Color;
 use arena_core::ids::GameId;
 use bytes::Bytes;
@@ -286,7 +287,16 @@ impl Lobby {
             (acceptor_party, offerer_party)
         };
         let source = self.fresh_id();
-        if self.make_game(cx, slot.tc, slot.rated, white, black, source, out) {
+        if self.make_game(
+            cx,
+            slot.tc,
+            slot.rated,
+            white,
+            black,
+            source,
+            FLAG_REMATCH,
+            out,
+        ) {
             self.stats.rematch_games_total.fetch_add(1, Relaxed);
         } else {
             let code = if slot.users.iter().any(|&u| self.live.contains(u)) {
@@ -508,6 +518,7 @@ mod tests {
             (g.header.initial_cs, g.header.increment_cs, g.header.rated),
             (18_000, 200, true)
         );
+        assert_eq!(g.header.flags, FLAG_REMATCH, "a rematch is marked as one");
         assert_eq!(g.white.name.as_ref(), "u8");
         assert_eq!(g.black.name.as_ref(), "u7");
         assert_eq!(l.rematch_count(), 0, "the slot is used up");
@@ -658,6 +669,7 @@ mod tests {
                         party(8),
                         party(9),
                         1,
+                        0,
                         &mut out
                     ));
                 }

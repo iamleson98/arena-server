@@ -62,9 +62,15 @@ const T_FIRST: usize = 1;
 const T_ABANDON: usize = 2;
 const T_RECOVERY: usize = 4;
 const T_EVICT: usize = 5;
-const T_COUNT: usize = 6;
+/// The cached `full` is too old to serve: drop it (a frame is up to ~90 KB per game).
+const T_FULL: usize = 6;
+const T_COUNT: usize = 7;
 /// An unarmed timer.
 const NONE: u64 = u64::MAX;
+
+/// A cached `full` is served for at most this long (its `spec` may lag by as much); any change
+/// of what the frame shows makes it stale at once (see [`FullKey`]).
+const FULL_CACHE_CS: u64 = 100;
 
 /// A scratch buffer that grew past this (a `full` of a long game is up to about 90 KB) is
 /// released after the frame, so no shard keeps 128 KiB for the rare big frame.
@@ -134,8 +140,39 @@ impl Player {
     }
 }
 
+/// The watchers of a game: logged-in spectators and guests (`/watch`), each list with its own
+/// cap. Both get the same frames.
 struct Spectators {
     conns: Vec<ConnRef>,
+    guests: Vec<ConnRef>,
+}
+
+impl Spectators {
+    fn len(&self) -> usize {
+        self.conns.len() + self.guests.len()
+    }
+}
+
+/// Everything a `full` shows apart from `spec` and `ts`, with the clocks taken at the instant the
+/// frame was made. A cached `full` is served only while the game still yields the same key for
+/// that instant: a move, offer, presence change, clock pause or resume, or end changes it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FullKey {
+    v: u32,
+    online: [bool; 2],
+    clocks_cs: [u32; 2],
+    run: Option<Color>,
+    offer: Option<Color>,
+    forced: bool,
+    end_gate: Option<u64>,
+}
+
+/// The encoded `full` of a game, shared by every socket that joins while it is fresh, so a join
+/// storm costs one encode per second and change.
+struct FullCache {
+    made_cs: u64,
+    key: FullKey,
+    bytes: Bytes,
 }
 
 struct GameEntry {
@@ -147,7 +184,10 @@ struct GameEntry {
     /// Clock after each move, same length as the game's moves.
     clk_cs: Vec<u32>,
     players: [Player; 2],
+    /// The players' names came from the lobby; a recovered game knows only user ids (D-36).
+    named: bool,
     spectators: Option<Box<Spectators>>,
+    full_cache: Option<FullCache>,
     timers: [u64; T_COUNT],
     /// The deadline of the live heap entry for this game (`NONE` when none).
     armed: u64,
@@ -189,18 +229,28 @@ impl Out<'_> {
         *self.seq
     }
 
-    fn finish_frame(&mut self, start: usize, gate: Option<u64>) {
-        let len = self.fx.conns.len() - start;
-        if len == 0 {
-            self.buf.clear();
-            return;
-        }
-        // One exact allocation for the frame, shared by its recipients; the scratch is reused.
+    /// The frame in the scratch buffer as one exact allocation (shared by its recipients); the
+    /// scratch is reused.
+    fn take_frame(&mut self) -> Bytes {
         let bytes = Bytes::copy_from_slice(&self.buf[..]);
         self.buf.clear();
         if self.buf.capacity() > SCRATCH_KEEP {
             *self.buf = BytesMut::new();
         }
+        bytes
+    }
+
+    fn finish_frame(&mut self, start: usize, gate: Option<u64>) {
+        if self.fx.conns.len() == start {
+            self.buf.clear();
+            return;
+        }
+        let bytes = self.take_frame();
+        self.push_frame(start, bytes, gate);
+    }
+
+    fn push_frame(&mut self, start: usize, bytes: Bytes, gate: Option<u64>) {
+        let len = self.fx.conns.len() - start;
         self.fx.frames.push(Frame {
             to: Recipients {
                 start: to_key(start),
@@ -216,6 +266,12 @@ impl Out<'_> {
         let start = self.fx.conns.len();
         self.fx.conns.push(conn);
         self.finish_frame(start, gate);
+    }
+
+    fn send_bytes(&mut self, conn: ConnRef, bytes: Bytes, gate: Option<u64>) {
+        let start = self.fx.conns.len();
+        self.fx.conns.push(conn);
+        self.push_frame(start, bytes, gate);
     }
 
     fn send_audience(&mut self, e: &GameEntry, gate: Option<u64>) {
@@ -244,15 +300,21 @@ impl GameEntry {
         out.extend(self.players.iter().filter_map(|p| p.conn));
         if let Some(s) = &self.spectators {
             out.extend_from_slice(&s.conns);
+            out.extend_from_slice(&s.guests);
         }
     }
 
     fn has_audience(&self) -> bool {
-        self.players.iter().any(|p| p.conn.is_some())
-            || self
-                .spectators
-                .as_ref()
-                .is_some_and(|s| !s.conns.is_empty())
+        self.players.iter().any(|p| p.conn.is_some()) || self.watchers() > 0
+    }
+
+    /// Spectators and guests: the `spec` of `full`.
+    fn watchers(&self) -> usize {
+        self.spectators.as_ref().map_or(0, |s| s.len())
+    }
+
+    fn guests(&self) -> usize {
+        self.spectators.as_ref().map_or(0, |s| s.guests.len())
     }
 
     fn color_of(&self, conn: ConnRef) -> Option<Color> {
@@ -264,35 +326,50 @@ impl GameEntry {
     fn is_spectator(&self, conn: ConnRef) -> bool {
         self.spectators
             .as_ref()
-            .is_some_and(|s| s.conns.contains(&conn))
+            .is_some_and(|s| s.conns.contains(&conn) || s.guests.contains(&conn))
     }
 
     fn is_member(&self, conn: ConnRef) -> bool {
         self.color_of(conn).is_some() || self.is_spectator(conn)
     }
 
-    fn add_spectator(&mut self, conn: ConnRef, cap: usize) -> bool {
-        let list = self
-            .spectators
-            .get_or_insert_with(|| Box::new(Spectators { conns: Vec::new() }));
-        if list.conns.len() >= cap {
+    /// Seats `conn` as a logged-in spectator (`guest == false`) or a guest, each list under its
+    /// own cap; false when that list is full.
+    fn add_watcher(&mut self, conn: ConnRef, guest: bool, cap: usize) -> bool {
+        let lists = self.spectators.get_or_insert_with(|| {
+            Box::new(Spectators {
+                conns: Vec::new(),
+                guests: Vec::new(),
+            })
+        });
+        let list = if guest {
+            &mut lists.guests
+        } else {
+            &mut lists.conns
+        };
+        if list.len() >= cap {
             return false;
         }
-        list.conns.push(conn);
+        list.push(conn);
         true
     }
 
+    fn add_spectator(&mut self, conn: ConnRef, cap: usize) -> bool {
+        self.add_watcher(conn, false, cap)
+    }
+
+    /// Removes a spectator or a guest; false when `conn` was neither.
     fn remove_spectator(&mut self, conn: ConnRef) -> bool {
-        let Some(list) = self.spectators.as_mut() else {
+        let Some(lists) = self.spectators.as_mut() else {
             return false;
         };
-        match list.conns.iter().position(|&c| c == conn) {
-            Some(at) => {
-                list.conns.swap_remove(at);
-                true
+        for list in [&mut lists.conns, &mut lists.guests] {
+            if let Some(at) = list.iter().position(|&c| c == conn) {
+                list.swap_remove(at);
+                return true;
             }
-            None => false,
         }
+        false
     }
 
     /// Every socket the game knows, for index cleanup.
@@ -305,13 +382,14 @@ impl GameEntry {
             .collect();
         if let Some(s) = &self.spectators {
             all.extend_from_slice(&s.conns);
+            all.extend_from_slice(&s.guests);
         }
         all
     }
 
     fn min_timer(&self) -> u64 {
         if self.frozen {
-            return self.timers[T_EVICT];
+            return self.timers[T_EVICT].min(self.timers[T_FULL]);
         }
         self.timers.iter().copied().min().unwrap_or(NONE)
     }
@@ -350,7 +428,55 @@ impl GameEntry {
         out.send_audience(self, None);
     }
 
-    fn full_to(&self, out: &mut Out<'_>, conn: ConnRef, now: u64) {
+    /// What a `full` made at `at_cs` shows of the current state (see [`FullKey`]).
+    fn full_key(&self, at_cs: u64) -> FullKey {
+        FullKey {
+            v: self.v(),
+            online: [
+                self.players[0].conn.is_some(),
+                self.players[1].conn.is_some(),
+            ],
+            clocks_cs: [
+                cs_u32(self.clock.remaining_at(Color::White, at_cs)),
+                cs_u32(self.clock.remaining_at(Color::Black, at_cs)),
+            ],
+            run: self.clock.running(),
+            offer: self.game.draw_offer(),
+            forced: self.forced,
+            end_gate: self.end_gate,
+        }
+    }
+
+    /// The cached `full`, if it is younger than [`FULL_CACHE_CS`] at `now` and the game still
+    /// shows what it showed when the frame was made.
+    fn cached_full(&self, now: u64) -> Option<&FullCache> {
+        self.full_cache.as_ref().filter(|c| {
+            now >= c.made_cs && now - c.made_cs < FULL_CACHE_CS && c.key == self.full_key(c.made_cs)
+        })
+    }
+
+    /// Sends `full` to `conn`: the cached frame while it is fresh, else a new one that is
+    /// cached until [`T_FULL`] drops it (the caller rearms). Its clocks are exact at its `ts`.
+    fn full_to(&mut self, out: &mut Out<'_>, conn: ConnRef, now: u64) {
+        let bytes = match self.cached_full(now) {
+            Some(cache) => cache.bytes.clone(),
+            None => {
+                self.full_cache = None;
+                self.write_full(out.buf, now, out.wall(now), to_key(self.watchers()));
+                let bytes = out.take_frame();
+                self.full_cache = Some(FullCache {
+                    made_cs: now,
+                    key: self.full_key(now),
+                    bytes: bytes.clone(),
+                });
+                self.timers[T_FULL] = now.saturating_add(FULL_CACHE_CS);
+                bytes
+            }
+        };
+        out.send_bytes(conn, bytes, self.end_gate);
+    }
+
+    fn write_full(&self, buf: &mut BytesMut, now: u64, ts_ms: u64, spectators: u32) {
         let (status, result) = if self.forced {
             ("aborted", "*")
         } else {
@@ -364,9 +490,8 @@ impl GameEntry {
             rating: self.players[i].rating,
             online: self.players[i].conn.is_some(),
         };
-        let spectators = self.spectators.as_ref().map_or(0, |s| s.conns.len());
         wire::write_full(
-            out.buf,
+            buf,
             &FullView {
                 gid: &self.gid,
                 v: self.v(),
@@ -379,14 +504,13 @@ impl GameEntry {
                 initial_cs: self.header.initial_cs,
                 increment_cs: self.header.increment_cs,
                 run: self.clock.running(),
-                ts_ms: out.wall(now),
+                ts_ms,
                 status,
                 result,
                 offer: self.game.draw_offer(),
-                spectators: to_key(spectators),
+                spectators,
             },
         );
-        out.send_conn(conn, self.end_gate);
     }
 
     /// Takes the player's socket away. `keep_away` remembers it for `ConnBack`.
@@ -600,6 +724,7 @@ impl GameEntry {
         self.finished = true;
         self.timers = [NONE; T_COUNT];
         self.timers[T_EVICT] = now.saturating_add(out.cfg.evict_after_cs);
+        self.full_cache = None;
         out.fx.ended.push(Ended {
             header: self.header.clone(),
             status,
@@ -608,6 +733,12 @@ impl GameEntry {
             moves: self.game.moves().to_vec(),
             clk_cs: std::mem::take(&mut self.clk_cs),
             rating_hints: [self.players[0].rating, self.players[1].rating],
+            names: self.named.then(|| {
+                [
+                    Arc::clone(&self.players[0].name),
+                    Arc::clone(&self.players[1].name),
+                ]
+            }),
         });
         out.fx.metrics.games_ended += 1;
         out.fx.notices.push(Notice::Ended {
@@ -725,6 +856,10 @@ impl GameEntry {
         if self.timers[T_EVICT] <= now {
             return true;
         }
+        if self.timers[T_FULL] <= now {
+            self.timers[T_FULL] = NONE;
+            self.full_cache = None;
+        }
         if self.finished || self.frozen {
             return false;
         }
@@ -769,7 +904,10 @@ pub struct GameView<'a> {
     pub clk_cs: &'a [u32],
     pub finished: bool,
     pub conns: [Option<ConnRef>; 2],
+    /// Watchers: logged-in spectators plus guests.
     pub spectators: usize,
+    /// Guests among `spectators`.
+    pub guests: usize,
     /// The game's `v` including events the shard added itself.
     pub v: u32,
 }
@@ -878,6 +1016,10 @@ impl ShardCore {
                 id: e.header.game_id,
                 white: e.header.white,
                 black: e.header.black,
+                white_name: Arc::clone(&e.players[0].name),
+                black_name: Arc::clone(&e.players[1].name),
+                white_rating: e.players[0].rating,
+                black_rating: e.players[1].rating,
                 initial_cs: e.header.initial_cs,
                 increment_cs: e.header.increment_cs,
                 rated: e.header.rated,
@@ -914,7 +1056,8 @@ impl ShardCore {
             clk_cs: &e.clk_cs,
             finished: e.finished,
             conns: [e.players[0].conn, e.players[1].conn],
-            spectators: e.spectators.as_ref().map_or(0, |s| s.conns.len()),
+            spectators: e.watchers(),
+            guests: e.guests(),
             v: e.v(),
         })
     }
@@ -947,7 +1090,11 @@ impl ShardCore {
                 conn,
                 game_id,
                 user,
-            } => self.subscribe(now, conn, game_id, user, fx),
+                guest,
+            } => {
+                let user = if guest { None } else { user };
+                self.subscribe(now, conn, game_id, user, guest, fx);
+            }
             Input::Unsubscribe { conn, game } => self.unsubscribe(now, conn, game, fx),
             Input::UnsubscribeId { conn, game_id } => {
                 if let Some(game) = self.handle_of(game_id) {
@@ -1198,6 +1345,7 @@ impl ShardCore {
         clock: Clock,
         clk_cs: Vec<u32>,
         [white, black]: [PlayerInit; 2],
+        named: bool,
         now: u64,
     ) -> Option<GameEntry> {
         let gid = GameId::new(header.game_id)?.encode();
@@ -1213,7 +1361,9 @@ impl ShardCore {
             clock,
             clk_cs,
             players,
+            named,
             spectators: None,
+            full_cache: None,
             timers: [NONE; T_COUNT],
             armed: NONE,
             finished: false,
@@ -1241,6 +1391,7 @@ impl ShardCore {
             Clock::new(config),
             Vec::new(),
             [c.white, c.black],
+            true,
             now,
         ) else {
             fx.notices.push(Notice::CreateRefused {
@@ -1341,6 +1492,7 @@ impl ShardCore {
             rec.clock,
             rec.clk_cs,
             [r.white, r.black],
+            false,
             now,
         ) else {
             fx.notices.push(Notice::RecoverRefused {
@@ -1431,6 +1583,7 @@ impl ShardCore {
             moves,
             clk_cs,
             rating_hints: [r.white.rating, r.black.rating],
+            names: None,
         });
         out.fx.metrics.games_recover_aborted += 1;
     }
@@ -1550,14 +1703,17 @@ impl ShardCore {
         conn: ConnRef,
         game_id: u64,
         user: Option<u64>,
+        guest: bool,
         fx: &mut Effects,
     ) {
         let Some(&key) = self.by_id.get(&game_id) else {
-            if self.cfg.sub_miss_notice {
+            // A guest never costs an archive lookup: it asks the public API instead.
+            if self.cfg.sub_miss_notice && !guest {
                 fx.metrics.stale_handles += 1;
                 fx.notices.push(Notice::SubMiss { conn, game_id });
             } else {
                 self.gone(conn, game_id, fx);
+                fx.notices.push(Notice::SubRefused { conn, game_id });
             }
             return;
         };
@@ -1573,6 +1729,12 @@ impl ShardCore {
             } = self;
             let e = &mut games[key as usize];
             let mut out = Out { buf, fx, seq, cfg };
+            if guest && !e.header.rated {
+                let gid = e.gid;
+                out.err(conn, Some(&gid), ErrCode::Private);
+                out.fx.notices.push(Notice::SubRefused { conn, game_id });
+                return;
+            }
             let side = user.and_then(|u| (0..2).find(|&i| e.players[i].id == u));
             let mut admitted = true;
             let mut announce = false;
@@ -1592,6 +1754,9 @@ impl ShardCore {
                     announce = true;
                 }
                 None if e.is_member(conn) => {}
+                None if guest => {
+                    admitted = e.add_watcher(conn, true, cfg.max_guests_per_game);
+                }
                 None => {
                     admitted = e.add_spectator(conn, cfg.max_spectators);
                 }
@@ -1607,7 +1772,12 @@ impl ShardCore {
             } else {
                 let gid = e.gid;
                 out.err(conn, Some(&gid), ErrCode::Capacity);
-                out.fx.metrics.spectator_refused += 1;
+                out.fx.notices.push(Notice::SubRefused { conn, game_id });
+                if guest {
+                    out.fx.metrics.guests_refused += 1;
+                } else {
+                    out.fx.metrics.spectator_refused += 1;
+                }
             }
             admitted
         };
@@ -1674,7 +1844,7 @@ impl ShardCore {
             cfg,
             ..
         } = self;
-        let e = &games[key as usize];
+        let e = &mut games[key as usize];
         let mut out = Out { buf, fx, seq, cfg };
         if e.is_member(conn) {
             out.fx.metrics.resyncs += 1;
@@ -1688,6 +1858,7 @@ impl ShardCore {
             out.fx.metrics.stale_handles += 1;
             out.err(conn, Some(&gid), ErrCode::Gone);
         }
+        self.rearm(key);
     }
 
     fn conn_gone(&mut self, now: u64, conn: ConnRef, fx: &mut Effects) {

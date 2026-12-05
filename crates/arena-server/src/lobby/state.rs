@@ -11,7 +11,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use arena_core::codec::CreateRec;
+use arena_core::codec::{CreateRec, FLAG_CHALLENGE};
 use arena_core::ids::GameIdGen;
 use arena_core::pairing::{self, ColorPref, Seek};
 use bytes::{Bytes, BytesMut};
@@ -511,6 +511,7 @@ impl Lobby {
             white,
             black,
             challenge.id,
+            FLAG_CHALLENGE,
             out,
         ) {
             self.stats.challenge_games_total.fetch_add(1, Relaxed);
@@ -522,8 +523,11 @@ impl Lobby {
 
     // ---- games ---------------------------------------------------------------------------
 
-    /// Registers the two users as playing, cancels their seeks and emits the game. False when a
-    /// game could not be made (no id, or one of them is already playing).
+    /// Registers the two users as playing, cancels their seeks and emits the game. `flags` are
+    /// the origin bits of [`CreateRec::flags`]: `0` for a pool pairing, [`FLAG_CHALLENGE`] or
+    /// [`arena_core::codec::FLAG_REMATCH`]; the archive keeps them and the season ladder
+    /// excludes such games. False when a game could not be made (no id, or one of them is
+    /// already playing).
     #[allow(clippy::too_many_arguments)]
     fn make_game(
         &mut self,
@@ -533,6 +537,7 @@ impl Lobby {
         white: Party,
         black: Party,
         source_id: u64,
+        flags: u8,
         out: &mut Vec<Out>,
     ) -> bool {
         let id = self
@@ -576,7 +581,7 @@ impl Lobby {
                 rated,
                 perf: tc.perf().code(),
                 start_ms: cx.unix_ms,
-                flags: 0,
+                flags,
                 source_id,
             },
             white,
@@ -640,7 +645,7 @@ impl Lobby {
                 rating: e.rated.rating,
             };
             self.stats.pairs_total.fetch_add(1, Relaxed);
-            if !self.make_game(cx, key.0, key.1, party(&w), party(&b), w.id, out) {
+            if !self.make_game(cx, key.0, key.1, party(&w), party(&b), w.id, 0, out) {
                 // Someone is playing already (a recovered game): their seeks are stale.
                 for user in [white, black] {
                     if self.live.contains(user) {
@@ -834,6 +839,7 @@ mod tests {
         assert!(g.header.rated);
         assert_eq!(g.header.perf, Perf::Blitz.code());
         assert_eq!(g.header.start_ms, 1_800_000_000_000 + 2 * SEC);
+        assert_eq!(g.header.flags, 0, "a pool pairing has no origin bit");
         assert_eq!(l.seek_count(), 1, "the paired users' seeks are gone");
         assert!(live.contains(1) && live.contains(2) && !live.contains(3));
     }
@@ -1071,6 +1077,7 @@ mod tests {
         assert!(made[0].header.rated);
         assert_eq!(made[0].header.increment_cs, 200);
         assert_ne!(made[0].header.source_id, 0);
+        assert_eq!(made[0].header.flags, FLAG_CHALLENGE);
         let (w, b) = (&made[0].white, &made[0].black);
         assert_eq!(
             [(w.user, w.rating), (b.user, b.rating)]

@@ -15,6 +15,9 @@
 //!   (`D-31`: it can never be stored) is absent from the archive, the feed and the PGN.
 //! * **Live games** (`/live/games`) come from the shards' own snapshots (`Shared::live`), not
 //!   from the store: no read, no permit, a pointer clone per shard and a merge.
+//! * **Leaderboards** (`/leaderboard/{perf}`) are read on request with the public filters
+//!   (`[pub]`); **season standings** (`/seasons/{id}/standings`) come from the season fold's
+//!   snapshot (`crate::season_task`), unranked players included with what they miss.
 //! * **Errors** are `{"code","message"}` JSON with a matching status; no internal detail.
 
 use std::sync::Arc;
@@ -42,9 +45,11 @@ use tokio::time::timeout;
 
 use crate::auth::AuthError;
 use crate::bucket::TokenBucket;
-use crate::config::ApiSection;
+use crate::config::{ApiSection, is_season_id};
 use crate::conn::{ConnCtx, unix_ms};
 use crate::lobby::{LiveSet, LobbyStats, Perf};
+use crate::public::BoardRules;
+use crate::season_task::{SeasonBoard, Seasons};
 use crate::shard::{LiveRow, Shared};
 use crate::wire::{parse_user_id, uci_text};
 
@@ -58,6 +63,9 @@ const PERMIT_WAIT: Duration = Duration::from_secs(1);
 const MAX_BODY: usize = 1024;
 /// Default and largest page of a listing.
 const DEFAULT_LIMIT: u32 = 50;
+/// Default and largest `limit` of the admin season standings (per list).
+const DEFAULT_STANDINGS: usize = 500;
+const MAX_STANDINGS: usize = 10_000;
 /// Failed authentications per second the API tolerates before it answers 429 to them.
 const BAD_AUTH_PER_S: u32 = 10;
 
@@ -131,9 +139,13 @@ pub struct RestDeps {
     pub shards: Vec<Arc<Shared>>,
     pub key: ApiKey,
     pub cfg: ApiSection,
-    /// Reader connections left for the API (`store.readers` minus the archive answer's
-    /// permits): the default of `api.read_concurrency`.
+    /// Reader connections left for the API (`store.readers` minus the archive answer's and the
+    /// public API's permits): the default of `api.read_concurrency`.
     pub readers: u32,
+    /// The season folds' snapshots.
+    pub seasons: Arc<Seasons>,
+    /// The leaderboard filters (`[pub]`).
+    pub board: BoardRules,
 }
 
 struct Api {
@@ -144,6 +156,8 @@ struct Api {
     shards: Vec<Arc<Shared>>,
     key: ApiKey,
     reads: Semaphore,
+    seasons: Arc<Seasons>,
+    board: BoardRules,
     ok: Mutex<TokenBucket>,
     bad: Mutex<TokenBucket>,
     started: Instant,
@@ -164,6 +178,8 @@ pub fn router(deps: RestDeps) -> Router {
         shards: deps.shards,
         key: deps.key,
         reads: Semaphore::new(permits.max(1)),
+        seasons: deps.seasons,
+        board: deps.board,
         ok: Mutex::new(TokenBucket::new(
             deps.cfg.rate_per_s,
             deps.cfg.rate_burst,
@@ -179,6 +195,8 @@ pub fn router(deps: RestDeps) -> Router {
         .route("/api/v1/feed", get(feed))
         .route("/api/v1/live", get(live))
         .route("/api/v1/live/games", get(live_games))
+        .route("/api/v1/leaderboard/{perf}", get(leaderboard))
+        .route("/api/v1/seasons/{id}/standings", get(standings))
         .route("/api/v1/revoke", post(revoke))
         .route("/api/v1/revoke/{user}", delete(unrevoke))
         .layer(DefaultBodyLimit::max(MAX_BODY))
@@ -188,14 +206,14 @@ pub fn router(deps: RestDeps) -> Router {
 // ---- errors ---------------------------------------------------------------------------
 
 #[derive(Debug)]
-struct ApiError {
-    status: StatusCode,
-    code: &'static str,
-    message: &'static str,
+pub(crate) struct ApiError {
+    pub(crate) status: StatusCode,
+    pub(crate) code: &'static str,
+    pub(crate) message: &'static str,
 }
 
 impl ApiError {
-    const fn new(status: StatusCode, code: &'static str, message: &'static str) -> Self {
+    pub(crate) const fn new(status: StatusCode, code: &'static str, message: &'static str) -> Self {
         Self {
             status,
             code,
@@ -203,15 +221,15 @@ impl ApiError {
         }
     }
 
-    const fn bad(code: &'static str, message: &'static str) -> Self {
+    pub(crate) const fn bad(code: &'static str, message: &'static str) -> Self {
         Self::new(StatusCode::BAD_REQUEST, code, message)
     }
 
-    const fn not_found() -> Self {
+    pub(crate) const fn not_found() -> Self {
         Self::new(StatusCode::NOT_FOUND, "not-found", "no such resource")
     }
 
-    fn store(error: &StoreError) -> Self {
+    pub(crate) fn store(error: &StoreError) -> Self {
         tracing::error!(%error, "API read failed");
         if error.class() == ErrorClass::Retriable {
             Self::new(
@@ -328,7 +346,10 @@ fn rate_limited() -> ApiError {
 
 /// The `key=value` pairs of a query string. Only the listed keys, each at most once, and only
 /// values of letters, digits and `. _ : -` (no escapes are ever needed).
-fn query<'a>(raw: Option<&'a str>, allowed: &[&str]) -> Result<Vec<(&'a str, &'a str)>, ApiError> {
+pub(crate) fn query<'a>(
+    raw: Option<&'a str>,
+    allowed: &[&str],
+) -> Result<Vec<(&'a str, &'a str)>, ApiError> {
     let bad = || {
         ApiError::bad(
             "bad-query",
@@ -350,11 +371,11 @@ fn query<'a>(raw: Option<&'a str>, allowed: &[&str]) -> Result<Vec<(&'a str, &'a
     Ok(pairs)
 }
 
-fn find<'a>(pairs: &[(&str, &'a str)], key: &str) -> Option<&'a str> {
+pub(crate) fn find<'a>(pairs: &[(&str, &'a str)], key: &str) -> Option<&'a str> {
     pairs.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
 }
 
-fn number(text: &str) -> Option<u64> {
+pub(crate) fn number(text: &str) -> Option<u64> {
     (!text.is_empty() && text.len() <= 20 && text.bytes().all(|b| b.is_ascii_digit()))
         .then(|| text.parse().ok())
         .flatten()
@@ -370,15 +391,43 @@ fn limit(pairs: &[(&str, &str)]) -> Result<u32, ApiError> {
     }
 }
 
-fn user_id(text: &str) -> Result<u64, ApiError> {
+pub(crate) fn user_id(text: &str) -> Result<u64, ApiError> {
     parse_user_id(text).ok_or(ApiError::bad(
         "bad-user",
         "a user id is a canonical decimal number in 1..=9007199254740991",
     ))
 }
 
-fn game_id(text: &str) -> Result<GameId, ApiError> {
+pub(crate) fn game_id(text: &str) -> Result<GameId, ApiError> {
     GameId::parse(text).map_err(|_| ApiError::bad("bad-id", "a game id is 8 base62 characters"))
+}
+
+/// A perf by name (`blitz`) or code (`3`).
+pub(crate) fn perf_param(text: &str) -> Result<Perf, ApiError> {
+    Perf::from_name(text)
+        .or_else(|| {
+            number(text)
+                .and_then(|n| u8::try_from(n).ok())
+                .and_then(Perf::from_code)
+        })
+        .ok_or(ApiError::bad(
+            "bad-perf",
+            "perf is a name or a code (1..=5)",
+        ))
+}
+
+/// A season id of a path: the configured alphabet, then the configured seasons.
+pub(crate) fn season_param<'a>(
+    seasons: &'a Seasons,
+    text: &str,
+) -> Result<&'a Arc<SeasonBoard>, ApiError> {
+    if !is_season_id(text) {
+        return Err(ApiError::bad(
+            "bad-season",
+            "a season id is 1..=64 of A-Z a-z 0-9 _ . -",
+        ));
+    }
+    seasons.get(text).ok_or_else(ApiError::not_found)
 }
 
 // ---- JSON shapes ----------------------------------------------------------------------
@@ -432,7 +481,7 @@ struct SummaryJson {
 }
 
 #[derive(Serialize)]
-struct GameJson {
+pub(crate) struct GameJson {
     #[serde(flatten)]
     summary: SummaryJson,
     /// UCI moves separated by spaces.
@@ -512,7 +561,7 @@ fn summary_json(s: &GameSummary) -> SummaryJson {
     }
 }
 
-fn game_json(game: &ArchivedGame) -> GameJson {
+pub(crate) fn game_json(game: &ArchivedGame) -> GameJson {
     GameJson {
         summary: summary_json(&game.summary),
         moves: game
@@ -636,16 +685,7 @@ async fn rating(
 ) -> ApiResult {
     let _permit = api.read(&headers).await?;
     let user = user_id(&user)?;
-    let perf = Perf::from_name(&perf)
-        .or_else(|| {
-            number(&perf)
-                .and_then(|n| u8::try_from(n).ok())
-                .and_then(Perf::from_code)
-        })
-        .ok_or(ApiError::bad(
-            "bad-perf",
-            "perf is a name or a code (1..=5)",
-        ))?;
+    let perf = perf_param(&perf)?;
     let row = api
         .reader
         .rating(user, perf.code())
@@ -764,7 +804,7 @@ fn merge_live(snapshots: &[Arc<[LiveRow]>], after: Option<u64>, limit: usize) ->
         else {
             break;
         };
-        page.push(head[0]);
+        page.push(head[0].clone());
         *head = &head[1..];
     }
     page
@@ -816,6 +856,94 @@ async fn live_games(
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("max-age=1"));
     Ok(response)
+}
+
+#[derive(Serialize)]
+struct BoardRowJson {
+    rank: u32,
+    u: String,
+    /// The last stored name, or the user id when none is stored.
+    name: String,
+    r: i16,
+    rd: u16,
+    games: u32,
+    last_ms: u64,
+}
+
+#[derive(Serialize)]
+struct BoardJson {
+    perf: &'static str,
+    updated_ms: u64,
+    min_games: u32,
+    max_rd: u16,
+    active_days: u32,
+    players: Vec<BoardRowJson>,
+}
+
+/// `GET /api/v1/leaderboard/{perf}?limit=`: the best ratings that pass the public filters
+/// (`pub.lb_*`), read now.
+async fn leaderboard(
+    State(api): State<Arc<Api>>,
+    headers: HeaderMap,
+    Path(perf): Path<String>,
+    RawQuery(raw): RawQuery,
+) -> ApiResult {
+    let _permit = api.read(&headers).await?;
+    let perf = perf_param(&perf)?;
+    let pairs = query(raw.as_deref(), &["limit"])?;
+    let limit = limit(&pairs)?;
+    let now = unix_ms();
+    let rows = api
+        .reader
+        .leaderboard(&api.board.query(perf, limit, now))
+        .await
+        .map_err(|e| ApiError::store(&e))?;
+    json(&BoardJson {
+        perf: perf.name(),
+        updated_ms: now,
+        min_games: api.board.min_games,
+        max_rd: api.board.max_rd,
+        active_days: api.board.active_days,
+        players: rows
+            .into_iter()
+            .map(|row| BoardRowJson {
+                rank: row.rank,
+                u: row.user.to_string(),
+                name: row.name.unwrap_or_else(|| row.user.to_string()),
+                r: row.rating.display(),
+                rd: row.rating.rd_display(),
+                games: row.rating.nb,
+                last_ms: row.rating.last_ms,
+            })
+            .collect(),
+    })
+}
+
+/// `GET /api/v1/seasons/{id}/standings?limit=`: the season fold's snapshot, the first `limit`
+/// (default 500, at most 10000) ranked and unranked players, the unranked ones with what they
+/// miss (`games`, `opponents`, `rd`, `inactive`). `503 warming` until the fold caught up.
+async fn standings(
+    State(api): State<Arc<Api>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    RawQuery(raw): RawQuery,
+) -> ApiResult {
+    api.authorize(&headers)?;
+    let board = season_param(&api.seasons, &id)?;
+    let pairs = query(raw.as_deref(), &["limit"])?;
+    let limit = match find(&pairs, "limit") {
+        None => DEFAULT_STANDINGS,
+        Some(text) => number(text)
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| (1..=MAX_STANDINGS).contains(n))
+            .ok_or(ApiError::bad("bad-limit", "limit must be 1..=10000"))?,
+    };
+    let snapshot = board.snapshot().ok_or(ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "warming",
+        "the season is still being read from the archive, retry",
+    ))?;
+    json(&snapshot.admin_json(board.rules(), limit))
 }
 
 // ---- revocation -----------------------------------------------------------------------
@@ -920,6 +1048,10 @@ mod tests {
             id,
             white: 1,
             black: 2,
+            white_name: "1".into(),
+            black_name: "2".into(),
+            white_rating: 1500,
+            black_rating: 1500,
             initial_cs: 18_000,
             increment_cs: 0,
             rated: false,

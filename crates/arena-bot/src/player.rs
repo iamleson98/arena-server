@@ -2,6 +2,7 @@
 //! must. Everything it chooses (time control, how a game ends, each move, each think time) is a
 //! function of the run seed, so a run can be repeated; only the network decides the timing.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
@@ -132,6 +133,10 @@ pub struct Player {
     /// When the server answered the cancel. A pairing that was already under way still
     /// produces a `start` after it, so the player waits a little before it leaves.
     cancel_done: Option<Instant>,
+    /// The server's id for this user, from `hello`; a `rating` frame names it.
+    uid: Option<String>,
+    /// The games of the last `rating` frames, to catch a duplicate.
+    rated_seen: VecDeque<String>,
 }
 
 fn after(ms: u64) -> Instant {
@@ -163,6 +168,8 @@ impl Player {
             seeking: false,
             cancel_sent: None,
             cancel_done: None,
+            uid: None,
+            rated_seen: VecDeque::new(),
         }
     }
 
@@ -280,6 +287,9 @@ impl Player {
         ctx.ledger().connection_lost(self.user);
         if let Some(token) = hello.resume {
             self.resume = Some(token);
+        }
+        if hello.u.is_some() {
+            self.uid = hello.u;
         }
         if epoch > self.last_epoch {
             self.last_epoch = epoch;
@@ -764,7 +774,7 @@ impl Player {
                 ctx.stats.server_err(&e.c);
                 return self.on_err(ws, &e.c, e.g.as_deref(), seek_at).await;
             }
-            Frame::SeekEnd(_) => {
+            Frame::SeekEnd => {
                 self.seeking = false;
                 if self.cancel_sent.take().is_some() {
                     self.cancel_done = Some(Instant::now());
@@ -772,6 +782,33 @@ impl Player {
                 if self.game.is_none() && !ctx.stopping() {
                     *seek_at = Some(Instant::now() + self.seek_gap());
                 }
+            }
+            Frame::Rating(r) => {
+                ctx.stats.rating_frames.fetch_add(1, Relaxed);
+                let mine = |side: &Option<frames::RatingSide>| {
+                    side.as_ref()
+                        .is_some_and(|s| self.uid.as_ref() == Some(&s.u))
+                };
+                let problem = if self.rated_seen.contains(&r.g) {
+                    Some(format!("second rating frame ({})", r.st))
+                } else {
+                    match r.st.as_str() {
+                        "applied" if !mine(&r.w) && !mine(&r.b) => {
+                            Some("applied rating names neither side as this player".to_owned())
+                        }
+                        "applied" | "failed" => None,
+                        other => Some(format!("unknown rating state {other}")),
+                    }
+                };
+                if let Some(detail) = problem {
+                    ctx.ledger().report(
+                        Violation::new('b', "rating-frame", Some(&r.g), detail).user(self.user),
+                    );
+                }
+                if self.rated_seen.len() == 16 {
+                    self.rated_seen.pop_front();
+                }
+                self.rated_seen.push_back(r.g);
             }
             Frame::Reconnect(r) => {
                 return Err(End::Again(Duration::from_millis(r.after_ms)));

@@ -41,8 +41,22 @@
 //! slow or failing write. The driver asks for shedding through an atomic request word
 //! ([`DriverShared`]).
 //!
+//! # Rating push (D-57)
+//!
+//! After every commit that archived rated games, the driver encodes one `rating` frame per game
+//! ([`CommitInfo::ratings`]) and offers it (`try_send`, best effort) to every registered socket of
+//! both players; guests and spectators never get it. Games archived by the start-up repair are
+//! written before the driver exists and are not pushed.
+//!
 //! Rotation runs in the same task ([`crate::rotate`]); [`DriverHandle::enable_rotation`] turns
 //! it on once recovery is complete.
+//!
+//! # Archive backlog
+//!
+//! [`ArchiveBacklog`] tells the season folds (`crate::season_task`) the end time of the oldest
+//! ended game whose archive row is not committed yet, over the shard buffers and the batch being
+//! written or retried, so a season never turns final while one of its games waits for the
+//! store.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -50,9 +64,12 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use arena_core::codec::JournalRec;
+use arena_core::ids::GameId;
 use arena_store::{
-    CommitInfo, EndedGame, ErrorClass, RotationBegun, RotationFinished, StoreError, Writer,
+    CommitInfo, EndedGame, ErrorClass, RatedGame, RatedResult, RotationBegun, RotationFinished,
+    StoreError, Writer,
 };
+use bytes::{Bytes, BytesMut};
 use thiserror::Error;
 use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
@@ -60,10 +77,13 @@ use tokio::time::{MissedTickBehavior, interval, sleep};
 
 use crate::admission::Admission;
 use crate::config::Config;
+use crate::lobby::Perf;
+use crate::registry::Registry;
 use crate::rotate::{Rotation, RotationParams, ShardLink};
-use crate::shard::Ended;
+use crate::shard::{Ended, Shared};
 use crate::store_metrics::StoreMetrics;
 use crate::supervisor::Supervisor;
+use crate::wire::{self, RatingSideView};
 
 /// How often the shedder looks at `journal_age`.
 const SHED_EVERY: Duration = Duration::from_millis(20);
@@ -168,6 +188,69 @@ pub struct DriverDeps {
     pub metrics: Arc<StoreMetrics>,
     pub flush_wake: Arc<Notify>,
     pub supervisor: Supervisor,
+    /// The players' sockets, for the rating push.
+    pub registry: Arc<Registry>,
+    /// Updated around every take and commit of ended games.
+    pub backlog: Arc<ArchiveBacklog>,
+}
+
+/// The ended games not archived yet, as the season folds see them: the shards' buffers plus
+/// the batch the driver took (see the module docs). Reading never blocks the driver.
+pub struct ArchiveBacklog {
+    shards: Vec<Arc<Shared>>,
+    /// Bumped before the driver takes the buffers and again once it recorded what it took (odd
+    /// while taking): a read that sees it move cannot trust what it read.
+    takes: AtomicU64,
+    /// The earliest `end_ms` of the ended games in the taken batch; `u64::MAX` when none.
+    in_flight_end_ms: AtomicU64,
+}
+
+impl ArchiveBacklog {
+    pub fn new(shards: Vec<Arc<Shared>>) -> Self {
+        Self {
+            shards,
+            takes: AtomicU64::new(0),
+            in_flight_end_ms: AtomicU64::new(u64::MAX),
+        }
+    }
+
+    /// The end time of the oldest ended game whose archive row is not committed yet; `None`
+    /// when there is none. `Some(0)` when a take ran during the read (unknown: assume the
+    /// worst, the caller asks again later).
+    pub fn oldest_end_ms(&self) -> Option<u64> {
+        let before = self.takes.load(Ordering::SeqCst);
+        if before % 2 == 1 {
+            return Some(0);
+        }
+        let in_flight = self.in_flight_end_ms.load(Ordering::SeqCst);
+        let buffered = self
+            .shards
+            .iter()
+            .filter_map(|s| s.journal.oldest_end_ms())
+            .min();
+        if self.takes.load(Ordering::SeqCst) != before {
+            return Some(0);
+        }
+        let oldest = buffered.map_or(in_flight, |b| b.min(in_flight));
+        (oldest != u64::MAX).then_some(oldest)
+    }
+
+    pub(crate) fn begin_take(&self) {
+        self.takes.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The take is done: `end_ms` is the oldest ended game it holds, if any.
+    pub(crate) fn end_take(&self, end_ms: Option<u64>) {
+        if let Some(end_ms) = end_ms {
+            self.in_flight_end_ms.fetch_min(end_ms, Ordering::SeqCst);
+        }
+        self.takes.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The taken batch is committed: its games are archived.
+    pub(crate) fn archived(&self) {
+        self.in_flight_end_ms.store(u64::MAX, Ordering::SeqCst);
+    }
 }
 
 #[derive(Debug, Error)]
@@ -476,6 +559,48 @@ fn to_ended_game(e: Ended) -> EndedGame {
         moves: e.moves,
         clk_cs: e.clk_cs,
         rating_hints: e.rating_hints,
+        names: e.names,
+    }
+}
+
+/// The `rating` frame of one archived rated game; `None` for a perf code no time control has.
+fn rating_frame(game: &RatedGame) -> Option<Bytes> {
+    let gid = GameId::new(game.game_id)?.encode();
+    let perf = Perf::from_code(game.perf)?.name();
+    let sides = match game.result {
+        RatedResult::Applied(sides) => Some([0, 1].map(|i| RatingSideView {
+            user: game.users[i],
+            before: sides[i].before,
+            after: sides[i].after,
+            rd: sides[i].rd,
+            delta: sides[i].delta,
+        })),
+        RatedResult::Failed => None,
+    };
+    let mut buf = BytesMut::new();
+    wire::write_rating(&mut buf, &gid, perf, sides.as_ref());
+    Some(buf.freeze())
+}
+
+/// Offers each game's `rating` frame, encoded once, to every socket of both players.
+fn push_ratings(registry: &Registry, ratings: &[RatedGame]) {
+    for game in ratings {
+        let Some(frame) = rating_frame(game) else {
+            tracing::warn!(
+                game_id = game.game_id,
+                perf = game.perf,
+                "rated game with an unknown perf code; no rating push"
+            );
+            continue;
+        };
+        let [white, black] = game.users;
+        let mut conns = registry.conns_of(white);
+        if black != white {
+            conns.extend(registry.conns_of(black));
+        }
+        for conn in conns {
+            let _ = registry.try_send(conn, &frame);
+        }
     }
 }
 
@@ -593,6 +718,7 @@ impl<S: JournalStore> Driver<S> {
                 for &(shard, mark) in &batch.marks {
                     self.deps.shards[shard].shared.journal.commit(mark);
                 }
+                self.deps.backlog.archived();
                 self.shared.publish(None);
                 self.recovered();
                 Ok(Write::Done { more })
@@ -606,6 +732,18 @@ impl<S: JournalStore> Driver<S> {
     }
 
     fn take_all(&self) -> Taken {
+        self.deps.backlog.begin_take();
+        let taken = self.take_shards();
+        self.deps.backlog.end_take(
+            taken
+                .batch
+                .as_ref()
+                .and_then(|b| b.ended.iter().map(|e| e.end_ms).min()),
+        );
+        taken
+    }
+
+    fn take_shards(&self) -> Taken {
         let mut prepared = Prepared {
             records: Vec::new(),
             ended: Vec::new(),
@@ -703,6 +841,7 @@ impl<S: JournalStore> Driver<S> {
 
     fn book(&mut self, info: &CommitInfo) {
         self.deps.metrics.committed(info);
+        push_ratings(&self.deps.registry, &info.ratings);
         for q in &info.quarantined {
             tracing::error!(
                 game_id = q.game_id,
@@ -819,6 +958,7 @@ impl<S: JournalStore> Driver<S> {
                     for &(shard, mark) in &batch.marks {
                         self.deps.shards[shard].shared.journal.commit(mark);
                     }
+                    self.deps.backlog.archived();
                     self.shared.publish(None);
                     self.recovered();
                 }
@@ -909,15 +1049,35 @@ mod tests {
         admission: Arc<Admission>,
         metrics: Arc<StoreMetrics>,
         script: Script,
+        registry: Arc<Registry>,
+        backlog: Arc<ArchiveBacklog>,
+    }
+
+    #[test]
+    fn the_archive_backlog_is_unknown_during_a_take_and_clears_on_commit() {
+        let backlog = ArchiveBacklog::new(Vec::new());
+        assert_eq!(backlog.oldest_end_ms(), None);
+        backlog.begin_take();
+        assert_eq!(backlog.oldest_end_ms(), Some(0), "taking: assume the worst");
+        backlog.end_take(Some(7));
+        assert_eq!(backlog.oldest_end_ms(), Some(7));
+        backlog.begin_take();
+        backlog.end_take(None);
+        assert_eq!(backlog.oldest_end_ms(), Some(7), "still in flight");
+        backlog.archived();
+        assert_eq!(backlog.oldest_end_ms(), None);
     }
 
     impl Rig {
         fn new() -> Self {
+            let shared = Shared::new();
             Self {
-                shared: Shared::new(),
+                backlog: Arc::new(ArchiveBacklog::new(vec![Arc::clone(&shared)])),
+                shared,
                 admission: Admission::new(&Limits::default()),
                 metrics: StoreMetrics::new(Arc::new(CheckpointStats::default())),
                 script: Script::default(),
+                registry: Arc::new(Registry::new(1, 16, 1 << 20, 4)),
             }
         }
 
@@ -935,6 +1095,8 @@ mod tests {
                     metrics: Arc::clone(&self.metrics),
                     flush_wake: Arc::new(Notify::new()),
                     supervisor: Supervisor::detached(),
+                    registry: Arc::clone(&self.registry),
+                    backlog: Arc::clone(&self.backlog),
                 },
             )
         }
@@ -955,13 +1117,18 @@ mod tests {
         }
 
         fn push_end(&self, game: u64) {
+            self.push_ended(game, false);
+        }
+
+        /// An ended game of users 1 (white) and 2 (black).
+        fn push_ended(&self, game: u64, rated: bool) {
             let header = CreateRec {
                 game_id: game,
                 white: 1,
                 black: 2,
                 initial_cs: 100,
                 increment_cs: 0,
-                rated: false,
+                rated,
                 perf: 1,
                 start_ms: 0,
                 flags: 0,
@@ -975,6 +1142,7 @@ mod tests {
                 moves: Vec::new(),
                 clk_cs: Vec::new(),
                 rating_hints: [0, 0],
+                names: Some(["one".into(), "two".into()]),
             };
             self.shared
                 .journal
@@ -1150,6 +1318,64 @@ mod tests {
         );
         assert_eq!(m.commit_failures_total.load(Ordering::Relaxed), 0);
         assert!(!rig.admission.is_shedding_games());
+        handle.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_rating_frame_reaches_every_socket_of_both_players_only_after_the_commit() {
+        let rig = Rig::new();
+        let mut white = [rig.registry.register(1), rig.registry.register(1)];
+        let mut black = rig.registry.register(2);
+        let mut other = rig.registry.register(3);
+        rig.script.writes(Mode::Busy);
+        rig.push_ended(10, true);
+        rig.push_ended(11, false);
+        rig.push_ended(12, true);
+        assert_eq!(rig.backlog.oldest_end_ms(), Some(1), "buffered");
+        let handle = rig.start(cfg(), false);
+        rig.until("a failed write", || {
+            rig.script.0.write_calls.load(Ordering::SeqCst) >= 2
+        })
+        .await;
+        assert_eq!(rig.backlog.oldest_end_ms(), Some(1), "held for a retry");
+        for socket in white.iter_mut().chain([&mut black, &mut other]) {
+            assert!(socket.rx.try_recv().is_err(), "nothing before the commit");
+        }
+        rig.script.writes(Mode::Ok);
+        rig.until("archived", || {
+            rig.script.batches().iter().map(|b| b.1).sum::<usize>() == 3
+        })
+        .await;
+        rig.until("no backlog", || rig.backlog.oldest_end_ms().is_none())
+            .await;
+        let games = |socket: &mut crate::registry::Registration| {
+            let mut games = Vec::new();
+            while let Ok(frame) = socket.rx.try_recv() {
+                let v: serde_json::Value = serde_json::from_slice(&frame).unwrap();
+                assert_eq!(
+                    (v["t"].as_str(), v["d"]["st"].as_str()),
+                    (Some("rating"), Some("applied"))
+                );
+                assert_eq!(
+                    (v["d"]["w"]["u"].as_str(), v["d"]["b"]["delta"].as_i64()),
+                    (Some("1"), Some(-8))
+                );
+                assert_eq!(v["d"]["perf"], Perf::from_code(1).unwrap().name());
+                games.push(v["d"]["g"].as_str().unwrap().to_owned());
+            }
+            games
+        };
+        let want: Vec<String> = [10, 12]
+            .map(|g| String::from_utf8(GameId::new(g).unwrap().encode().to_vec()).unwrap())
+            .into();
+        for socket in white.iter_mut().chain([&mut black]) {
+            assert_eq!(
+                games(socket),
+                want,
+                "one frame per rated game, none for the casual one"
+            );
+        }
+        assert!(games(&mut other).is_empty(), "nobody else gets it");
         handle.stop().await.unwrap();
     }
 

@@ -18,7 +18,7 @@ use crate::{
     schema::{self, JOURNAL_TABLES, META_ACTIVE, META_ROTATING, meta_value},
     types::{
         CommitInfo, EndedGame, KIND_CREATE, KIND_END, KIND_MOVE, KIND_SNAPSHOT, QuarantineReason,
-        Quarantined, WriterStats,
+        Quarantined, RatedResult, WriterStats,
     },
     validate,
 };
@@ -250,9 +250,13 @@ impl Writer {
             insert_journal(&mut tx, self.active, &self.rows, &self.scratch).await?;
             for (game, archive) in ended {
                 match archive_game(&mut tx, game, archive).await? {
-                    Archived::New { rating_failed } => {
+                    Archived::New { rated } => {
                         info.archived += 1;
-                        info.rating_failures += usize::from(rating_failed);
+                        if let Some(rated) = rated {
+                            info.rating_failures +=
+                                usize::from(rated.result == RatedResult::Failed);
+                            info.ratings.push(rated);
+                        }
                     }
                     Archived::Replayed => info.replayed += 1,
                 }

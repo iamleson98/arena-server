@@ -183,6 +183,7 @@ fn ended_game(base: SnapshotRec, tail: Vec<MoveRec>, end: &EndRec) -> EndedGame 
         moves,
         clk_cs,
         rating_hints: [NO_HINT; 2],
+        names: None,
     }
 }
 

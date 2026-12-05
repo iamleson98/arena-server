@@ -8,6 +8,7 @@ use std::sync::Arc;
 use crate::archive_answer::ArchiveAnswer;
 use crate::conn::ConnCtx;
 use crate::lobby::LobbyStats;
+use crate::public::PubMetrics;
 use crate::shard::{MOVE_BOUNDS_US, Metrics as ShardMetrics, MoveLatencyTotals, Shared};
 use crate::store_metrics::StoreMetrics;
 
@@ -71,14 +72,16 @@ impl Out {
     }
 }
 
-/// The whole exposition: socket layer, game shards (summed), admission state, the lobby and,
-/// when there is a store, the archive answer task, the driver and checkpoint series.
+/// The whole exposition: socket layer, game shards (summed), admission state, the lobby, the
+/// public API and, when there is a store, the archive answer task, the driver and checkpoint
+/// series.
 pub fn render(
     ctx: &ConnCtx,
     shards: &[Arc<Shared>],
     store: Option<&StoreMetrics>,
     lobby: Option<&LobbyStats>,
     archive: Option<&ArchiveAnswer>,
+    public: Option<&PubMetrics>,
 ) -> String {
     let mut out = Out {
         text: String::with_capacity(8 * 1024),
@@ -89,7 +92,7 @@ pub fn render(
     for shard in shards {
         sum.add(&shard.metrics());
     }
-    let games: [(&'static str, u64); 14] = [
+    let games: [(&'static str, u64); 15] = [
         ("arena_game_moves_total", sum.moves),
         ("arena_game_created_total", sum.games_created),
         ("arena_game_recovered_total", sum.games_recovered),
@@ -102,6 +105,7 @@ pub fn render(
         ("arena_game_timers_fired_total", sum.timers_fired),
         ("arena_game_panics_total", sum.panics),
         ("arena_game_spectator_refused_total", sum.spectator_refused),
+        ("arena_game_guests_refused_total", sum.guests_refused),
         (
             "arena_game_recover_aborted_total",
             sum.games_recover_aborted,
@@ -123,11 +127,15 @@ pub fn render(
     out.series("arena_ready", None, u64::from(a.is_ready()));
     out.series("arena_draining", None, u64::from(a.is_draining()));
     out.series("arena_open_connections", None, a.open() as u64);
+    out.series("arena_open_guests", None, a.guests() as u64);
     if let Some(lobby) = lobby {
         lobby.visit(|n, l, v| out.series(n, l, v));
     }
     if let Some(archive) = archive {
         archive.visit(|n, l, v| out.series(n, l, v));
+    }
+    if let Some(public) = public {
+        public.visit(|n, l, v| out.series(n, l, v));
     }
     if let Some(store) = store {
         store.visit(|n, l, v| out.series(n, l, v));

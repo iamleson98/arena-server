@@ -1,4 +1,5 @@
-//! The game-end part of a batch transaction: archive row, `user_game` rows, Glicko-2 update.
+//! The game-end part of a batch transaction: archive row, `user_game` rows, Glicko-2 update,
+//! player names.
 
 use arena_core::{
     codec::Outcome,
@@ -10,7 +11,10 @@ use sqlx::{Row, SqliteConnection};
 
 use crate::{
     error::StoreError,
-    types::{EndedGame, RATING_APPLIED, RATING_FAILED, RATING_UNRATED, from_i64, to_i64},
+    types::{
+        EndedGame, RATING_APPLIED, RATING_FAILED, RATING_UNRATED, RatedGame, RatedResult,
+        RatedSide, from_i64, to_i64,
+    },
 };
 
 pub(crate) const GAME_EXISTS: &str = "SELECT 1 FROM game WHERE id = ?";
@@ -37,11 +41,17 @@ const UPSERT_RATING: &str = "INSERT INTO rating(user_id, perf, mu_display, rd, s
     ON CONFLICT(user_id, perf) DO UPDATE SET mu_display = excluded.mu_display, rd = excluded.rd, \
     sigma = excluded.sigma, nb = excluded.nb, last_ms = excluded.last_ms";
 
+/// A name is replaced only by one from a game that ended no earlier, so a game archived late
+/// cannot bring back an old name.
+const UPSERT_PLAYER: &str = "INSERT INTO player(user_id, name, updated_ms) VALUES (?,?,?) \
+    ON CONFLICT(user_id) DO UPDATE SET name = excluded.name, updated_ms = excluded.updated_ms \
+    WHERE excluded.updated_ms >= player.updated_ms";
+
 /// What happened to one ended game.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Archived {
-    /// Archived; `rating_failed` when the rating update was refused.
-    New { rating_failed: bool },
+    /// Archived; `rated` is set for a rated game with a result (applied or failed).
+    New { rated: Option<RatedGame> },
     /// The archive row already existed: nothing was written.
     Replayed,
 }
@@ -149,6 +159,15 @@ async fn store_rating(
     Ok(())
 }
 
+fn rated_side(update: &Update) -> RatedSide {
+    RatedSide {
+        before: update.change.before,
+        after: update.new.display(),
+        rd: update.new.rd_display(),
+        delta: update.change.delta,
+    }
+}
+
 fn change_columns(change: Option<&RatingChange>) -> [Option<i64>; 3] {
     match change {
         Some(c) => [
@@ -233,7 +252,27 @@ pub(crate) async fn archive_game(
         store_rating(conn, white, perf, &w.new).await?;
         store_rating(conn, black, perf, &b.new).await?;
     }
+    if let Some(names) = &ended.names {
+        for (user, name) in [(white, &names[0]), (black, &names[1])] {
+            sqlx::query(UPSERT_PLAYER)
+                .bind(user)
+                .bind(&**name)
+                .bind(end_ms)
+                .execute(&mut *conn)
+                .await?;
+        }
+    }
+    let result = match &plan {
+        Plan::Unrated => None,
+        Plan::Failed => Some(RatedResult::Failed),
+        Plan::Applied(w, b) => Some(RatedResult::Applied([rated_side(w), rated_side(b)])),
+    };
     Ok(Archived::New {
-        rating_failed: matches!(plan, Plan::Failed),
+        rated: result.map(|result| RatedGame {
+            game_id: h.game_id,
+            perf: h.perf,
+            users: [h.white, h.black],
+            result,
+        }),
     })
 }

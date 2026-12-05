@@ -164,6 +164,11 @@ impl Outcome {
     }
 }
 
+/// [`CreateRec::flags`] bit: the game came from a direct challenge, not the lobby pool.
+pub const FLAG_CHALLENGE: u8 = 1 << 0;
+/// [`CreateRec::flags`] bit: the game is a rematch of an earlier game between the same pair.
+pub const FLAG_REMATCH: u8 = 1 << 1;
+
 /// Header written when a game is created.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateRec {
@@ -176,6 +181,8 @@ pub struct CreateRec {
     /// Perf (rating category) code assigned by the caller.
     pub perf: u8,
     pub start_ms: u64,
+    /// Origin bits: [`FLAG_CHALLENGE`], [`FLAG_REMATCH`]; the other bits are 0. Games created
+    /// before the bits existed read 0 (from the lobby pool). The codec stores the byte as is.
     pub flags: u8,
     /// Seek or challenge this game came from (0 if none).
     pub source_id: u64,

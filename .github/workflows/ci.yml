@@ -72,6 +72,10 @@ jobs:
       - name: Raise file descriptor limit (socket tests)
         run: ulimit -n 65536
       - run: cargo test --locked -p arena-core -p arena-store -p arena-server -p arena-bot
+      # The viewer is plain ES modules with no build step; the runner's preinstalled Node runs
+      # its tests.
+      - name: Viewer tests (node)
+        run: node --test crates/arena-server/viewer/tests/
 
   long:
     name: long simulation (nightly or manual)
@@ -99,7 +103,7 @@ jobs:
     # The schedule runs the bigger nightly sizes; every other trigger the runner scale
     # (4 vCPU, 16 GB: about 600 games and 1,500 sockets). The full 5,000-game soak is run by the
     # owner on the VPS (docs/RUNBOOK.md "Load test").
-    timeout-minutes: ${{ github.event_name == 'schedule' && 75 || 40 }}
+    timeout-minutes: ${{ github.event_name == 'schedule' && 90 || 55 }}
     env:
       GAMES: ${{ github.event_name == 'schedule' && '1500' || inputs.games || '600' }}
       DURATION_S: ${{ github.event_name == 'schedule' && '480' || inputs.duration_s || '240' }}
@@ -145,6 +149,30 @@ jobs:
             --work-dir work/games --games "$GAMES" --duration-s "$DURATION_S" --drain-s 180 \
             --max-plies 60 --reconnect-prob 0.005 --loss-window-ms "$LOSS_WINDOW_MS" \
             --report artifacts/games.json --ledger ledgers/games.jsonl
+      # Guests on `/watch` and the public API beside the players (D-52, D-54). The loopback
+      # config raises `guest_per_ip`, the `[pub]` per-network rate and `max_guests_per_game`
+      # (every client shares one address); the report says so. The players' move round trip p99
+      # must stay within 1.5x of the S2 run above.
+      - name: S8 audience
+        if: ${{ !cancelled() && inputs.scenarios != 'false' }}
+        timeout-minutes: 16
+        run: |
+          ulimit -n 65536
+          mkdir -p artifacts ledgers
+          status=0
+          ./target/release/arena-bot run audience --server-bin target/release/arena \
+            --work-dir work/audience --games 300 --hot-guests 1000 --spread-guests 2000 \
+            --duration-s 240 --drain-s 120 --max-plies 60 --pub-rate 200 --pub-probe-s 20 \
+            --loss-window-ms "$LOSS_WINDOW_MS" \
+            --report artifacts/audience.json --ledger ledgers/audience.jsonl || status=$?
+          if [ -f artifacts/games.json ] && [ -f artifacts/audience.json ]; then
+            ./target/release/arena-bot compare --base artifacts/games.json \
+              --run artifacts/audience.json --max-ratio 1.5 || status=1
+          else
+            echo "::error::S2 or S8 left no report: the move round trips were not compared"
+            status=1
+          fi
+          exit "$status"
       - name: S4 crash and restart (SIGKILL)
         if: ${{ !cancelled() && inputs.scenarios != 'false' }}
         timeout-minutes: 12

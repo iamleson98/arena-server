@@ -23,11 +23,17 @@ pub use checkpoint::{
 };
 pub use config::{CheckpointConfig, PAGE_SIZE, StoreConfig};
 pub use error::{ErrorClass, StoreError};
-pub use reader::{ArchivedGame, GameCursor, GameEnd, GameSummary, MAX_PAGE, Reader};
+pub use reader::{
+    ArchivedGame, GameCursor, GameEnd, GameSummary, LEADERBOARD_SCAN, LeaderRow, LeaderboardQuery,
+    MAX_PAGE, MAX_SEASON_PAGE, Reader,
+};
 pub use recovery::{RecoveredGame, Recovery, RecoveryStats};
 pub use rotation::{RotationBegun, RotationFinished, Rotator};
 pub use schema::SCHEMA_VERSION;
-pub use types::{CommitInfo, EndedGame, QuarantineReason, Quarantined, RatingOutcome, WriterStats};
+pub use types::{
+    CommitInfo, EndedGame, QuarantineReason, Quarantined, RatedGame, RatedResult, RatedSide,
+    RatingOutcome, WriterStats,
+};
 pub use writer::Writer;
 
 /// All four handles of one database.

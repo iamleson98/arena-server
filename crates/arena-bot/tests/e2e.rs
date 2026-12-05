@@ -55,6 +55,7 @@ fn cfg(ledger: std::path::PathBuf) -> RunCfg {
         server_stats_cmd: None,
         defer_verify: false,
         attach: None,
+        audience: None,
     }
 }
 

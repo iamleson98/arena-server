@@ -26,6 +26,8 @@ pub struct Metrics {
     pub upgrades_total: AtomicU64,
     /// Authenticated sockets (gauge).
     pub sockets: AtomicU64,
+    /// Guest sockets on `/watch` (gauge).
+    pub guest_sockets: AtomicU64,
     pub auth_ticket_total: AtomicU64,
     pub auth_resume_total: AtomicU64,
     /// Authentication failures by coarse reason (the client only sees 4401).
@@ -48,6 +50,10 @@ pub struct Metrics {
 
 pub fn inc(counter: &AtomicU64) {
     counter.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn add(counter: &AtomicU64, n: u64) {
+    counter.fetch_add(n, Ordering::Relaxed);
 }
 
 /// Decrements a gauge, never below zero.
@@ -88,7 +94,7 @@ impl Metrics {
         &self,
         mut f: impl FnMut(&'static str, Option<(&'static str, &'static str)>, u64),
     ) {
-        let plain: [(&'static str, &AtomicU64); 15] = [
+        let plain: [(&'static str, &AtomicU64); 16] = [
             ("arena_conn_accepted_total", &self.accepted_total),
             ("arena_conn_accept_errors_total", &self.accept_errors_total),
             ("arena_conn_tls_failed_total", &self.tls_failed_total),
@@ -96,6 +102,7 @@ impl Metrics {
             ("arena_conn_handshaking", &self.handshaking),
             ("arena_conn_upgrades_total", &self.upgrades_total),
             ("arena_conn_sockets", &self.sockets),
+            ("arena_conn_guest_sockets", &self.guest_sockets),
             ("arena_conn_auth_ticket_total", &self.auth_ticket_total),
             ("arena_conn_auth_resume_total", &self.auth_resume_total),
             ("arena_conn_frames_in_total", &self.frames_in_total),
@@ -150,7 +157,7 @@ mod tests {
         m.visit(|name, label, value| seen.push((name, label, value)));
         assert_eq!(
             seen.len(),
-            16 + Refusal::ALL.len() + Reject::ALL.len() + CloseReason::ALL.len()
+            17 + Refusal::ALL.len() + Reject::ALL.len() + CloseReason::ALL.len()
         );
         let value = |name: &str, label: Option<(&str, &str)>| {
             seen.iter()

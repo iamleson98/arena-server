@@ -193,7 +193,8 @@ impl ConnShared {
 struct Entry {
     tx: mpsc::Sender<Bytes>,
     shared: Arc<ConnShared>,
-    user: u64,
+    /// `None` for a guest socket: it is in no user's list.
+    user: Option<u64>,
 }
 
 impl Entry {
@@ -289,7 +290,7 @@ impl Registry {
         u32::try_from(self.epoch.elapsed().as_secs()).unwrap_or(u32::MAX)
     }
 
-    /// Authenticated sockets right now.
+    /// Registered sockets right now: authenticated players and guests.
     pub fn len(&self) -> usize {
         self.live.load(Ordering::Relaxed)
     }
@@ -313,34 +314,7 @@ impl Registry {
     /// Adds a socket of `user`. Beyond the per-user cap the oldest socket without a game is
     /// told to close (4409).
     pub fn register(&self, user: u64) -> Registration {
-        let shard_ix = self.next.fetch_add(1, Ordering::Relaxed) & self.mask;
-        let (tx, rx) = mpsc::channel(self.queue_depth);
-        let shared = Arc::new(ConnShared::new(self.now_s()));
-        let entry = Entry {
-            tx,
-            shared: Arc::clone(&shared),
-            user,
-        };
-        let conn = {
-            let mut shard = lock(&self.shards[shard_ix as usize]);
-            let slot_ix = match shard.free.pop() {
-                Some(ix) => ix,
-                None => {
-                    shard.slots.push(Slot {
-                        generation: 1,
-                        entry: None,
-                    });
-                    u32::try_from(shard.slots.len() - 1).unwrap_or(u32::MAX)
-                }
-            };
-            let slot = &mut shard.slots[slot_ix as usize];
-            slot.entry = Some(entry);
-            ConnRef {
-                idx: (slot_ix << self.bits) | shard_ix,
-                generation: slot.generation,
-            }
-        };
-        self.live.fetch_add(1, Ordering::Relaxed);
+        let (conn, rx, shared) = self.insert(Some(user));
         let mut evicted = 0;
         {
             let mut users = lock(self.user_shard(user));
@@ -371,6 +345,52 @@ impl Registry {
         }
     }
 
+    /// Adds a guest socket (`GET /watch`, D-52): it belongs to no user, so it is in no per-user
+    /// list, counts against no user's cap and is never addressed by user (`newest_conn`,
+    /// `close_user`). Shard frames, sweeps, the drain broadcast and `close_all` reach it like any
+    /// socket.
+    pub fn register_guest(&self) -> Registration {
+        let (conn, rx, shared) = self.insert(None);
+        Registration {
+            conn,
+            rx,
+            shared,
+            evicted: 0,
+        }
+    }
+
+    fn insert(&self, user: Option<u64>) -> (ConnRef, mpsc::Receiver<Bytes>, Arc<ConnShared>) {
+        let shard_ix = self.next.fetch_add(1, Ordering::Relaxed) & self.mask;
+        let (tx, rx) = mpsc::channel(self.queue_depth);
+        let shared = Arc::new(ConnShared::new(self.now_s()));
+        let entry = Entry {
+            tx,
+            shared: Arc::clone(&shared),
+            user,
+        };
+        let conn = {
+            let mut shard = lock(&self.shards[shard_ix as usize]);
+            let slot_ix = match shard.free.pop() {
+                Some(ix) => ix,
+                None => {
+                    shard.slots.push(Slot {
+                        generation: 1,
+                        entry: None,
+                    });
+                    u32::try_from(shard.slots.len() - 1).unwrap_or(u32::MAX)
+                }
+            };
+            let slot = &mut shard.slots[slot_ix as usize];
+            slot.entry = Some(entry);
+            ConnRef {
+                idx: (slot_ix << self.bits) | shard_ix,
+                generation: slot.generation,
+            }
+        };
+        self.live.fetch_add(1, Ordering::Relaxed);
+        (conn, rx, shared)
+    }
+
     /// Removes a socket. Its slot gets a new generation, so late frames for it are dropped.
     pub fn remove(&self, conn: ConnRef) {
         let (shard, slot_ix) = self.locate(conn);
@@ -390,6 +410,9 @@ impl Registry {
             entry.user
         };
         self.live.fetch_sub(1, Ordering::Relaxed);
+        let Some(user) = user else {
+            return;
+        };
         let mut users = lock(self.user_shard(user));
         if let Some(conns) = users.get_mut(&user) {
             conns.retain(|c| c.conn != conn);
@@ -570,6 +593,7 @@ impl ConnSink for RegistrySink {
                 game_id,
                 handle,
             } => self.registry.bind(conn, game_id, handle),
+            Notice::SubRefused { conn, game_id } => self.registry.release_sub(conn, game_id),
             other => (self.notices)(other),
         }
     }
@@ -718,6 +742,35 @@ mod tests {
         let mut set = ShardSet::default();
         a.shared.collect_bound_shards(&mut set);
         assert_eq!(set.iter().collect::<Vec<_>>(), vec![5, 9]);
+    }
+
+    #[test]
+    fn guests_are_in_no_user_list_and_leave_cleanly() {
+        let r = registry(1);
+        let guests: Vec<_> = (0..5).map(|_| r.register_guest()).collect();
+        assert!(guests.iter().all(|g| g.evicted == 0));
+        assert_eq!(r.len(), 5);
+        let player = r.register(7);
+        assert_eq!(player.evicted, 0, "guests never count against a user's cap");
+        assert_eq!(r.conns_of(7), vec![player.conn]);
+        assert_eq!(r.close_user(7, CloseReason::Revoked), 1);
+        assert!(guests.iter().all(|g| g.shared.close_reason().is_none()));
+        assert_eq!(
+            r.try_send(guests[0].conn, &Bytes::from_static(b"x")),
+            Delivery::Sent,
+            "shard frames reach a guest"
+        );
+        assert_eq!(
+            r.close_all(CloseReason::Draining),
+            5,
+            "the guests; the revoked player is closing already"
+        );
+        for g in &guests {
+            r.remove(g.conn);
+        }
+        r.remove(player.conn);
+        assert!(r.is_empty());
+        assert!(r.users.iter().all(|u| lock(u).is_empty()));
     }
 
     #[test]

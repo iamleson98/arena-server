@@ -66,6 +66,9 @@ pub struct PlayStats {
     pub server_errs: BTreeMap<String, u64>,
     pub parse_errors: u64,
     pub mirror_errors: u64,
+    /// `rating` frames the players received (D-57).
+    #[serde(default)]
+    pub rating_frames: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -110,6 +113,71 @@ pub struct StormStats {
     pub login_rejects: u64,
 }
 
+/// The audience scenario (S8): guests on `/watch` and the public HTTP API beside the players.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AudienceStats {
+    /// Bot and server on one host: the config was raised for one address (`guest_per_ip`,
+    /// the `[pub]` per-network rate, `max_guests_per_game`) and the fan-out times compare the
+    /// server's `ts` with this host's clock.
+    pub loopback: bool,
+    pub hot_guests: u64,
+    pub spread_guests: u64,
+    pub hot_games: u64,
+    pub guests_peak: i64,
+    pub guest_connects: u64,
+    pub guest_connect_failures: u64,
+    /// Reading guests refused (`503` or `4503`) outside the cap probe.
+    pub guest_refused: u64,
+    pub frames: u64,
+    pub parse_errors: u64,
+    pub violations: u64,
+    pub violation_examples: Vec<String>,
+    pub fanout_hot: Percentiles,
+    pub fanout_all: Percentiles,
+    pub closes: BTreeMap<String, u64>,
+    pub closed_4408: u64,
+    pub errs: BTreeMap<String, u64>,
+    pub storm: JoinStorm,
+    pub cap: CapProbe,
+    pub public: PubProbe,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct JoinStorm {
+    pub guests: u64,
+    pub window_s: f64,
+    pub got_full: u64,
+    /// From the start of the connect to the first `full`.
+    pub full_ms: Percentiles,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct CapProbe {
+    pub cap: u64,
+    /// Guest sockets open on the server before the probe (`arena_conn_guest_sockets`).
+    pub open_before: u64,
+    pub tried: u64,
+    pub accepted: u64,
+    pub refused: u64,
+    pub failed: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PubProbe {
+    pub rate_per_s: u32,
+    pub seconds: f64,
+    /// The server's per-network rate: 429s are expected when the probe goes beyond it.
+    pub net_rate_per_s: u32,
+    pub requests: u64,
+    pub statuses: BTreeMap<String, u64>,
+    pub latency: Percentiles,
+    pub games_probed: u64,
+    pub store_reads: u64,
+    /// What the refreshes and the first miss of each probed game may read in the window.
+    pub store_reads_allowed: u64,
+    pub store_reads_per_s: f64,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Host {
     pub os: String,
@@ -147,6 +215,8 @@ pub struct RunReport {
     pub crash: Option<CrashStats>,
     pub slow: Option<SlowStats>,
     pub storm: Option<StormStats>,
+    #[serde(default)]
+    pub audience: Option<AudienceStats>,
     /// Scenario level failures (not verifier violations): sockets that did not connect, slow
     /// readers that were never closed, clients that never came back.
     pub failures: Vec<String>,
@@ -329,6 +399,60 @@ impl RunReport {
                     c.login_rejects
                 ),
             );
+        }
+        if let Some(a) = &self.audience {
+            line(
+                &mut out,
+                format!(
+                    "audience{}: {} hot + {} spread guests (peak {}), {} hot games, {} frames, {} v violations, {} closed 4408, {} refused",
+                    if a.loopback { " (loopback run)" } else { "" },
+                    a.hot_guests,
+                    a.spread_guests,
+                    a.guests_peak,
+                    a.hot_games,
+                    a.frames,
+                    a.violations,
+                    a.closed_4408,
+                    a.guest_refused
+                ),
+            );
+            line(
+                &mut out,
+                format!(
+                    "fan-out: hot p50 {:.1} p99 {:.1} ms, all p50 {:.1} p99 {:.1} ms; join storm {}/{} full in {:.0} s, p99 {:.0} ms",
+                    a.fanout_hot.p50_ms,
+                    a.fanout_hot.p99_ms,
+                    a.fanout_all.p50_ms,
+                    a.fanout_all.p99_ms,
+                    a.storm.got_full,
+                    a.storm.guests,
+                    a.storm.window_s,
+                    a.storm.full_ms.p99_ms
+                ),
+            );
+            line(
+                &mut out,
+                format!(
+                    "cap probe: cap {}, {} open before, {} tried, {} accepted, {} refused, {} failed; /pub: {} req at {}/s over {:.0} s, statuses {:?}, p99 {:.1} ms, store reads {} (allowed {}, {:.2}/s)",
+                    a.cap.cap,
+                    a.cap.open_before,
+                    a.cap.tried,
+                    a.cap.accepted,
+                    a.cap.refused,
+                    a.cap.failed,
+                    a.public.requests,
+                    a.public.rate_per_s,
+                    a.public.seconds,
+                    a.public.statuses,
+                    a.public.latency.p99_ms,
+                    a.public.store_reads,
+                    a.public.store_reads_allowed,
+                    a.public.store_reads_per_s
+                ),
+            );
+            for example in &a.violation_examples {
+                line(&mut out, format!("  {example}"));
+            }
         }
         for failure in &self.failures {
             line(&mut out, format!("FAILURE: {failure}"));

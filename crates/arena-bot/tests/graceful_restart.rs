@@ -69,6 +69,7 @@ fn cfg(ledger: std::path::PathBuf) -> RunCfg {
         // The stop comes from the test: the ledger is checked afterwards with that kill.
         defer_verify: true,
         attach: None,
+        audience: None,
     }
 }
 

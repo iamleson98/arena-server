@@ -587,7 +587,7 @@ impl Sim {
                 self.evicted.push((*game_id, *handle));
                 self.handles.remove(game_id);
             }
-            Notice::Ended { .. } => {}
+            Notice::Ended { .. } | Notice::SubRefused { .. } => {}
             Notice::SubMiss { .. } => self.fail("the sim never asks for an archived game"),
             Notice::EndDurable { .. } => self.fail("EndDurable must travel gated"),
             Notice::CreateRefused { game_id, why } => {
@@ -1098,6 +1098,7 @@ impl Sim {
                 conn,
                 game_id,
                 user: Some(user),
+                guest: false,
             },
         );
     }
@@ -1112,6 +1113,7 @@ impl Sim {
                 conn,
                 game_id,
                 user: None,
+                guest: false,
             },
         );
         if self.rng.chance(600) {

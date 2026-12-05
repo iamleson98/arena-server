@@ -15,7 +15,8 @@ use arena_bot::ledger::{Kill, assign_epochs};
 use arena_bot::report::RunReport;
 use arena_bot::rest::Api;
 use arena_bot::scenario::{
-    RunCfg, Scenario, read_close_log, read_feed_baseline, read_ledger, run, verify_ledger,
+    AudienceCfg, RunCfg, Scenario, read_close_log, read_feed_baseline, read_ledger, run,
+    verify_ledger,
 };
 use arena_bot::verify::Opts;
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -41,6 +42,9 @@ enum Cmd {
     Verify(VerifyArgs),
     /// Print the text summary of JSON reports.
     Report(ReportArgs),
+    /// Compare the players' move round trip p99 of a run with a baseline run (exit 1 when it
+    /// is more than `--max-ratio` times the baseline's).
+    Compare(CompareArgs),
 }
 
 #[derive(Args)]
@@ -59,6 +63,35 @@ struct GenArgs {
     /// remote server with `--ca-cert` instead of skipping verification.
     #[arg(long = "san")]
     san: Vec<String>,
+    #[command(flatten)]
+    guests: GuestLimits,
+}
+
+/// `[spectate]` and `[pub]` values of a generated config (default: the server's, and guest
+/// sockets a share of `max_sockets`).
+#[derive(Args)]
+struct GuestLimits {
+    #[arg(long)]
+    max_guest_sockets: Option<usize>,
+    #[arg(long)]
+    guest_per_ip: Option<usize>,
+    #[arg(long)]
+    max_guests_per_game: Option<usize>,
+    /// `pub.rate_per_s`: public requests per second per network.
+    #[arg(long)]
+    pub_rate_per_s: Option<u32>,
+    #[arg(long)]
+    pub_rate_burst: Option<u32>,
+}
+
+impl GuestLimits {
+    fn apply(&self, spec: &mut GenSpec) {
+        spec.max_guest_sockets = self.max_guest_sockets.or(spec.max_guest_sockets);
+        spec.guest_per_ip = self.guest_per_ip.or(spec.guest_per_ip);
+        spec.max_guests_per_game = self.max_guests_per_game.or(spec.max_guests_per_game);
+        spec.pub_rate_per_s = self.pub_rate_per_s.or(spec.pub_rate_per_s);
+        spec.pub_rate_burst = self.pub_rate_burst.or(spec.pub_rate_burst);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -68,6 +101,8 @@ enum ScenarioArg {
     Crash,
     Slow,
     Storm,
+    /// S8: players, guests on one hot game and over the others, a cap probe and a `/pub` probe.
+    Audience,
 }
 
 #[derive(Args)]
@@ -151,8 +186,9 @@ struct RunArgs {
         default_value = "60+0:3,180+2:5,600+5:2"
     )]
     tc_mix: String,
-    #[arg(long, default_value_t = 0.7)]
-    rated_fraction: f64,
+    /// Share of rated games (default 0.7; audience: 1, guests watch rated games only).
+    #[arg(long)]
+    rated_fraction: Option<f64>,
     /// Median think time and the shape of the log-normal around it.
     #[arg(long, env = "ARENA_BOT_THINK_MS", default_value_t = 1500.0)]
     think_median_ms: f64,
@@ -204,6 +240,55 @@ struct RunArgs {
     rotation_period_ms: u64,
     #[arg(long, default_value = "info")]
     server_log_level: String,
+    /// audience: guests on the hot game, all joining within `--storm-window-s`.
+    #[arg(long, default_value_t = 1_000)]
+    hot_guests: usize,
+    /// audience: guests spread over the other live rated games.
+    #[arg(long, default_value_t = 2_000)]
+    spread_guests: usize,
+    /// audience: the server's `spectate.max_guest_sockets` (local run: written into the config,
+    /// default hot + spread + 200; attached: default the server default 3000).
+    #[arg(long)]
+    guest_cap: Option<usize>,
+    /// audience: guest sockets the cap probe opens beyond the cap; all of them must be refused.
+    #[arg(long, default_value_t = 100)]
+    cap_extra: usize,
+    /// audience: `/pub` requests per second and for how many seconds.
+    #[arg(long, default_value_t = 200)]
+    pub_rate: u32,
+    #[arg(long, default_value_t = 20)]
+    pub_probe_s: u64,
+    /// audience: the server's `pub.rate_per_s` (local run: written into the config, default
+    /// twice `--pub-rate` so the probe is served; attached: default the server default 100).
+    #[arg(long)]
+    pub_net_rate: Option<u32>,
+    /// audience: the server's `pub.lb_refresh_s`.
+    #[arg(long, default_value_t = 60)]
+    lb_refresh_s: u64,
+    /// audience (local run): `spectate.guest_per_ip` and `max_guests_per_game` (defaults: room
+    /// for every guest of the run on one address and on the hot game).
+    #[arg(long)]
+    guest_per_ip: Option<usize>,
+    #[arg(long)]
+    max_guests_per_game: Option<usize>,
+    #[arg(long, default_value_t = 250.0)]
+    max_hot_fanout_p99_ms: f64,
+    #[arg(long, default_value_t = 500.0)]
+    max_fanout_p99_ms: f64,
+    #[arg(long, default_value_t = 2_000.0)]
+    max_storm_p99_ms: f64,
+}
+
+#[derive(Args)]
+struct CompareArgs {
+    /// The reference run (a `games` report).
+    #[arg(long)]
+    base: PathBuf,
+    /// The run to check (an `audience` report).
+    #[arg(long)]
+    run: PathBuf,
+    #[arg(long, default_value_t = 1.5)]
+    max_ratio: f64,
 }
 
 #[derive(Args)]
@@ -257,6 +342,7 @@ fn build_cfg(a: &RunArgs, command: String) -> Result<RunCfg, String> {
         ScenarioArg::Crash => Scenario::Crash,
         ScenarioArg::Slow => Scenario::Slow,
         ScenarioArg::Storm => Scenario::Storm,
+        ScenarioArg::Audience => Scenario::Audience,
     };
     let weights: Vec<f64> = a
         .plan_weights
@@ -276,7 +362,13 @@ fn build_cfg(a: &RunArgs, command: String) -> Result<RunCfg, String> {
     let play = PlayCfg {
         seed: a.seed,
         tcs: parse_tcs(&a.tc_mix)?,
-        rated_fraction: a.rated_fraction,
+        rated_fraction: a
+            .rated_fraction
+            .unwrap_or(if scenario == Scenario::Audience {
+                1.0
+            } else {
+                0.7
+            }),
         think_median_ms: a.think_median_ms,
         think_sigma: a.think_sigma,
         plan_weights,
@@ -317,6 +409,29 @@ fn build_cfg(a: &RunArgs, command: String) -> Result<RunCfg, String> {
         server_stats_cmd: a.server_stats_cmd.clone(),
         defer_verify: a.defer_verify,
         attach: None,
+        audience: (scenario == Scenario::Audience).then(|| AudienceCfg {
+            hot_guests: a.hot_guests,
+            spread_guests: a.spread_guests,
+            storm_window: Duration::from_secs(a.storm_window_s),
+            guest_cap: a.guest_cap.unwrap_or(if a.attach.is_some() {
+                3_000
+            } else {
+                a.hot_guests + a.spread_guests + 200
+            }),
+            cap_extra: a.cap_extra,
+            pub_rate_per_s: a.pub_rate,
+            pub_seconds: a.pub_probe_s,
+            net_rate_per_s: a.pub_net_rate.unwrap_or(if a.attach.is_some() {
+                100
+            } else {
+                a.pub_rate.saturating_mul(2)
+            }),
+            lb_refresh_s: a.lb_refresh_s,
+            loopback: a.attach.is_none(),
+            max_hot_fanout_p99_ms: a.max_hot_fanout_p99_ms,
+            max_fanout_p99_ms: a.max_fanout_p99_ms,
+            max_storm_p99_ms: a.max_storm_p99_ms,
+        }),
     })
 }
 
@@ -359,13 +474,20 @@ async fn cmd_run(args: RunArgs) -> Result<bool, String> {
     let command = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
     let attach = attach_spec(&args)?;
     let mut cfg = build_cfg(&args, command)?;
-    let sockets = cfg.games * 2 + cfg.idle_sockets + cfg.spectators + cfg.slow_spectators;
-    let max_sockets = sockets + sockets / 5 + 200;
+    let mut sockets = cfg.games * 2 + cfg.idle_sockets + cfg.spectators + cfg.slow_spectators;
+    let mut max_sockets = sockets + sockets / 5 + 200;
+    if let Some(a) = &cfg.audience {
+        // Guests, the cap probe and the public HTTP connections come on top of the players,
+        // beside the handshake reserve (the server's config check).
+        sockets += a.guest_cap + a.cap_extra + a.pub_rate_per_s as usize;
+        max_sockets += a.guest_cap + 1024 + 2_000;
+    }
+    let held = sockets + sockets / 5 + 200;
     // A local run holds both ends of every socket, an attached one only its own.
     let needed = if attach.is_some() {
-        max_sockets + 600
+        held + 600
     } else {
-        2 * max_sockets + 600
+        2 * held + 600
     };
     if let Some(soft) = proc::nofile_soft()
         && soft < needed as u64
@@ -412,6 +534,19 @@ async fn cmd_run(args: RunArgs) -> Result<bool, String> {
     spec.shards = args.shards;
     spec.rotation_period_ms = args.rotation_period_ms;
     spec.log_level = args.server_log_level.clone();
+    if let Some(a) = &cfg.audience {
+        spec.max_guest_sockets = Some(a.guest_cap);
+        spec.guest_per_ip = Some(
+            args.guest_per_ip
+                .unwrap_or(a.guest_cap + a.cap_extra + 1_000),
+        );
+        spec.max_guests_per_game = Some(
+            args.max_guests_per_game
+                .unwrap_or((a.hot_guests + a.spread_guests).max(2_000)),
+        );
+        spec.pub_rate_per_s = Some(a.net_rate_per_s);
+        spec.pub_rate_burst = Some(a.net_rate_per_s.saturating_mul(2));
+    }
     let generated = generate(&spec)?;
     let target = generated.target(false)?;
     let bin = args
@@ -532,6 +667,30 @@ fn cmd_report(args: &ReportArgs) -> Result<bool, String> {
     Ok(ok)
 }
 
+fn cmd_compare(args: &CompareArgs) -> Result<bool, String> {
+    let read = |path: &PathBuf| -> Result<RunReport, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+    };
+    let (base, run) = (read(&args.base)?, read(&args.run)?);
+    let (b, r) = (&base.play.move_rtt, &run.play.move_rtt);
+    if b.count == 0 || r.count == 0 {
+        return Err("a report has no move round trips to compare".to_owned());
+    }
+    let ratio = r.p99_ms / b.p99_ms.max(0.001);
+    let ok = ratio <= args.max_ratio;
+    println!(
+        "move round trip p99: {} {:.1} ms vs {} {:.1} ms: {ratio:.2}x (limit {}x) {}",
+        run.scenario,
+        r.p99_ms,
+        base.scenario,
+        b.p99_ms,
+        args.max_ratio,
+        if ok { "PASS" } else { "FAIL" }
+    );
+    Ok(ok)
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -552,6 +711,7 @@ fn main() -> ExitCode {
                 spec.rotation_period_ms = a.rotation_period_ms;
                 spec.log_level = a.log_level;
                 spec.san = a.san;
+                a.guests.apply(&mut spec);
                 let generated = generate(&spec)?;
                 println!(
                     "{}",
@@ -563,6 +723,7 @@ fn main() -> ExitCode {
             Cmd::Run(a) => cmd_run(*a).await,
             Cmd::Verify(a) => cmd_verify(a).await,
             Cmd::Report(a) => cmd_report(&a),
+            Cmd::Compare(a) => cmd_compare(&a),
         }
     });
     match result {
