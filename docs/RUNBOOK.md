@@ -526,3 +526,27 @@ delete the `[[auth.keys]]` entry from the node when the testing is over.
 Not covered: IPv6, an admin listener behind HTTPS (tunnel it), the S4 crash driven by the bot itself,
 and a node that other people are playing on (the bot refuses live games at the start and would count
 theirs as unknown).
+
+## 12. Running a season (D-56)
+
+1. **Define it before it starts.** Add a `[[season]]` block to `arena.toml` (`id`, `name`, `perf`,
+   `start_ms`, `end_ms` and the rules, PROTOCOL section 8), publish the rules to the players and
+   restart the server (`systemctl restart arena`; recovery keeps every live game). Check
+   `GET /pub/v1/seasons` lists it.
+2. **Never change the rules once `start_ms` has passed.** The standings are recomputed from the
+   archive at every start with the rules in the file: an edit rewrites the whole season,
+   retroactively. To correct an error, announce it, end the season and start a new one.
+   The `id` must stay the same for the whole season.
+3. **During the season** watch `GET /api/v1/seasons/{id}/standings` (it also lists the players not
+   yet eligible and what they miss) and `arena_season_late_rows_total`: anything above 0 means a
+   game inside the window was archived after the standings went final, and they were recomputed.
+4. **Before the trophy.** The standings are only final when `final` is `true` (60 s after
+   `end_ms`, once every game of the window is archived). Then the organiser reviews the top
+   players' games before announcing anything: download them as PGN
+   (`GET /api/v1/users/{user}/games`, `GET /api/v1/games/{id}.pgn`, with move clocks), look for
+   engine-like play, games against the same few opponents, opponents who lose quickly or
+   resign at once, and new accounts that played mostly against the leader. The code limits
+   farming (pair cap, minimum opponents, rematches and friend challenges do not count) but cannot
+   rule out collusion between accounts: a disqualification is the organiser's decision, made
+   from the games, and is announced with the reason. Keep a backup of the database taken after
+   `final` (section 6) as the record.

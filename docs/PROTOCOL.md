@@ -57,6 +57,7 @@ lobby (seeks, quick pairing, friend challenges). Chat is not in v1.
 | `offer` | `{"g","v","k":"draw","by":"w"\|"b","on":bool}` | `on:false` clears the offer of `by` (declined, or the opponent moved). |
 | `presence` | `{"g","w":bool,"b":bool,"claim"?:<secs>}` | `claim` is present while exactly one side is away in a started game: seconds until the present side may `claim-abandon` (`0` = now). |
 | `end` | `{"g","v","st","res","c":{"w","b"}}` | `st`: `mate`, `resign`, `stalemate`, `draw`, `repetition`, `fifty`, `insufficient`, `timeout`, `outoftime`, `aborted`, `noStart`, `abandon`. `res`: `1-0`, `0-1`, `1/2-1/2`, `*`. Rating changes are not pushed in v1: the writer computes them in the archive transaction and the portal reads them from `GET /api/v1/games/{id}` (`rating`). **`"arch":true`** (extra field) marks the answer to a `sub` for a game that is no longer in memory (it ended more than 60 s ago, or while the client was away across a restart): the result is final and **its `v` must be ignored entirely**: it is the game's plies plus one, not the event count (a live `v` also counts offers and other events), so it can be lower than a `v` the client already saw; apply no gap check and no duplicate or ordering check to it, `c` holds each side's clock after its last move (the initial time before its first; 0 for the side that lost `outoftime`), and the socket takes no seat (the subscription does not count against the 16) and receives no `full` or later frame for that game. Any authenticated user may ask: the archive lists every result, friend games included, on the portal's feed (section 6); the only limit is one lookup in flight per socket. |
+| `rating` | `{"g","perf","st":"applied"\|"failed","w"?:R,"b"?:R}` | `R = {"u","before","after","rd","delta"}` (`u` the user id as a decimal string, ratings rounded integers, `rd` after the game). Sent once the archive transaction of the rated game `g` committed (D-57), to every socket of both players, never to spectators or guests, and only for games decided while the server ran (not for games repaired at start-up). It is not an event (no `v`) and may arrive **before or after** `end`: match it by `g`. `"st":"failed"` means the rating update was refused and the ratings did not change; it carries no `w`/`b`. Best effort: a socket with a full queue misses it, and `GET /api/v1/games/{id}` stays the record. |
 | `reconnect` | `{"after_ms"}` | The server is draining: reconnect after the delay. |
 | `err` | `{"g"?,"c":"<code>","m":"<text>"}` | `c` is stable and localised by the client; `m` is English debugging text. |
 
@@ -67,7 +68,7 @@ Error codes: `gone` (unknown, finished-and-evicted or reused game handle; it **a
 `notflagged`, `claimearly`, `present` (opponent is connected), `away` (the socket was marked
 away; resubscribe), `displaced` (another socket of the user took over: this one now only
 watches), `busy` (the server drains or sheds load, or a lobby cap or queue is full, or the archive lookup of a `sub` could not be taken; it carries `g` for a game command or a `sub`; retry later),
-`capacity` (a game's spectator cap, or the socket's 16 subscriptions). Lobby codes (section 7):
+`capacity` (a game's spectator or guest cap, or the socket's subscription limit), `private` (a guest asked for an unrated game, section 5.7; carries `g`). Lobby codes (section 7):
 `already-playing`, `bad-time-control`, `rate-limited`, `no-such-challenge`, `no-rematch` (no open
 slot for that game: unknown, past its window, not the user's game, its end not yet durable, or
 forgotten by a restart); a rematch also answers `nooffer` (accept or decline without an offer of
@@ -248,6 +249,33 @@ storm window), or when the server holds its maximum of sockets or TLS handshakes
   it must treat `end` with `arch` like a live `end`.
 
 
+### 5.7 Guest socket (watching without an account, D-52)
+
+`GET /watch` on the same TLS listener upgrades to a read-only socket with no ticket and no auth
+frame. The server sends at once
+`{"t":"hello","d":{"v":1,"guest":true,"ts":<unix ms>,"hb":10000,"idle":30000}}` (no `u`, `name`,
+`resume` or `g`).
+
+- Inbound: `p`, `sub`, `unsub` and `resync` only, with the shapes of section 2. Any other known
+  command (`move`, `seek`, `challenge`, `resign`, ...) closes the socket with **4400**; unknown `t`
+  is ignored, and so is an `auth` frame (the socket stays a guest).
+- A guest watches **rated** games only: `sub` of an unrated game is answered `err private` with
+  `g`. A guest `sub` for a game that is not in memory is answered `err gone` with `g` at once,
+  with no archive lookup: read the result from `GET /pub/v1/games/{id}` (section 8).
+- A guest gets what a spectator gets (`full`, `move`, `clock`, `offer`, `presence`, `end`) and
+  counts in `spec`; never `start`, `rating` or lobby frames.
+- Limits (`[spectate]`): at most `guest_subs` (4) subscriptions per socket and
+  `max_guests_per_game` (2,000) guests per game, separate from the 200 logged-in spectators
+  (`err capacity` with `g`; a refused `sub`, like `private` and `gone`, frees its slot); `guest_msg_per_s` 5, burst 10 (then **4429**). At most
+  `max_guest_sockets` (3,000) guest sockets and `guest_per_ip` (128) per address: a refusal is
+  `503` with `Retry-After` before the upgrade (or **4503** after it). Guests are refused while the
+  server drains or sheds load. The connection and handshake limits of section 5.5 apply to them
+  too. The config check keeps `max_guest_sockets` plus `pub.max_http_conns` plus the handshake
+  reserve within `limits.max_sockets`, so guests and browsers never take a player's place. A
+  refused upgrade on `/ws` or `/watch` is answered with `Connection: close`.
+- A `full` sent to many watchers at once is encoded once and reused until the game's next event
+  or for one second; its clocks are exact at its `ts`, only `spec` may be up to a second old.
+
 ## 6. REST API (admin listener, `crates/arena-server/src/rest.rs`)
 
 For the portal. It is served by the admin listener (`listen.admin_addr`, plain HTTP, loopback by
@@ -288,6 +316,8 @@ not expose `/metrics` through it.
 | `GET /api/v1/feed?after_seq=&limit=` | `{"games":[<summary>],"next_seq":n}`: games in the order their archive transaction committed (`seq`), after `after_seq` (default 0). Continue with `next_seq` (the last `seq`, or `after_seq` when the page is empty). Not game ids: they are ordered by creation and a long game would be missed. Every archived game is listed, friend games included (no filter). |
 | `GET /api/v1/live` | Counts only: `{"games","sockets","seeks","pools","challenges","shedding","ready"}`. |
 | `GET /api/v1/live/games?limit=&after=` | Games in progress: `{"games":[{"id","w","b","init","inc","rated","ply","last_move_age_ms"}],"next":"<id>"\|null}` by ascending game id (creation order); `limit` is `1..=200` (default 50, else `bad-limit`); `after` is the `next` of the previous page (`bad-cursor`); `next` is the last id of a full page. Served from the shards' own snapshots, never from the store (no read slot is taken): each shard republishes at most once a second and only after a change, so a row is up to about a second old (`Cache-Control: max-age=1`). A game is listed only once its `Create` is committed and drops out as soon as its result is decided. Ids are ordered by creation second only, and each shard republishes on its own 1 s schedule, so a paging walk can miss games started in its last ~2 s; restart from the beginning to refresh. |
+| `GET /api/v1/leaderboard/{perf}?limit=` | `{"perf","players":[{"rank","u","name","r","rd","games","last_ms"}]}`: the public leaderboard filters (section 8), read from the store on each request. |
+| `GET /api/v1/seasons/{id}/standings?limit=` | The season standings of section 8 (`limit` up to 10,000, default 500) with every player not yet eligible and what each still misses (`missing`: games, opponents, rd, inactive); `503 warming` until the first fold. |
 | `POST /api/v1/revoke` | Body `{"user":"<id>","until_ms":<unix ms in the future>}`. Denies the user's tickets and resume tokens (4403) until then and closes their live sockets with 4403: `{"user","until_ms","closed"}`. |
 | `DELETE /api/v1/revoke/{user}` | Lifts it: `{"user","cleared"}`. |
 
@@ -353,3 +383,51 @@ before the listener opens, so a recovered player is still "playing").
 - **Not in v1.** No lobby listing or diff subscription. A portal that wants to show open seeks
   uses `GET /api/v1/live` (counts only). No arena tournaments, no `kick` route (revoke for a
   short time and lift it).
+
+## 8. Public HTTP and the viewer (TLS listener, `public.rs`, `season_task.rs`, `viewer.rs`)
+
+Unauthenticated, on the TLS listener next to `/ws` and `/watch` (D-54). `GET` and `HEAD` only
+(other methods `405`), `Access-Control-Allow-Origin: *` without credentials, errors as in
+section 6 (`{"code","message"}`). Every answer comes from memory: the live list and the
+leaderboards are rendered into shared bytes by tasks, the season standings by the season fold,
+and finished games from a bounded cache (`pub.game_cache`, 2,048) whose misses take one store
+read at a time (`pub.read_concurrency` 1, 250 ms wait, then `503 busy`). The season folds read
+through their own single connection, so a replay at start never delays a cache miss
+(`archive_answer.permits + pub.read_concurrency + 1 < store.readers`, default 6).
+
+- **Limits.** Per network (IPv4 /24, IPv6 /48): `pub.rate_per_s` 100, burst 300, then `429` with
+  `Retry-After` (networks beyond the size of the bucket table share one overflow bucket);
+  overall `pub.global_rate_per_s` 1,000, then `503`. At most `pub.max_http_conns` (2,000) open
+  connections that have not upgraded, counted apart from players and guests (`503`,
+  `Connection: close`). HTTP keep-alive: 15 s idle, 100 requests per connection, an 8 KiB
+  request head, 120 s per connection.
+- **Viewer.** `GET /` serves the spectator pages (D-55), `/assets/{file}` and `/i18n/{file}` their
+  files, all embedded in the binary, with a strong `ETag`, `Content-Security-Policy` (`default-src
+  'self'`, no inline script or style, `frame-ancestors` from `spectate.frame_ancestors`),
+  `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`. Hash routes: `#/` live
+  games, `#/watch/{id}`, `#/game/{id}` (replay), `#/leaderboard/{perf}`, `#/seasons`,
+  `#/season/{id}`; `?lang=vi|en`.
+
+| Path | Answer |
+|---|---|
+| `/pub/v1/live` | `{"updated_ms","games":[{"id","w":{"u","name","r"},"b":{...},"init","inc","ply","last_move_age_ms"}]}`: rated games in progress, at most `pub.live_limit` (100), highest average rating first, rendered at most once a second; `init`, `inc` in centiseconds. |
+| `/pub/v1/leaderboard/{perf}` | `{"perf","updated_ms","min_games","players":[{"rank","u","name","r","rd","games"}]}`: the top 100 with at least `pub.lb_min_games` (20) games, `rd <= pub.lb_max_rd` (110) and a game in the last `pub.lb_active_days` (30); refreshed every `pub.lb_refresh_s` (60 s). |
+| `/pub/v1/games/{id}` | The archived game of section 6 plus `wn`, `bn` (names); rated games only, else `404` (cached 5 s); `Cache-Control: public, max-age=86400, immutable`. |
+| `/pub/v1/seasons` | `{"seasons":[{"id","name","perf","start_ms","end_ms","final"}]}`. |
+| `/pub/v1/seasons/{id}/standings?limit=` | `{"season":{...},"rules":{"min_games","min_opponents","max_rd","active_days","pair_day_cap","min_plies"},"final","updated_ms","eligible":[{"rank","u","name","r","rd","games","opponents"}],"progress":[{"u","name","r","rd","games","opponents","active"}]}`; `limit` 1 to 500 (default 100) for each list; `503 warming` until the fold caught up after a start. |
+| `/pub/v1/seasons/{id}/players/{user}` | `{"season","final","updated_ms","rank"\|null,"u","name","r","rd","games","opponents","active"}`; `404` for a player with no counted game. |
+
+**Season standings (D-56).** A `[[season]]` block in the config defines a season (`id`, `name`,
+`perf`, `start_ms`, `end_ms` and its rules); its rules must not change once it started. A game
+counts when it is rated, in the season's perf, started at or after `start_ms` and ended before
+`end_ms`, came from quick pairing (not a friend challenge or a rematch), has at least
+`min_plies` plies, is not self-play, and its two players have not already played `pair_day_cap`
+counted games that local day (`day_offset_ms`, default UTC+7). The score is a season Glicko-2
+rating replayed from 1500 over the counted games in archive order. A player is eligible with at
+least `min_games` counted games against `min_opponents` different opponents, `rd <= max_rd` and a
+counted game in the last `active_days`. Order: rating, then more games, then lower RD, then user
+id. `final` becomes true 60 s after `end_ms`, once no game that ended before `end_ms` is still
+waiting to be archived and the fold has read every archived game. A game of the window archived
+after that (a store outage at the end of the season) is folded in, rebuilds the final standings
+with a new `updated_ms` and counts in `arena_season_late_rows_total`. The standings are recomputed from the archive at every start, never stored.
+

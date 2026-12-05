@@ -426,7 +426,7 @@ REST in section 6):
   game_id }` and send nothing (`ShardConfig::sub_miss_notice`, set with the store; the in-memory
   journal answers `err gone` at once). The notice handler queues it (`archive_answer.queue`, 4096;
   full: `err busy` with `g`, and the same for a second lookup of a socket that has one in
-  flight). One task takes `archive_answer.permits` (2) of the `store.readers` (4) reader
+  flight). One task takes `archive_answer.permits` (2) of the `store.readers` (6) reader
   connections, reads `Reader::game_result` (status, outcome, plies, each side's last clock; no
   moves, no rating) and sends `end` with `"arch":true` and `v = plies + 1` (clients ignore that
   `v`), or `err gone` with `g` when the game is not archived; a failed or slow (2 s) lookup is
@@ -497,6 +497,12 @@ validates the file and the key files and exits. Durations are in milliseconds (`
 | `api.key_file` | unset | bearer key of the REST API (at least 32 characters); unset: no `/api/v1` |
 | `archive_answer.queue`, `permits` | 4096, 2 | `sub` lookups of archived games that may wait (full: `err busy`); lookups the task runs at once over the `store.readers` pool (1 to `store.readers`, below it when `api.key_file` is set) |
 | `api.read_concurrency`, `rate_per_s`, `rate_burst` | 0 (= `store.readers` minus `archive_answer.permits`, at least 1), 50, 100 | reads in flight, authenticated requests a second |
+| `spectate.max_guest_sockets`, `guest_per_ip`, `guest_subs`, `max_guests_per_game` | 3000, 128, 4, 2000 | guest sockets on `/watch` (D-52): in total, per address, subscriptions each, per game (apart from `shards.max_spectators`) |
+| `spectate.guest_msg_per_s`, `guest_msg_burst`, `frame_ancestors` | 5, 10, `'self'` | a guest's message budget; the viewer's CSP `frame-ancestors` (where the portal may embed it) |
+| `pub.enabled`, `rate_per_s`, `rate_burst`, `global_rate_per_s` | true, 100, 300, 1000 | `/pub/v1` (D-54): per /24 or IPv6 /48, and overall |
+| `pub.max_http_conns`, `read_concurrency`, `game_cache`, `live_limit` | 2000, 1, 2048, 100 | open browser connections; store reads of cache misses; cached games; rows of `/pub/v1/live` |
+| `pub.lb_min_games`, `lb_max_rd`, `lb_active_days`, `lb_refresh_s` | 20, 110, 30, 60 | leaderboard filters and refresh |
+| `[[season]]` `id`, `name`, `perf`, `start_ms`, `end_ms`, `min_games`, `min_opponents`, `max_rd`, `active_days`, `pair_day_cap`, `min_plies`, `day_offset_ms` | -, -, -, -, -, 30, 10, 110, 14, 2, 10, 25200000 | a season ladder (D-56, PROTOCOL section 8); at most 16; frozen once started |
 | `log.level` | `info` | JSON logs on stdout |
 | `store.path` | required | database file (`<path>.lock`, `-wal`, `-shm` beside it; directory created 0700) |
 | `store.readers`, `rotation_period_ms` | 4, 20000 | read pool size, journal rotation period (D-17b; at least 1000) |
@@ -516,6 +522,24 @@ validates the file and the key files and exits. Durations are in milliseconds (`
 | `backup.dir`, `interval_s`, `keep` | unset, 3600, 24 | online backups into `dir` (unset: none), newest `keep` stay; `interval_s` at least 300 |
 | `backup.min_free_bytes` | 1073741824 | a copy needs 2 x (database + WAL) + this free on the backup directory's filesystem, else it is skipped and counted as failed |
 | `dev.memory_journal` | `false` | run with the in-memory journal double (nothing persisted); also `--dev-memory-journal`; without either the binary uses the store |
+
+### 8.4 Public surfaces (D-52 to D-58)
+
+Guests (`/watch`), the public read API (`/pub/v1`) and the viewer (`/`, `/assets`, `/i18n`) share
+the TLS listener with players. They are kept from costing players anything by separate counters
+in `Admission`: guest sockets and browser connections that never upgraded each have a cap, and
+the config check requires `max_guest_sockets + pub.max_http_conns + handshake_concurrency <=
+max_sockets`. A refused upgrade closes its connection so it cannot hold a handshake slot. Guests
+never touch the lobby, the per-user socket lists or the archive (a guest `sub` of a game not in
+memory is `err gone`); a guest seat is a separate list on the game with its own cap, and the
+shard reuses one encoded `full` per game for up to a second. Public answers come from memory:
+`public.rs` renders the live list once a second from the shards' snapshots and the
+leaderboards once a minute; finished games go through an LRU whose misses take one reader
+connection at a time; `season_task.rs` folds each season (`arena_core::season`, pure) from the
+archive in `feed_seq` order on its own reader connection and publishes the standings. Reader
+pool: `store.readers` 6 = archive answers 2 + public misses 1 + season folds 1 + 2 for the lobby's
+rating reads, the admin REST API and backups. Player names reach the archive through the
+`player` table (migration 0002) from the games that carried them (D-58).
 
 ### 8.3 Open items (known, not fixed)
 
@@ -635,12 +659,14 @@ docs/                 ARCHITECTURE, DECISIONS, PROTOCOL, CAPACITY, RUNBOOK
 | 6  | server::{conn, registry, auth}                         | after 0a         | xhigh  | yes         |
 | 7  | lobby, REST/admin, metrics, config, shutdown           | after 5          | medium | no          |
 | 8  | arena-bot S1-S6                                        | grows with 0a    | medium | no          |
-| 9  | arena tournaments                                      | after capacity   | high   | yes         |
+| 9a | season ladder, public watching, leaderboard (D-52..D-58) | after capacity | high   | yes         |
+| 9b | arena tournaments (Lichess-style, scheduled)           | after 9a         | high   | yes         |
 
 ## 12. Not in v1
 
-Arena tournaments before capacity is measured, variants, chess960, berserk, rematch of anything
-but a finished 1-vs-1 game, io_uring or thread-per-core, kTLS, persisted TLS ticket key, multiple boxes, binary protocol, spectator delay,
+Arena tournaments (slice 9b), variants, chess960, berserk, rematch of anything
+but a finished 1-vs-1 game, io_uring or thread-per-core, kTLS, persisted TLS ticket key, multiple boxes, binary protocol, spectator delay (D-53: it does
+not stop engine help, the organiser's review of the winner's games does),
 persisted chat, engine or anti-cheat, IP-bound tickets.
 
 ## 13. Top risks

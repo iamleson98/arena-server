@@ -7,13 +7,15 @@ decisions: `docs/DECISIONS.md`. Measured numbers go to `docs/CAPACITY.md`.
 
 A standalone Rust live-chess game server: games in memory in fixed shards, SQLite as journal and
 archive, WebSocket play, identity from signed tickets issued by a client app (the portal in
-`~/Documents/chess-arena`). It runs on its own server. No frontend lives here.
+`~/Documents/chess-arena`). It runs on its own server. The only frontend here is the dependency-free spectator viewer
+(`crates/arena-server/viewer/`, D-55); the portal keeps everything else.
 
 | Path | Contents | Notes |
 |---|---|---|
 | `crates/arena-core` | pure logic: clock, game, glicko2, pairing, ids, codec | no I/O, no async, no clock reads (inject time) |
 | `crates/arena-store` | SQLite journal, writer, recovery, archive, reads | one writer connection, `BEGIN IMMEDIATE` |
 | `crates/arena-server` | shards, sockets, auth, lobby, REST, metrics | the `arena` binary |
+| `crates/arena-server/viewer` | static spectator pages embedded in the binary | plain HTML, CSS and ES modules: no framework, npm or build step, no inline script or style, every string in `i18n/vi.json` and `en.json` |
 | `crates/arena-bot` | load-test bot | separate binary, never in the server |
 | `spikes/*` | throwaway measurements that decide a design | results go to `docs/CAPACITY.md`, spikes are not production |
 

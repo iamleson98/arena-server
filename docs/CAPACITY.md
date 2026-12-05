@@ -437,6 +437,35 @@ Not measured here: abuse limits, large audiences (spectators), many players with
 waiting in the lobby, REST reads under load, the backup at a season's database size, a box
 without other tenants.
 
+## Audience and seasons (slice 9a, 2026-12-05)
+
+**Guests watching, local loopback run** (`arena-bot run audience`, MacBook with 10 cores, server and
+bot on one machine, so the fan-out times compare one clock with itself). 30 rated games, 200
+guests on one game and 200 spread over the others, 60 s, then a cap probe and a 10 s `/pub` probe:
+
+| Check | Result |
+|---|---|
+| `v` order violations, 4408 closes | 0, 0 |
+| Fan-out from the move's `ts` to a guest, hot game | p50 7.2 ms, p99 20.0 ms |
+| Fan-out, all games | p50 6.1 ms, p99 14.3 ms |
+| Join storm, 200 guests | all got `full`, p99 8 ms |
+| Cap probe, 100 over the cap | exactly 100 refused |
+| `/pub` probe, 2,000 requests | all 200, p99 4.1 ms, 16 store reads (34 allowed) |
+| Players' move round trip | p99 3.1 ms |
+| Games archived, verifier violations | 43 of 43, 0 |
+
+This proves the path works end to end and nothing more. CI runs the size that matters on every push (stress job, step "S8 audience"): 300 games, 1,000 guests on one game and 2,000 spread, 240 s. It passes only with hot-game fan-out p99 under 250 ms, overall under 500 ms, the players' ack p99 within 1.5 times the S2 run, every guest of the join storm served within 2 s, and store reads within the refresh rate. Its numbers go into this section once the run is green. The guest caps (3,000 sockets, 2,000 per game) are still estimates until a run on the VPS.
+
+**Season replay** (ignored test `season_replay_of_200k_archived_games`, release build, MacBook):
+
+| Step | Time |
+|---|---|
+| Build 200,000 archived games | 816 ms |
+| Season cursor (covering index `game_by_end`) | 2.8 to 5.3 ms |
+| Full replay, 41 pages of 5,000 | 266 ms (about 6.5 ms a page) |
+
+A season of 200,000 games is folded again in well under a second at start. The public endpoints answer `503 warming` until it is done.
+
 ## To measure on the VPS (not measured; nothing here is a claim)
 
 Record each with the command, box, date and numbers.
