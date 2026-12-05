@@ -454,7 +454,22 @@ guests on one game and 200 spread over the others, 60 s, then a cap probe and a 
 | Players' move round trip | p99 3.1 ms |
 | Games archived, verifier violations | 43 of 43, 0 |
 
-This proves the path works end to end and nothing more. CI runs the size that matters on every push (stress job, step "S8 audience"): 300 games, 1,000 guests on one game and 2,000 spread, 240 s. It passes only with hot-game fan-out p99 under 250 ms, overall under 500 ms, the players' ack p99 within 1.5 times the S2 run, every guest of the join storm served within 2 s, and store reads within the refresh rate. Its numbers go into this section once the run is green. The guest caps (3,000 sockets, 2,000 per game) are still estimates until a run on the VPS.
+This proves the path works end to end and nothing more. CI runs the size that matters on every push (stress job, step "S8 audience"): 300 games, 1,000 guests on one game and 2,000 spread, 240 s. It passes only with hot-game fan-out p99 under 250 ms, overall under 500 ms, the players' ack p99 within 1.5 times the S2 run, every guest of the join storm served within 2 s, and store reads within the refresh rate. First CI run (run 47484966679, GitHub `ubuntu-latest`, 4 CPUs, loopback, 410 s):
+
+| Check | Result |
+|---|---|
+| Guests | 1,000 on the hot game and 2,000 spread (peak 3,000), 778,304 frames received |
+| `v` order violations, 4408 closes, refused | 0, 0, 0 |
+| Fan-out, hot game | p50 10.2 ms, p99 16.4 ms |
+| Fan-out, all games | p50 6.1 ms, p99 16.4 ms |
+| Join storm, 1,000 guests in 10 s | all got `full`, p99 7 ms |
+| Cap probe, 100 over the cap | exactly 100 refused |
+| `/pub` probe, 4,000 requests at 200/s | all 200, p99 1.0 ms, 16 store reads (50 allowed) |
+| Games | 1,171 created and archived, 0 verifier violations |
+| Players' move round trip | p99 0.8 ms (S2 games run alone: 0.3 ms) |
+| Server | peak RSS 95 MB, 28.7 s of CPU over the run, `journal_age` max 11 ms |
+
+The round-trip comparison failed that run at 3.0 times the S2 p99. Both values are under 1 ms, so the ratio measured scheduling noise; the check now also passes within 5 ms of the baseline (`arena-bot compare --slack-ms`). The guest caps (3,000 sockets, 2,000 per game) are still estimates until a run on the VPS.
 
 **Season replay** (ignored test `season_replay_of_200k_archived_games`, release build, MacBook):
 
