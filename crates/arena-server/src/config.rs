@@ -339,6 +339,11 @@ pub struct LobbySection {
     pub rematch_ttl_ms: u64,
     /// Rematch slots of all users together.
     pub max_rematches: usize,
+    /// Rated pools never pair two seeks from one address (the exact IPv4 address, the IPv6 /64 of
+    /// the socket's peer, D-60). Casual pools always may; the device rule (`dh`) does not depend
+    /// on this. Turn it off when many players share one address (a school or club behind one
+    /// NAT, a load test). SIGHUP applies a change at the next pairing wave.
+    pub same_network_rated: bool,
 }
 
 /// The answer to a `sub` for a game that is no longer in memory: its archived result
@@ -608,6 +613,7 @@ impl Default for LobbySection {
             rematch_window_ms: 120_000,
             rematch_ttl_ms: 60_000,
             max_rematches: 20_000,
+            same_network_rated: true,
         }
     }
 }
@@ -1326,6 +1332,10 @@ mod tests {
         assert_eq!(
             (l.rematch_window_ms, l.rematch_ttl_ms, l.max_rematches),
             (120_000, 60_000, 20_000)
+        );
+        assert!(
+            l.same_network_rated,
+            "rated pools refuse same-network pairs"
         );
         assert_eq!(
             (c.archive_answer.queue, c.archive_answer.permits),

@@ -933,14 +933,25 @@ async fn quarantined_items_are_counted_and_never_block_the_journal() {
     let rt = server_runtime();
     let running = world.start(&rt, &db, |_| {}).await;
     // A user id beyond SQLite's integer range can never be stored.
+    let mut carol = world.login(&running, 1002, "carol").await;
     let bad = next_id(&running);
-    create_game(&running, bad, (u64::MAX, "x"), (1002, "bob")).await;
+    assert!(running.live.try_begin(bad.get(), u64::MAX, 1002));
+    create_game(&running, bad, (u64::MAX, "x"), (1002, "carol")).await;
     let m = running.store_metrics.clone().unwrap();
     eventually("quarantined", || {
         m.quarantined_total.load(Ordering::Relaxed) >= 1
     })
     .await;
     settled(&running).await;
+    // Its end can never be archived either, and still frees the player (D-31, D-59).
+    carol.recv_until("start").await;
+    carol
+        .send(json!({"t": "abort", "d": {"g": bad.to_base62()}}))
+        .await;
+    assert_eq!(carol.recv_until("end").await["d"]["st"], "aborted");
+    assert!(m.quarantined_games_total.load(Ordering::Relaxed) >= 1);
+    assert!(!running.live.contains(1002) && !running.live.contains(u64::MAX));
+    drop(carol);
     // The journal carries on: a normal game starts and ends.
     let mut alice = world.login(&running, 1001, "alice").await;
     let mut bob = world.login(&running, 1003, "bob").await;

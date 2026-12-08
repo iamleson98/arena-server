@@ -220,14 +220,6 @@ async fn end_durable_is_passed_on_only_after_the_end_record_commits() {
     settle().await;
     rig.clock.advance_to(3_000);
     settle().await;
-    let ended = |sink: &TestSink| {
-        sink.notices
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|n| matches!(n, Notice::Ended { .. }))
-    };
-    assert!(ended(&rig.sink), "the game is decided");
     assert!(durable(&rig.sink).is_empty(), "End is not taken yet");
     let batch = rig.shared.journal.take();
     assert!(matches!(batch.records.last(), Some(JournalRec::End(_))));

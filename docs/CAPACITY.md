@@ -481,6 +481,25 @@ The round-trip comparison failed that run at 3.0 times the S2 p99. Both values a
 
 A season of 200,000 games is folded again in well under a second at start. The public endpoints answer `503 warming` until it is done.
 
+## Freeing players at the commit of their game's End (D-59, 2026-12-09)
+
+Command: `cargo test -p arena-server --test lobby_e2e players_are_free_by_the_time_they_read_end
+-- --nocapture`, three runs, debug profile, real SQLite store in a temp directory, real TLS
+WebSocket clients on loopback, 4 shards, the default 10 ms writer tick. Each run plays 10 casual
+games (paired by the lobby, aborted at ply 0) and times `abort` sent to `end` received; when `end`
+arrives the test asserts both players are already out of the `LiveSet` and that an immediate
+`seek` is answered `seek-ok`. Box: Apple M2 Pro, macOS (Darwin 27.2.0).
+
+| run | min | p50 | max |
+|---|---|---|---|
+| 1 | 9.6 ms | 10.8 ms | 12.1 ms |
+| 2 | 7.9 ms | 9.9 ms | 13.5 ms |
+| 3 | 9.5 ms | 10.2 ms | 11.6 ms |
+
+The wait is the writer tick plus one commit: the same commit releases the `end` frame and frees
+the players, so a client that waits for `end` sees no extra delay. Not measured: the gap under a
+backlog on the VPS (`journal_age`, normally under 250 ms before shedding starts), which bounds it.
+
 ## To measure on the VPS (not measured; nothing here is a claim)
 
 Record each with the command, box, date and numbers.

@@ -393,7 +393,7 @@ mod tests {
     use arena_core::ids::GameIdGen;
     use arena_core::pairing::ColorPref;
 
-    use super::super::{ConnRef, Req};
+    use super::super::{ConnRef, Origin, Req};
     use super::*;
     use crate::config::LobbySection;
     use crate::lobby::{LiveSet, LobbyStats};
@@ -428,6 +428,7 @@ mod tests {
             user,
             name: format!("u{user}").into(),
             hint: 1500,
+            origin: Origin::default(),
         }
     }
 

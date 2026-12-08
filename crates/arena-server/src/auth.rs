@@ -16,6 +16,7 @@
 //! | `iat`, `exp` | RFC 3339 string | `exp > iat`, `exp - iat <= 60 s`, strict form `YYYY-MM-DDTHH:MM:SS[.f]Z` or `+HH:MM` |
 //! | `jti` | string | 32 lowercase hex digits (128 bit), single use |
 //! | `aud` | string | exactly `arena-ws` |
+//! | `dh` | string, optional | device hash from the portal, 1 to 64 of `A-Z a-z 0-9 _ -` ([`Device`]); rated pools never pair two seeks with the same one (D-60). Carried into the resume token, never logged |
 //!
 //! # Clock rules
 //!
@@ -63,13 +64,19 @@ pub const BOOT_GRACE_MS: u64 = 5_000;
 pub const MAX_USER_ID: u64 = (1 << 53) - 1;
 /// Most characters in a display name.
 pub const MAX_NAME_CHARS: usize = 20;
+/// Most characters in a device hash (`dh`).
+pub const MAX_DEVICE_CHARS: usize = 64;
 /// Rating hint of a ticket without `rh`.
 pub const DEFAULT_RATING_HINT: i16 = 1500;
 const MAX_TOKEN_BYTES: usize = 1536;
 const MAX_FOOTER_BYTES: usize = 128;
 const MAX_KID_BYTES: usize = 64;
 const REPLAY_SHARDS: usize = 16;
+/// A resume token without a device; [`RESUME_VERSION_DEVICE`] appends one (length byte, then
+/// the `dh` text) after the name. Both are accepted, so a token issued before the device
+/// existed still resumes.
 const RESUME_VERSION: u8 = 1;
+const RESUME_VERSION_DEVICE: u8 = 2;
 const RESUME_PREFIX: &str = "r1.";
 const RESUME_DOMAIN: &[u8] = b"arena-resume-v1";
 const RESUME_FIXED: usize = 1 + 8 + 8 + 8 + 2 + 16 + 1;
@@ -178,6 +185,35 @@ pub struct Identity {
     pub name: Arc<str>,
     /// Seeds a brand-new user's rating; ignored for a known user.
     pub rating_hint: i16,
+    /// The ticket's `dh` claim, when the portal sent one.
+    pub device: Option<Device>,
+}
+
+/// A device hash from a ticket's `dh` claim: 1 to [`MAX_DEVICE_CHARS`] of `A-Z a-z 0-9 _ -`.
+/// The portal derives it from the player's device; the lobby only compares salted keys of it
+/// (`Admission::device_key`, D-60). `Debug` never shows it, so it stays out of logs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Device(Arc<str>);
+
+impl Device {
+    /// The device hash if `raw` follows the rule above.
+    pub fn parse(raw: &str) -> Option<Self> {
+        let valid = (1..=MAX_DEVICE_CHARS).contains(&raw.len())
+            && raw
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        valid.then(|| Self(Arc::from(raw)))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Device {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Device(..)")
+    }
 }
 
 /// A verified identity plus when its chain of logins began (the original ticket's check time).
@@ -741,6 +777,8 @@ struct TicketClaims<'a> {
     exp: &'a str,
     jti: &'a str,
     aud: &'a str,
+    #[serde(borrow)]
+    dh: Option<&'a str>,
 }
 
 /// Keyring and resume keys that were read and validated but are not in use yet
@@ -869,11 +907,16 @@ impl Auth {
         }
         let name = sanitise_name(&claims.name).map_err(|_| Reject::Claims)?;
         let jti = parse_jti(claims.jti).ok_or(Reject::Claims)?;
+        let device = match claims.dh {
+            Some(raw) => Some(Device::parse(raw).ok_or(Reject::Claims)?),
+            None => None,
+        };
         self.replay.insert(jti, valid_until, now_ms)?;
         Ok(Identity {
             user,
             name,
             rating_hint: clamp_rating_hint(claims.rh),
+            device,
         })
     }
 
@@ -884,8 +927,18 @@ impl Auth {
             .saturating_add(self.resume_ttl_ms)
             .min(session.born_ms.saturating_add(self.resume_max_session_ms));
         let name = session.identity.name.as_bytes();
-        let mut payload = Vec::with_capacity(RESUME_FIXED + name.len() + MAC_LEN);
-        payload.push(RESUME_VERSION);
+        let device = session
+            .identity
+            .device
+            .as_ref()
+            .map(|d| d.as_str().as_bytes());
+        let device_len = device.map_or(0, |d| 1 + d.len());
+        let mut payload = Vec::with_capacity(RESUME_FIXED + name.len() + device_len + MAC_LEN);
+        payload.push(if device.is_some() {
+            RESUME_VERSION_DEVICE
+        } else {
+            RESUME_VERSION
+        });
         payload.extend_from_slice(&session.identity.user.to_be_bytes());
         payload.extend_from_slice(&session.born_ms.to_be_bytes());
         payload.extend_from_slice(&expires_ms.to_be_bytes());
@@ -894,6 +947,10 @@ impl Auth {
         payload.extend_from_slice(&nonce);
         payload.push(u8::try_from(name.len()).ok()?);
         payload.extend_from_slice(name);
+        if let Some(device) = device {
+            payload.push(u8::try_from(device.len()).ok()?);
+            payload.extend_from_slice(device);
+        }
         let tag = resume_mac(&self.resume.load().current, &payload)?
             .finalize()
             .into_bytes();
@@ -928,7 +985,8 @@ impl Auth {
             Some(u64::from_be_bytes(field(from, 8)?.try_into().ok()?))
         };
         let parsed = (|| {
-            if *payload.first()? != RESUME_VERSION {
+            let version = *payload.first()?;
+            if version != RESUME_VERSION && version != RESUME_VERSION_DEVICE {
                 return None;
             }
             let user = u64_at(1)?;
@@ -936,19 +994,33 @@ impl Auth {
             let exp_ms = u64_at(17)?;
             let rating_hint = i16::from_be_bytes(field(25, 2)?.try_into().ok()?);
             let name_len = usize::from(*payload.get(RESUME_FIXED - 1)?);
-            if payload.len() != RESUME_FIXED + name_len {
-                return None;
-            }
+            let name_end = RESUME_FIXED + name_len;
             let name = std::str::from_utf8(field(RESUME_FIXED, name_len)?).ok()?;
+            let device = if version == RESUME_VERSION_DEVICE {
+                let device_len = usize::from(*payload.get(name_end)?);
+                if payload.len() != name_end + 1 + device_len {
+                    return None;
+                }
+                Some(Device::parse(
+                    std::str::from_utf8(field(name_end + 1, device_len)?).ok()?,
+                )?)
+            } else {
+                if payload.len() != name_end {
+                    return None;
+                }
+                None
+            };
             Some((
                 user,
                 born_ms,
                 exp_ms,
                 rating_hint,
                 sanitise_name(name).ok()?,
+                device,
             ))
         })();
-        let (user, born_ms, exp_ms, rating_hint, name) = parsed.ok_or(Reject::ResumeMalformed)?;
+        let (user, born_ms, exp_ms, rating_hint, name, device) =
+            parsed.ok_or(Reject::ResumeMalformed)?;
         if !(1..=MAX_USER_ID).contains(&user) {
             return Err(Reject::ResumeMalformed);
         }
@@ -963,6 +1035,7 @@ impl Auth {
                 user,
                 name,
                 rating_hint,
+                device,
             },
             born_ms,
         })
@@ -983,6 +1056,8 @@ pub struct TicketSpec {
     /// 32 lowercase hex digits.
     pub jti: String,
     pub aud: String,
+    /// The `dh` claim (a device hash), sent only when set.
+    pub device: Option<String>,
 }
 
 impl TicketSpec {
@@ -996,6 +1071,7 @@ impl TicketSpec {
             exp_ms: now_ms + 30_000,
             jti: random_jti(),
             aud: AUDIENCE.to_owned(),
+            device: None,
         }
     }
 }
@@ -1109,8 +1185,13 @@ impl TicketSigner {
             "jti": spec.jti,
             "aud": spec.aud,
         });
-        if let (Some(rh), Some(map)) = (spec.rating_hint, claims.as_object_mut()) {
-            map.insert("rh".to_owned(), serde_json::json!(rh));
+        if let Some(map) = claims.as_object_mut() {
+            if let Some(rh) = spec.rating_hint {
+                map.insert("rh".to_owned(), serde_json::json!(rh));
+            }
+            if let Some(dh) = &spec.device {
+                map.insert("dh".to_owned(), serde_json::json!(dh));
+            }
         }
         let footer = serde_json::json!({ "kid": self.kid });
         PublicToken::sign(
@@ -1413,6 +1494,25 @@ mod tests {
         assert_eq!(ticket(&|s| s.name = String::new()), Err(Reject::Claims));
         assert_eq!(ticket(&|s| s.name = "a".repeat(21)), Err(Reject::Claims));
         assert!(ticket(&|s| s.name = "a".repeat(20)).is_ok());
+        // dh: optional, 1 to 64 of A-Z a-z 0-9 _ -.
+        assert_eq!(ticket(&|_| {}).unwrap().device, None);
+        let dh = "Ab9_-".repeat(12) + "Zz09";
+        assert_eq!(
+            ticket(&|s| s.device = Some(dh.clone())).unwrap().device,
+            Device::parse(&dh)
+        );
+        for bad in ["", "a b", "a.b", "é", "a/b", &"a".repeat(65)] {
+            assert_eq!(
+                ticket(&|s| s.device = Some(bad.to_owned())),
+                Err(Reject::Claims),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            format!("{:?}", ticket(&|s| s.device = Some("secret-dev".into()))),
+            format!("{:?}", ticket(&|s| s.device = Some("other-dev".into()))),
+            "Debug never shows the device"
+        );
         // sub must be a canonical decimal string
         let (signer, public) = TicketSigner::generate("k1").unwrap();
         let mut ring = Keyring::new();
@@ -1507,6 +1607,7 @@ mod tests {
                 user,
                 name: sanitise_name(name).unwrap(),
                 rating_hint: 1620,
+                device: None,
             },
             born_ms: born,
         }
@@ -1534,6 +1635,54 @@ mod tests {
         );
         // The nonce makes every token different.
         assert_ne!(r.auth.issue_resume(&s, NOW).unwrap().token, t.token);
+    }
+
+    #[test]
+    fn resume_carries_the_device_and_accepts_tokens_without_one() {
+        let r = rig();
+        let mut s = session(9, "bob", NOW);
+        s.identity.device = Device::parse(&"d".repeat(MAX_DEVICE_CHARS));
+        let t = r.auth.issue_resume(&s, NOW).unwrap().token;
+        assert_eq!(r.auth.verify_resume(&t, NOW), Ok(s.clone()));
+        // Version 2 and its device byte are covered by the MAC like everything else.
+        for i in RESUME_PREFIX.len()..t.len() {
+            let mut bytes = t.clone().into_bytes();
+            bytes[i] = if bytes[i] == b'0' { b'1' } else { b'0' };
+            let tampered = String::from_utf8(bytes).unwrap();
+            assert!(r.auth.verify_resume(&tampered, NOW).is_err(), "digit {i}");
+        }
+        // Without a device the token is version 1, as before the device existed.
+        let plain = session(9, "bob", NOW);
+        let t1 = r.auth.issue_resume(&plain, NOW).unwrap().token;
+        assert!(t1.starts_with("r1.01"), "version byte 1");
+        assert!(t.starts_with("r1.02"), "version byte 2");
+        assert_eq!(r.auth.verify_resume(&t1, NOW), Ok(plain));
+        // A well-signed version 1 payload with a device tail, or a version 2 payload without
+        // one, is malformed.
+        let resign = |payload: &[u8]| {
+            let tag = resume_mac(&[7; 32], payload)
+                .unwrap()
+                .finalize()
+                .into_bytes();
+            format!("{RESUME_PREFIX}{}{}", hex_encode(payload), hex_encode(&tag))
+        };
+        let raw = |token: &str| {
+            let raw = hex_decode(&token[RESUME_PREFIX.len()..]).unwrap();
+            raw[..raw.len() - MAC_LEN].to_vec()
+        };
+        assert_eq!(r.auth.verify_resume(&resign(&raw(&t)), NOW), Ok(s));
+        let mut v1_tail = raw(&t);
+        v1_tail[0] = RESUME_VERSION;
+        let mut v2_bare = raw(&t1);
+        v2_bare[0] = RESUME_VERSION_DEVICE;
+        let mut bad_device = raw(&t);
+        *bad_device.last_mut().unwrap() = b'.';
+        for payload in [v1_tail, v2_bare, bad_device] {
+            assert_eq!(
+                r.auth.verify_resume(&resign(&payload), NOW),
+                Err(Reject::ResumeMalformed)
+            );
+        }
     }
 
     #[test]

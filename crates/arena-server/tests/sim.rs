@@ -38,7 +38,7 @@ use arena_core::game::{self, Cmd, Color, Game};
 use arena_core::ids::{GameId, GameIdGen};
 use arena_server::config::LobbySection;
 use arena_server::lobby::{
-    Cx, LiveSet, Lobby, LobbyMsg, LobbyStats, Out, Party, Rated, Who, notice_handler,
+    Cx, LiveSet, Lobby, LobbyMsg, LobbyStats, Origin, Out, Party, Rated, Who, notice_handler,
 };
 use arena_server::shard::{
     Action, ConnRef, CreateGame, Effects, GameHandle, Input, MoveIn, MoveSpec, Notice, PlayerInit,
@@ -587,7 +587,7 @@ impl Sim {
                 self.evicted.push((*game_id, *handle));
                 self.handles.remove(game_id);
             }
-            Notice::Ended { .. } | Notice::SubRefused { .. } => {}
+            Notice::SubRefused { .. } => {}
             Notice::SubMiss { .. } => self.fail("the sim never asks for an archived game"),
             Notice::EndDurable { .. } => self.fail("EndDurable must travel gated"),
             Notice::CreateRefused { game_id, why } => {
@@ -2124,6 +2124,7 @@ impl RematchWorld {
             user,
             name: format!("u{user}").into(),
             hint: 1500,
+            origin: Origin::default(),
         }
     }
 
@@ -2194,8 +2195,8 @@ fn first_game_input() -> Input {
 /// crash between the two would recover two live games for one pair of players.
 #[test]
 fn a_rematch_cannot_outrun_the_end_of_the_game_it_repeats() {
-    // The End is journaled but not committed: the players are free (`Notice::Ended`) and
-    // nothing opens the rematch.
+    // The End is journaled but not committed: the players are not free yet and nothing opens
+    // the rematch.
     let mut w = RematchWorld::new();
     assert!(w.live.try_begin(1, 10, 11));
     w.step(0, first_game_input());
@@ -2203,7 +2204,10 @@ fn a_rematch_cannot_outrun_the_end_of_the_game_it_repeats() {
     w.step(3_000, Input::Tick);
     assert!(matches!(w.journal.last(), Some(JournalRec::End(_))));
     assert_eq!(w.committed, w.journal.len() - 1, "the End is not durable");
-    assert!(!w.live.contains(10), "the result frees the players early");
+    assert!(
+        w.live.contains(10),
+        "the players are free only once the End is durable"
+    );
     assert_eq!(
         w.lobby.rematch_count(),
         0,

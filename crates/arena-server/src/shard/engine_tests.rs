@@ -323,10 +323,17 @@ fn resign_ends_with_records_and_refuses_before_ply_two() {
     assert_eq!(ended.moves.len(), 2);
     assert_eq!(ended.clk_cs.len(), 2);
     assert_eq!(ended.rating_hints, [1500, 1500]);
+    assert!(fx.notices.is_empty(), "{:?}", fx.notices);
     assert!(
-        matches!(fx.notices.as_slice(), [Notice::Ended { game_id: 1 }]),
-        "the lobby learns that the players are free: {:?}",
-        fx.notices
+        matches!(
+            fx.gated_notices.as_slice(),
+            [GatedNotice {
+                notice: Notice::EndDurable { game_id: 1, .. },
+                ..
+            }]
+        ),
+        "the players are free once the End commits: {:?}",
+        fx.gated_notices
     );
     let fx = core.step(t + 1, act(BC, h, Action::Resign));
     assert!(fx.notices.is_empty(), "a refused command ends nothing");
@@ -1405,6 +1412,33 @@ fn a_panic_aborts_only_the_game_being_handled() {
         },
     );
     assert_eq!(frames_to(&fx, WC)[0]["d"]["st"], "aborted");
+}
+
+/// The players' `EndDurable` is queued with the `End` record itself: a panic later in the same
+/// `finish` cannot leave them "playing", their first `End`'s commit frees them.
+#[test]
+fn end_durable_is_queued_with_the_end_record_before_a_panic_can_strike() {
+    let mut core = ShardCore::new(ShardConfig::default());
+    let h = new_game(&mut core, 1, 18_000, 0);
+    core.cfg.panic_after_end_of.set(Some(1));
+    let fx = core.step(5, act(WC, h, Action::Abort));
+    assert_eq!(fx.metrics.panics, 1);
+    let ends: Vec<usize> = fx
+        .journal
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| matches!(r, JournalRec::End(_)).then_some(i))
+        .collect();
+    assert!(!ends.is_empty());
+    // Marks count records since the core started: the game's `Create` was record 1.
+    let first_end_mark = 2 + ends[0] as u64;
+    assert!(
+        fx.gated_notices.iter().any(|g| g.mark == first_end_mark
+            && matches!(g.notice, Notice::EndDurable { game_id: 1, .. })),
+        "{:?}",
+        fx.gated_notices
+    );
+    assert!(core.view(h).unwrap().finished);
 }
 
 #[test]

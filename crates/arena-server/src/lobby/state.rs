@@ -8,6 +8,7 @@
 //! `accept` completes it.
 
 use std::collections::{HashMap, VecDeque};
+use std::fmt;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -15,7 +16,8 @@ use arena_core::codec::{CreateRec, FLAG_CHALLENGE};
 use arena_core::ids::GameIdGen;
 use arena_core::pairing::{self, ColorPref, Seek};
 use bytes::{Bytes, BytesMut};
-use rand::RngExt;
+use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
 
 use super::tc::{Perf, TimeControl};
 use super::{LiveSet, LobbyStats};
@@ -56,6 +58,23 @@ pub struct Who {
     pub name: Arc<str>,
     /// The ticket's rating hint: seeds the rating of a user without a rating row.
     pub hint: i16,
+    pub origin: Origin,
+}
+
+/// Where a request comes from, for the same-network rule of rated pools (D-60): salted 64-bit
+/// keys of the socket's address (the exact IPv4 address, the IPv6 /64, `Admitted::pairing_key`)
+/// and of the ticket's device id (`dh`, `Admission::device_key`); 0 is unknown. Never the
+/// address or the device id itself, and `Debug` shows neither key, so they stay out of logs.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct Origin {
+    pub addr: u64,
+    pub device: u64,
+}
+
+impl fmt::Debug for Origin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Origin(..)")
+    }
 }
 
 /// A seek or challenge as the client sent it (numbers not yet range checked).
@@ -126,6 +145,7 @@ struct SeekEntry {
     name: Arc<str>,
     rated: Rated,
     col: ColorPref,
+    origin: Origin,
     joined_ms: u64,
     id: u64,
 }
@@ -169,6 +189,8 @@ pub struct Lobby {
     rematches: HashMap<u64, rematch::Slot>,
     rematch_by_user: HashMap<u64, u64>,
     next_id: u64,
+    /// The coin of rated colours (D-61): seeded by the OS, [`Lobby::seed_coin`] for tests.
+    coin: StdRng,
 }
 
 fn frame(write: impl FnOnce(&mut BytesMut)) -> Bytes {
@@ -188,6 +210,9 @@ impl Lobby {
         ids: Arc<Mutex<GameIdGen>>,
         stats: Arc<LobbyStats>,
     ) -> Self {
+        stats
+            .same_network_rated
+            .store(cfg.same_network_rated, Relaxed);
         Self {
             cfg,
             live,
@@ -204,7 +229,13 @@ impl Lobby {
             rematches: HashMap::new(),
             rematch_by_user: HashMap::new(),
             next_id: 1,
+            coin: rand::make_rng(),
         }
+    }
+
+    /// Seeds the coin of rated colours, so a test or a replay gets the same colours.
+    pub fn seed_coin(&mut self, seed: u64) {
+        self.coin = StdRng::seed_from_u64(seed);
     }
 
     pub fn seek_count(&self) -> usize {
@@ -357,6 +388,7 @@ impl Lobby {
         let id = if let Some(entry) = pool.iter_mut().find(|e| e.user == who.user) {
             entry.rated = rated;
             entry.col = gated.col;
+            entry.origin = who.origin;
             entry.name = Arc::clone(&who.name);
             entry.id
         } else {
@@ -367,6 +399,7 @@ impl Lobby {
                 name: Arc::clone(&who.name),
                 rated,
                 col: gated.col,
+                origin: who.origin,
                 joined_ms: cx.now_ms,
                 id,
             });
@@ -609,6 +642,8 @@ impl Lobby {
         let Some(pool) = self.pools.get(&key) else {
             return;
         };
+        let rated = key.1;
+        let same_network = self.stats.same_network_rated.load(Relaxed);
         let seeks: Vec<Seek> = pool
             .iter()
             .map(|e| {
@@ -618,18 +653,31 @@ impl Lobby {
                     rating: e.rated.rating,
                     provisional: e.rated.provisional,
                     waited_cs: cx.now_ms.saturating_sub(e.joined_ms) / 10,
-                    color_pref: e.col,
-                    last_color: last.map(|l| l.color),
-                    // The socket layer knows addresses, the lobby does not: the same-network
-                    // rule of rated pools is not applied yet (docs/PROTOCOL.md §7).
-                    ip_hash: 0,
-                    device_hash: 0,
+                    // Rated pools take no colour wish (D-61): the coin below decides.
+                    color_pref: if rated { ColorPref::Random } else { e.col },
+                    last_color: last.filter(|_| !rated).map(|l| l.color),
+                    // Only rated pairs are checked (`pairing::pair`); 0 is unknown (D-60).
+                    ip_hash: if same_network { e.origin.addr } else { 0 },
+                    device_hash: e.origin.device,
                     last_opponent: last.map(|l| l.opponent),
-                    rated: key.1,
+                    rated,
                 }
             })
             .collect();
-        for (white, black) in pairing::pair(&seeks) {
+        let mut skipped = pairing::Skipped::default();
+        let pairs = pairing::pair_counting(&seeks, &mut skipped);
+        self.stats
+            .skipped_network_total
+            .fetch_add(skipped.network, Relaxed);
+        self.stats
+            .skipped_device_total
+            .fetch_add(skipped.device, Relaxed);
+        for (white, black) in pairs {
+            let (white, black) = if rated && self.coin.random::<bool>() {
+                (black, white)
+            } else {
+                (white, black)
+            };
             let entry = |user: u64| {
                 self.pools
                     .get(&key)
@@ -758,6 +806,7 @@ mod tests {
             user,
             name: format!("u{user}").into(),
             hint: 1500,
+            origin: Origin::default(),
         }
     }
 
@@ -778,10 +827,13 @@ mod tests {
     }
 
     fn seek(l: &mut Lobby, now: u64, user: u64, rating: i16, r: Req) -> Vec<Out> {
+        seek_as(l, now, &who(user), rating, r)
+    }
+
+    fn seek_as(l: &mut Lobby, now: u64, w: &Who, rating: i16, r: Req) -> Vec<Out> {
         let mut out = Vec::new();
-        let w = who(user);
-        let g = l.gate_seek(&cx(now), &w, r).expect("gate");
-        l.add_seek(&cx(now), &w, g, rated(rating), &mut out);
+        let g = l.gate_seek(&cx(now), w, r).expect("gate");
+        l.add_seek(&cx(now), w, g, rated(rating), &mut out);
         out
     }
 
@@ -879,6 +931,134 @@ mod tests {
         assert!(games(&wave(&mut l, 2 * SEC)).is_empty());
         seek(&mut l, 3 * SEC, 5, 1500, req(300, 0, true));
         assert_eq!(games(&wave(&mut l, 4 * SEC)).len(), 1);
+    }
+
+    #[test]
+    fn rated_pools_never_pair_one_network_or_one_device() {
+        let net = |addr| Origin { addr, device: 0 };
+        let dev = |device| Origin { addr: 0, device };
+        // (rated, lobby.same_network_rated, origins, paired)
+        let cases = [
+            (true, true, [net(7), net(7)], false),
+            (true, true, [net(7), net(8)], true),
+            (true, true, [net(0), net(0)], true),
+            (false, true, [net(7), net(7)], true),
+            (true, false, [net(7), net(7)], true),
+            (true, false, [dev(5), dev(5)], false),
+            (true, true, [dev(5), dev(6)], true),
+            (false, true, [dev(5), dev(5)], true),
+        ];
+        for (case, (is_rated, rule, origins, paired)) in cases.into_iter().enumerate() {
+            let (mut l, _) = fixture(|c| c.same_network_rated = rule);
+            for (user, origin) in [1, 2].into_iter().zip(origins) {
+                let mut w = who(user);
+                w.origin = origin;
+                seek_as(&mut l, 0, &w, 1500, req(300, 0, is_rated));
+            }
+            let made = games(&wave(&mut l, 2 * SEC)).len();
+            assert_eq!(made, usize::from(paired), "case {case}");
+        }
+        // A repeated seek carries the socket's latest origin.
+        let (mut l, _) = fixture(|_| {});
+        let mut w = who(1);
+        w.origin = net(7);
+        seek_as(&mut l, 0, &w, 1500, req(300, 0, true));
+        w.origin = net(9);
+        seek_as(&mut l, 0, &w, 1500, req(300, 0, true));
+        let mut other = who(2);
+        other.origin = net(7);
+        seek_as(&mut l, 0, &other, 1500, req(300, 0, true));
+        assert_eq!(games(&wave(&mut l, 2 * SEC)).len(), 1);
+    }
+
+    #[test]
+    fn refused_pairs_are_counted_and_the_rule_switches_at_the_next_wave() {
+        let (mut l, live) = fixture(|_| {});
+        let stats = Arc::clone(&l.stats);
+        let count = || {
+            (
+                stats.skipped_network_total.load(Relaxed),
+                stats.skipped_device_total.load(Relaxed),
+            )
+        };
+        for user in [1, 2] {
+            let mut w = who(user);
+            w.origin = Origin { addr: 7, device: 3 };
+            seek_as(&mut l, 0, &w, 1500, req(300, 0, true));
+        }
+        assert!(games(&wave(&mut l, 2 * SEC)).is_empty());
+        assert_eq!(count(), (2, 0), "one address: counted as network");
+        // A reload turns the address rule off; the device rule still holds.
+        stats.same_network_rated.store(false, Relaxed);
+        assert!(games(&wave(&mut l, 4 * SEC)).is_empty());
+        assert_eq!(count(), (2, 2));
+        let mut w = who(3);
+        w.origin = Origin { addr: 7, device: 4 };
+        seek_as(&mut l, 4 * SEC, &w, 1500, req(300, 0, true));
+        assert_eq!(
+            games(&wave(&mut l, 6 * SEC)).len(),
+            1,
+            "same address, other device"
+        );
+        assert!(live.contains(3));
+        let mut gauge = None;
+        stats.visit(|name, _, value| {
+            if name == "arena_lobby_same_network_rated" {
+                gauge = Some(value);
+            }
+        });
+        assert_eq!(gauge, Some(0));
+    }
+
+    #[test]
+    fn rated_pools_ignore_colour_wishes_and_toss_a_coin() {
+        let mut white_count = [0u32; 2];
+        for seed in 0..64 {
+            let (mut l, _) = fixture(|_| {});
+            l.seed_coin(seed);
+            let mut r = req(300, 0, true);
+            r.col = ColorPref::White;
+            seek(&mut l, 0, 1, 1500, r);
+            seek(&mut l, 0, 2, 1500, r);
+            let out = wave(&mut l, 2 * SEC);
+            let made = games(&out);
+            assert_eq!(made.len(), 1, "two white wishes pair in a rated pool");
+            white_count[usize::from(made[0].header.white == 2)] += 1;
+        }
+        // Each user had white at least once: a fixed assignment never does.
+        assert!(white_count.iter().all(|&n| n > 0), "{white_count:?}");
+        // The coin is seedable: the same seed gives the same colours.
+        let colours = |seed| {
+            let (mut l, _) = fixture(|_| {});
+            l.seed_coin(seed);
+            (0..16)
+                .map(|round| {
+                    let (a, b) = (10 + 2 * round, 11 + 2 * round);
+                    seek(&mut l, 0, a, 1500, req(300, 0, true));
+                    seek(&mut l, 0, b, 1500, req(300, 0, true));
+                    games(&wave(&mut l, 2 * SEC))[0].header.white == a
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(colours(7), colours(7));
+        assert_ne!(colours(7), colours(8));
+        // A casual pool keeps the wishes: white against black, and two white wishes never pair.
+        for _ in 0..16 {
+            let (mut l, _) = fixture(|_| {});
+            let mut r = req(300, 0, false);
+            r.col = ColorPref::Black;
+            seek(&mut l, 0, 1, 1500, r);
+            r.col = ColorPref::White;
+            seek(&mut l, 0, 2, 1500, r);
+            let out = wave(&mut l, 2 * SEC);
+            assert_eq!(games(&out)[0].header.white, 2);
+        }
+        let (mut l, _) = fixture(|_| {});
+        let mut r = req(300, 0, false);
+        r.col = ColorPref::White;
+        seek(&mut l, 0, 1, 1500, r);
+        seek(&mut l, 0, 2, 1500, r);
+        assert!(games(&wave(&mut l, 2 * SEC)).is_empty());
     }
 
     #[test]

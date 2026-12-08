@@ -333,14 +333,22 @@ REST in section 6):
   writes frames through `Registry::try_send` and sends `Input::CreateGame` to the shard with
   `try_send` (a shard that cannot take it frees the players and they are told `busy`).
 - **`LiveSet`** gets a game when the lobby sends it (`try_begin`, atomic for both players) and when
-  start-up recovers it (`begin_recovered`, before the listener opens); `Notice::Ended` (new, sent
-  by the shard when the result is decided) and the refusal notices remove it. It implements
-  `LiveGames`, so shedding admits sockets of players, and `hello.g` names a player's live game.
+  start-up recovers it (`begin_recovered`, before the listener opens). A finished game leaves it
+  on `Notice::EndDurable`, when its `End` record is committed (D-59), never when the result is
+  decided: so no new game of either player can be journaled before that `End`. The runner passes
+  gated notices on before the gated frames of the same commit, so a player who reads `end` is
+  already free. `CreateRefused` (nothing was journaled), `RecoverRefused` and `RecoverFailed`
+  (start-up, before the lobby runs; the aborted game's `End` is durable before the listener
+  opens) remove it at once. A quarantined `End` (D-31) still frees: the batch commits without it
+  and the mark moves. `LiveSet::end` acts once per game, so a repeated notice never frees a
+  later game of the same players. It implements `LiveGames`, so shedding admits sockets of
+  players, and `hello.g` names a player's live game.
 - **Rematch (D-50)** lives in the lobby (`lobby/state/rematch.rs`), not the shard. When the shard
   journals a game's `End` it also emits `GatedNotice { mark, Notice::EndDurable }`; the runner
   holds it in a queue beside the gated frames and passes it on only when the writer's committed
-  mark reaches `mark`, `notice_handler` forwards it as `LobbyMsg::GameEnded` with `try_send`
-  (a full queue loses the slot and counts `arena_lobby_rematch_lost_total`). A rematch's
+  mark reaches `mark`, `notice_handler` frees the players and forwards it as
+  `LobbyMsg::GameEnded` with `try_send` (a full queue loses the slot and counts
+  `arena_lobby_rematch_lost_total`; the players are free all the same). A rematch's
   `Create` is therefore journaled only after the old game's `End` is committed, and a `kill -9`
   cannot recover two live games for one pair. The rematch itself is `make_game` with swapped colours, so
   `LiveSet::try_begin` makes a double accept atomic.
@@ -349,8 +357,16 @@ REST in section 6):
   `GET /api/v1/live/games` clones the shard pointers and merges them, no store read. A game is
   listed once its `Create` mark is committed (`create_mark`), so a crash never forgets a listed
   game.
-- **Not applied:** the same-network rule for rated pairing (the lobby has no addresses; the
-  hashes are 0). Seeks, challenges and the rating cache are memory only.
+- **Rated pools (D-60, D-61).** The socket hands the lobby an `Origin` with every request: the
+  salted key of its address (`Admitted::pairing_key`: the exact IPv4 address, the IPv6 /64, as
+  the per-address cap counts them) and the salted key of the ticket's `dh`
+  (`Admission::device_key`), 0 when unknown; `Debug` prints neither. A rated wave passes them to
+  `arena_core::pairing::pair_counting` as `ip_hash` (0 while `LobbyStats::same_network_rated`,
+  set from `lobby.same_network_rated` at start and on SIGHUP, is off) and `device_hash`, counts
+  the candidates they refused (`arena_lobby_pairs_skipped_total{rule}`), drops colour wishes and
+  colour history, and tosses the lobby's coin for each pair (an OS-seeded `StdRng`,
+  `Lobby::seed_coin` in tests). Casual pools are unchanged. Seeks, challenges and the rating
+  cache are memory only.
 - **REST** (`rest.rs`) is merged into the admin router by `admin::app`.
 
 ## 8. Tickets and abuse (D-07, D-09)
@@ -383,7 +399,7 @@ REST in section 6):
 - Deployment: the WebSocket listener must be reachable **directly**: a DNS-only A/AAAA record to
   the VPS on :443, the firewall open to 443 and ssh only. Behind a proxy or `cloudflared` every
   client shares the proxy's address and the per-address caps, the per-network rate limits and
-  the `/24` rule for rated pairing all misfire (one address can be the whole player base).
+  the address rule for rated pairing all misfire (one address can be the whole player base).
   PROXY protocol v2 is **not implemented**; supporting it needs the owner's agreement (it would
   also need a trusted-proxy list so a client cannot forge its address).
 
@@ -461,7 +477,7 @@ REST in section 6):
 Every key can be overridden as `ARENA__<SECTION>__<KEY>=value` (`ARENA__LIMITS__MAX_SOCKETS=50000`).
 The file holds paths, never secrets. SIGHUP re-reads the certificate, key, keyring and resume key
 files, validates all of them first and swaps them together (a failure of any one keeps all the
-running ones); other keys need a restart. `arena --check`
+running ones), then applies `lobby.same_network_rated`; other keys need a restart. `arena --check`
 validates the file and the key files and exits. Durations are in milliseconds (`_ms`).
 
 | key | default | meaning |
@@ -676,9 +692,9 @@ persisted chat, engine or anti-cheat, IP-bound tickets.
 3. Bugs in clock, lag or restart refunds (prize integrity).
 4. Reconnect storm cascade: TLS, `full` snapshots, the portal issuing tickets.
 5. Trust in the portal signing key; single box is a single point of failure.
-6. **Known risk, not fixed:** `Notice::Ended` frees both players when the result is decided,
-   before the `End` record is committed (D-39). The old `End` is appended to its shard's buffer
-   before the notice fires, and the writer's `take_all` takes every shard buffer into one batch
+6. **Resolved (D-59, which supersedes D-39):** `Notice::Ended` freed both players when the result
+   was decided, before the `End` record was committed (D-39). The old `End` is appended to its
+   shard's buffer before the result is known to the lobby, and the writer's `take_all` takes every shard buffer into one batch
    committed in one transaction, so the new game's `Create` normally commits with or after it.
    It can commit first in two cases: (a) `journal.max_batch_records` stops a pass before the old
    game's shard, and the next pass restarts at shard 0 and takes the new `Create` from a lower
@@ -688,5 +704,11 @@ persisted chat, engine or anti-cheat, IP-bound tickets.
    shards rebuild and resume their clocks, and the `LiveSet` maps the user to the last one
    registered, so the player holds two running games. Rematch (D-50) is safe because a slot opens
    only on `EndDurable`, released after `commit(mark)`, which runs after the whole batch, the
-   isolate path included. Seeks, pairings and challenges keep the race. Fixing it means freeing
-   players on `EndDurable` instead (a wait of normally under 250 ms), which was not done here.
+   isolate path included. Seeks, pairings and challenges kept the race. Now `Notice::Ended` is
+   gone and every finished game frees its players on `EndDurable`, so no new game of theirs can
+   be journaled before the old `End`, in any pass order or isolate split. Reproduced and covered
+   by `crates/arena-server/tests/one_live_game.rs` (a batch cut, an isolate crash, and a random
+   simulation that checks the durable journal after every transaction across restarts); the
+   wait is the commit that also releases `end` (about 10 ms from `abort` to `end` in
+   `lobby_e2e`, `docs/CAPACITY.md`). Left open by D-31: an `End` record quarantined as
+   unstorable still frees the players while a crash would recover its game.

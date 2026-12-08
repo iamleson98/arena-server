@@ -289,11 +289,6 @@ pub enum Notice {
         game_id: u64,
         handle: GameHandle,
     },
-    /// The game ended (any status): its players may start another. Sent when the result is
-    /// decided, before the `end` frame is released and before the archive commit.
-    Ended {
-        game_id: u64,
-    },
     /// The finished game left memory; its handle is dead.
     Evicted {
         game_id: u64,
@@ -312,9 +307,11 @@ pub enum Notice {
         conn: ConnRef,
         game_id: u64,
     },
-    /// The game's `End` record is committed: its two players may rematch. Always travels as a
-    /// [`GatedNotice`] on the `End` record, never directly, so a rematch's `Create` can never
-    /// commit before this game's `End` (a crash would recover two live games for one pair).
+    /// The game's `End` record is committed (or quarantined, D-31): its two players are free for
+    /// another game and may rematch. Always travels as a [`GatedNotice`] on the `End` record,
+    /// never directly, so no new game of either player (pairing, challenge or rematch) can put
+    /// its `Create` into the journal before this game's `End`: a crash between the two would
+    /// recover two live games for one user (D-59).
     EndDurable {
         game_id: u64,
         white: u64,
@@ -501,6 +498,9 @@ pub struct ShardConfig {
     /// A `sub` for a game the shard does not hold emits [`Notice::SubMiss`] instead of
     /// answering `err gone`: the archive may know the result.
     pub sub_miss_notice: bool,
+    /// Test hook: the next `finish` of this game panics right after its `End` record.
+    #[cfg(test)]
+    pub(crate) panic_after_end_of: std::cell::Cell<Option<u64>>,
 }
 
 impl Default for ShardConfig {
@@ -515,6 +515,8 @@ impl Default for ShardConfig {
             flag_slack_cs: FLAG_DRAIN_SLACK_CS,
             wall_base_ms: 0,
             sub_miss_notice: false,
+            #[cfg(test)]
+            panic_after_end_of: std::cell::Cell::new(None),
         }
     }
 }

@@ -11,7 +11,7 @@
 //!   that block expires once either player has waited [`REMATCH_AFTER_CS`] (60 s), so a
 //!   small pool cannot starve.
 //! - Rated games never pair two seeks sharing a non-zero `ip_hash` or `device_hash`
-//!   (0 means unknown).
+//!   (0 means unknown). [`pair_counting`] counts the candidates these two rules refused.
 //! - Two seeks that both hard-request the same colour (white/white or black/black) never pair.
 //! - Seeks are deduplicated by user inside [`pair`] (the longest wait is kept). The lobby must
 //!   still remove a paired user from **all** pools it keeps them in (other time controls,
@@ -74,7 +74,7 @@ pub struct Seek {
     pub color_pref: ColorPref,
     /// Colour the user played last, for balancing.
     pub last_color: Option<Color>,
-    /// Hash of the IP /24 (/64); 0 when unknown.
+    /// Hash of the IPv4 address or the IPv6 /64; 0 when unknown.
     pub ip_hash: u64,
     /// Hash of the device id; 0 when unknown.
     pub device_hash: u64,
@@ -88,24 +88,40 @@ pub fn window(waited_cs: u64) -> u32 {
     WINDOW_MIN + (WINDOW_MAX - WINDOW_MIN) * w / WINDOW_FULL_CS as u32
 }
 
-fn compatible(a: &Seek, b: &Seek) -> bool {
+/// Candidate pairs of a wave that every other rule allowed and the rated same-network rules
+/// refused: one network (`ip_hash`) or, on different networks, one device (`device_hash`). Two
+/// seeks that keep waiting are counted again in every wave.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Skipped {
+    pub network: u64,
+    pub device: u64,
+}
+
+/// Why two seeks may not pair.
+enum Block {
+    Rules,
+    Network,
+    Device,
+}
+
+fn compatible(a: &Seek, b: &Seek) -> Result<(), Block> {
     if a.user == b.user || a.rated != b.rated {
-        return false;
+        return Err(Block::Rules);
     }
     let rematch_ok = a.waited_cs >= REMATCH_AFTER_CS || b.waited_cs >= REMATCH_AFTER_CS;
     if !rematch_ok && (a.last_opponent == Some(b.user) || b.last_opponent == Some(a.user)) {
-        return false;
+        return Err(Block::Rules);
     }
     if a.color_pref != ColorPref::Random && a.color_pref == b.color_pref {
-        return false;
+        return Err(Block::Rules);
     }
-    if a.rated
-        && ((a.ip_hash != 0 && a.ip_hash == b.ip_hash)
-            || (a.device_hash != 0 && a.device_hash == b.device_hash))
-    {
-        return false;
+    if a.rated && a.ip_hash != 0 && a.ip_hash == b.ip_hash {
+        return Err(Block::Network);
     }
-    true
+    if a.rated && a.device_hash != 0 && a.device_hash == b.device_hash {
+        return Err(Block::Device);
+    }
+    Ok(())
 }
 
 /// Order in which seeks are served: longest wait first, then user id.
@@ -163,6 +179,11 @@ fn dedupe(seeks: &[Seek]) -> Vec<Seek> {
 
 /// Pairs one pool's seeks. Each user appears in at most one pair; unpaired seeks wait.
 pub fn pair(seeks: &[Seek]) -> Vec<(u64, u64)> {
+    pair_counting(seeks, &mut Skipped::default())
+}
+
+/// [`pair`], adding to `skipped` the candidates the rated same-network rules refused.
+pub fn pair_counting(seeks: &[Seek], skipped: &mut Skipped) -> Vec<(u64, u64)> {
     let seeks = &dedupe(seeks)[..];
     let n = seeks.len();
     // Rating-sorted order, ties by wait then user so the list is input-order independent.
@@ -242,9 +263,14 @@ pub fn pair(seeks: &[Seek]) -> Vec<(u64, u64)> {
             } else {
                 right = next[cand_pos];
             }
-            if compatible(me, other) {
-                best = Some(j);
-                break;
+            match compatible(me, other) {
+                Ok(()) => {
+                    best = Some(j);
+                    break;
+                }
+                Err(Block::Network) => skipped.network += 1,
+                Err(Block::Device) => skipped.device += 1,
+                Err(Block::Rules) => {}
             }
         }
         if let Some(j) = best {

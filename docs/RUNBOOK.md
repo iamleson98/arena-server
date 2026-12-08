@@ -86,9 +86,10 @@ lost).
 
 ## 3. Certificates and keys without a restart
 
-`systemctl reload arena` (SIGHUP) re-reads the certificate, key, ticket keyring and resume keys.
-All files are validated first and swapped together: if any one is bad, nothing changes and the log
-says `reload failed, nothing was changed`. Open sockets keep their old session; new handshakes
+`systemctl reload arena` (SIGHUP) re-reads the certificate, key, ticket keyring and resume keys,
+then applies `lobby.same_network_rated` from the configuration file (the only other setting a
+reload changes). All files are validated first and swapped together: if any one is bad, nothing
+changes and the log says `reload failed, nothing was changed`. Open sockets keep their old session; new handshakes
 use the new certificate. ACME: `deploy/scripts/acme-deploy-hook.sh` copies the renewed files to
 `/etc/arena/tls` and reloads (section 1, step 6).
 
@@ -191,7 +192,10 @@ without a restart:
 4. a backlog after the outage is written in slices of `journal.max_batch_records` (50,000), so the
    catch-up does not stall the writer in one huge transaction;
 5. the moment a write succeeds again everything clears by itself. `end` frames (the game's result)
-   are held until the game is durable, so no result is announced that a crash could undo.
+   are held until the game is durable, so no result is announced that a crash could undo. The
+   players of a game that ended during the outage stay "playing" until the same commit (D-59):
+   their `seek`, `challenge` and rematch frames are `already-playing` (new games are refused
+   anyway) and `hello.g` still names the finished game.
 
 **Rotation failures** are not store outages: a failing `begin`/`finish` of the journal rotation, a
 pass that cannot capture a snapshot, or a record of a live game that can never be stored are
@@ -231,6 +235,7 @@ fix the permissions.
 | many `4503` after a restart | the storm window and the handshake caps; they settle within minutes |
 | WAL file keeps growing | a reader holding a transaction (`arena_checkpoint_busy_total`); never `cp` the database file while the server runs, use a backup |
 | a user must be cut off now | section 9 |
+| rated seeks wait for ever while casual ones pair (a school, a club, a LAN party) | the same-network rule (D-60): rated pools never pair one IPv4 address or IPv6 /64, nor one device (`dh`); `arena_lobby_pairs_skipped_total{rule="network"}` (or `"device"`) grows while they wait. Set `lobby.same_network_rated = false` and `systemctl reload arena` (no restart) to allow one address; the device rule stays |
 
 ## 9. Revoking a user
 
@@ -266,7 +271,7 @@ string in both places). The admin listener is plain HTTP and `/metrics` has no k
 `listen.admin_addr` on loopback and, if the portal is on another box, put a TLS proxy of your own in
 front of `/api/v1/` only. Watch `arena_lobby_*` (`seeks`, `challenges`, `refused_total{code}`,
 `queue_full_total`, `create_failed_total`, `rematches`, `rematch_games_total`,
-`rematch_lost_total`) for the lobby.
+`rematch_lost_total`, `pairs_skipped_total{rule}`, the `same_network_rated` gauge) for the lobby.
 
 ## 11. Load test (`arena-bot`)
 
@@ -411,8 +416,9 @@ ssh -N -L 19090:127.0.0.1:9090 USER@node &            # the admin listener is pl
 ```
 
 The node's abuse limits are per network and one bot host is one network: raise `limits.per_ip_sockets`,
-`new_conn_per_s`, `new_conn_burst`, `handshakes_per_net`, `lobby.rate_per_min` and `api.rate_per_s` on a
-test node as the generated `arena.toml` does (`arena-bot gen-config` writes one to copy from), and keep
+`new_conn_per_s`, `new_conn_burst`, `handshakes_per_net`, `lobby.rate_per_min` and `api.rate_per_s`, and
+set `lobby.same_network_rated = false` (or no rated bot game ever pairs), on a test node as the generated
+`arena.toml` does (`arena-bot gen-config` writes one to copy from), and keep
 `limits.max_sockets` above the run's sockets, or the run measures the limits and not the server. The
 bot refuses a node that does not answer `/readyz`, whose REST key is wrong or that has games live.
 

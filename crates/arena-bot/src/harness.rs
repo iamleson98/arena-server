@@ -245,6 +245,7 @@ rotation_period_ms = {rotation}
 
 [lobby]
 rate_per_min = 1000000
+same_network_rated = false   # every bot connects from this one box
 
 [api]
 key_file = "{api}"

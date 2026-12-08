@@ -18,8 +18,9 @@ use arena_server::auth::Auth;
 use arena_server::config::Config;
 use arena_server::conn::unix_ms;
 use arena_server::fdlimit::{self, FdCheck};
+use arena_server::lobby::LobbyStats;
 use arena_server::registry::NoticeHandler;
-use arena_server::reload::reload_keys;
+use arena_server::reload::{apply_lobby, reload_keys};
 use arena_server::rest::ApiKey;
 use arena_server::startup::{JournalMode, StartParams, recover_and_start, start_memory};
 use arena_server::tls::TlsState;
@@ -129,11 +130,18 @@ fn load_keys(config: &Config, boot_ms: u64) -> Result<Keys, BoxError> {
     Ok((auth, tls, api))
 }
 
-/// SIGHUP: certificate, key, keyring and resume key files again. Everything is validated first
-/// and swapped together; a failure of any one keeps all that is running.
-fn reload(args: &Args, auth: &Auth, tls: &TlsState) -> Result<(), BoxError> {
+/// SIGHUP: certificate, key, keyring and resume key files again, then
+/// `lobby.same_network_rated`. Everything is validated first and swapped together; a failure of
+/// any one keeps all that is running.
+fn reload(args: &Args, auth: &Auth, tls: &TlsState, lobby: &LobbyStats) -> Result<(), BoxError> {
     let config = Config::load(args.config.as_deref(), env_pairs())?;
     reload_keys(&config, auth, tls)?;
+    if apply_lobby(&config, lobby) {
+        tracing::info!(
+            same_network_rated = config.lobby.same_network_rated,
+            "lobby.same_network_rated changed"
+        );
+    }
     Ok(())
 }
 
@@ -213,8 +221,8 @@ async fn serve(config: Config, args: Args) -> Result<(), BoxError> {
     let mut int = signal(SignalKind::interrupt())?;
     loop {
         tokio::select! {
-            _ = hup.recv() => match reload(&args, &auth, &tls) {
-                Ok(()) => tracing::info!("reloaded certificate, key, keyring and resume keys"),
+            _ = hup.recv() => match reload(&args, &auth, &tls, &running.lobby_stats) {
+                Ok(()) => tracing::info!("reloaded certificate, key, keyring, resume keys and lobby.same_network_rated"),
                 Err(error) => tracing::warn!(%error, "reload failed, nothing was changed"),
             },
             _ = term.recv() => break,

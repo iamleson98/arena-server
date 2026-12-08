@@ -4,9 +4,12 @@
 //! * Sockets send [`LobbyMsg`]s through a bounded channel with `try_send`; a full queue is
 //!   answered `err busy` on the socket, the socket task never waits.
 //! * [`LiveSet`] is the index of users in a live game. The lobby adds a game when it sends the
-//!   `CreateGame`; shard notices remove it (`Notice::Ended`, refusals) and start-up adds the
-//!   recovered games before the listener opens. It implements [`LiveGames`], so shedding admits
-//!   the sockets of players.
+//!   `CreateGame`; shard notices remove it and start-up adds the recovered games before the
+//!   listener opens. A finished game frees its players only when its `End` record is committed
+//!   (`Notice::EndDurable`, the same commit that releases the `end` frame), so no new game of
+//!   theirs can reach the journal before that `End` and a crash never recovers two live games
+//!   for one user (D-59). A refused creation or recovery frees them at once: nothing of that
+//!   game is live. It implements [`LiveGames`], so shedding admits the sockets of players.
 //! * [`run`] is the task: it reads ratings (cache first, `Reader::rating` with a timeout,
 //!   otherwise the ticket's hint), steps the pure state machine in `core`, sends the frames and
 //!   the shard inputs, and runs a pairing wave every `lobby.wave_ms`.
@@ -18,7 +21,7 @@ mod state;
 mod tc;
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -29,7 +32,9 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior, interval, timeout};
 
-pub use self::state::{Cx, Finished, Gated, Lobby, NewGame, Out, Party, Peek, Rated, Req, To, Who};
+pub use self::state::{
+    Cx, Finished, Gated, Lobby, NewGame, Origin, Out, Party, Peek, Rated, Req, To, Who,
+};
 pub use self::tc::{MAX_INC_S, MAX_INITIAL_S, MIN_INITIAL_S, Perf, TimeControl};
 use crate::config::LobbySection;
 use crate::conn::{ConnCtx, LiveGames, unix_ms};
@@ -62,7 +67,7 @@ pub enum LobbyMsg {
     Refused {
         users: [u64; 2],
     },
-    /// A game's `End` is committed: its players may rematch (`Notice::EndDurable`).
+    /// A game's `End` is committed: its players are free and may rematch (`Notice::EndDurable`).
     GameEnded(Finished),
     RematchOffer {
         who: Who,
@@ -133,6 +138,13 @@ pub struct LobbyStats {
     pub create_failed_total: AtomicU64,
     /// A socket request dropped because the lobby queue was full.
     pub queue_full_total: AtomicU64,
+    /// Candidate rated pairs the same-network rules refused (`pairing::Skipped`), counted in
+    /// every wave the two keep waiting.
+    pub skipped_network_total: AtomicU64,
+    pub skipped_device_total: AtomicU64,
+    /// `lobby.same_network_rated` as the waves apply it now: set from the configuration at start
+    /// and again on SIGHUP (`reload::apply_lobby`), exported as a 0/1 gauge.
+    pub same_network_rated: AtomicBool,
     /// Refusals by code, in [`REFUSALS`] order.
     pub refused_total: [AtomicU64; REFUSALS.len()],
 }
@@ -181,6 +193,21 @@ impl LobbyStats {
         ];
         for (name, counter) in plain {
             f(name, None, counter.load(Relaxed));
+        }
+        f(
+            "arena_lobby_same_network_rated",
+            None,
+            u64::from(self.same_network_rated.load(Relaxed)),
+        );
+        for (rule, counter) in [
+            ("network", &self.skipped_network_total),
+            ("device", &self.skipped_device_total),
+        ] {
+            f(
+                "arena_lobby_pairs_skipped_total",
+                Some(("rule", rule)),
+                counter.load(Relaxed),
+            );
         }
         for (code, counter) in REFUSALS.iter().zip(&self.refused_total) {
             f(
@@ -270,10 +297,12 @@ impl LiveGames for LiveSet {
     }
 }
 
-/// The shards' notices as the lobby needs them: a finished, refused or failed game frees its
-/// players; a refused creation is also reported to the lobby, which tells them; a game whose
-/// `End` is committed opens its rematch slot (`try_send`: a full queue loses the slot and counts
-/// it). `inner` sees every notice afterwards.
+/// The shards' notices as the lobby needs them: a game whose `End` is committed (or
+/// quarantined, D-31) frees its players and opens its rematch slot (`try_send`: a full queue
+/// loses the slot and counts it, the players are free all the same); a refused creation or a
+/// refused or failed recovery frees them at once, and a refused creation is also reported to the
+/// lobby, which tells them. Every path frees through [`LiveSet::end`], which acts once per game.
+/// `inner` sees every notice afterwards.
 pub fn notice_handler(
     live: Arc<LiveSet>,
     lobby: mpsc::Sender<LobbyMsg>,
@@ -282,9 +311,7 @@ pub fn notice_handler(
 ) -> NoticeHandler {
     Arc::new(move |notice| {
         match &notice {
-            Notice::Ended { game_id }
-            | Notice::RecoverRefused { game_id, .. }
-            | Notice::RecoverFailed { game_id, .. } => {
+            Notice::RecoverRefused { game_id, .. } | Notice::RecoverFailed { game_id, .. } => {
                 live.end(*game_id);
             }
             Notice::CreateRefused { game_id, .. } => {
@@ -302,6 +329,7 @@ pub fn notice_handler(
                 increment_cs,
                 rated,
             } => {
+                live.end(*game_id);
                 let done = Finished {
                     game: *game_id,
                     white: *white,

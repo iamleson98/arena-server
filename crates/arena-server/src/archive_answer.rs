@@ -681,7 +681,10 @@ mod tests {
             conn: conn(1),
             game_id: GAME,
         });
-        handler(Notice::Ended { game_id: GAME });
+        handler(Notice::SubRefused {
+            conn: conn(1),
+            game_id: GAME,
+        });
         assert_eq!(seen.lock().unwrap().len(), 1);
         assert_eq!(rig.answer.requests_total.load(Relaxed), 1);
         until("the answer", || !rig.frames.texts(conn(1)).is_empty()).await;

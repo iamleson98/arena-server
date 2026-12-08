@@ -685,8 +685,9 @@ impl GameEntry {
         }
     }
 
-    /// Ends the game: stops the clock at `stop_cs`, broadcasts `end`, journals `End`, emits the
-    /// writer's `Ended` record and schedules eviction.
+    /// Ends the game: stops the clock at `stop_cs`, journals `End` with its gated
+    /// `Notice::EndDurable`, broadcasts `end`, emits the writer's `Ended` record and schedules
+    /// eviction.
     #[allow(clippy::too_many_arguments)]
     fn finish(
         &mut self,
@@ -709,6 +710,24 @@ impl GameEntry {
         }));
         // Players never see a result the journal could still lose.
         self.end_gate = Some(mark);
+        // Queued with the record itself, before anything below can fail: the players are freed
+        // by this record's commit even if the rest of this step panics (D-59).
+        out.fx.gated_notices.push(GatedNotice {
+            mark,
+            notice: Notice::EndDurable {
+                game_id: self.header.game_id,
+                white: self.header.white,
+                black: self.header.black,
+                initial_cs: self.header.initial_cs,
+                increment_cs: self.header.increment_cs,
+                rated: self.header.rated,
+            },
+        });
+        #[cfg(test)]
+        if out.cfg.panic_after_end_of.get() == Some(self.header.game_id) {
+            out.cfg.panic_after_end_of.set(None);
+            panic!("injected test panic after the End record");
+        }
         if self.has_audience() {
             wire::write_end(
                 out.buf,
@@ -741,20 +760,6 @@ impl GameEntry {
             }),
         });
         out.fx.metrics.games_ended += 1;
-        out.fx.notices.push(Notice::Ended {
-            game_id: self.header.game_id,
-        });
-        out.fx.gated_notices.push(GatedNotice {
-            mark,
-            notice: Notice::EndDurable {
-                game_id: self.header.game_id,
-                white: self.header.white,
-                black: self.header.black,
-                initial_cs: self.header.initial_cs,
-                increment_cs: self.header.increment_cs,
-                rated: self.header.rated,
-            },
-        });
     }
 
     fn try_move(

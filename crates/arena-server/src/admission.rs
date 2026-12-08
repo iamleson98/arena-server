@@ -143,6 +143,9 @@ pub struct Admitted {
     /// The salted key of the connection's network for the public API's rate limits (IPv4 /24,
     /// IPv6 /48: one site behind one prefix).
     net: u64,
+    /// The salted key of the connection's address for the same-network rule of rated pools
+    /// (D-60): the exact IPv4 address, the IPv6 /64; never 0.
+    pairing_key: u64,
     handshake: Option<OwnedSemaphorePermit>,
     /// The network whose in-flight handshake count this connection is part of.
     net_key: Option<u64>,
@@ -156,6 +159,15 @@ impl Admitted {
     /// The salted per-network key (never the address): the public API's rate limits use it.
     pub fn net(&self) -> u64 {
         self.net
+    }
+
+    /// The salted key of the connection's address for the same-network rule of rated pools: the
+    /// exact IPv4 address (an IPv4-mapped IPv6 address counts as IPv4) and the IPv6 /64, as the
+    /// per-address admission cap counts them. Not the IPv4 /24: carrier NAT puts thousands of
+    /// strangers on one /24, while players at one home share the exact address. Never 0, which
+    /// the pairing reads as unknown.
+    pub fn pairing_key(&self) -> u64 {
+        self.pairing_key
     }
 
     /// The WebSocket is up: the handshake budget is free again. Returns whether a permit was
@@ -255,6 +267,13 @@ impl Admission {
         }
     }
 
+    /// The salted key of a ticket's device id (`dh`) for the same-network rule of rated pools
+    /// (D-60): the same per-boot salt as the network keys, in its own domain; never 0. The id
+    /// itself is never kept or logged.
+    pub fn device_key(&self, device: &str) -> u64 {
+        self.salt.hash_one((0xD1u8, device)).max(1)
+    }
+
     /// The public API's network key: the admission network for IPv4 (`net_key`), the /48 for
     /// IPv6.
     fn public_net(&self, ip: IpAddr, net_key: u64) -> u64 {
@@ -327,6 +346,7 @@ impl Admission {
             admission: Arc::clone(self),
             ip_key,
             net: self.public_net(ip, net_key),
+            pairing_key: ip_key.max(1),
             handshake: None,
             net_key: None,
             guest: false,
@@ -928,5 +948,34 @@ mod tests {
             .collect();
         assert_eq!(players.len(), 20);
         assert_eq!(a.open(), lim.max_sockets);
+    }
+
+    #[test]
+    fn pairing_keys_name_the_ipv4_address_or_ipv6_64_and_the_device_never_zero() {
+        let a = Admission::new(&Limits {
+            per_ip_sockets: 100,
+            ..limits()
+        });
+        let v6 = |s: &str| IpAddr::V6(s.parse().unwrap());
+        let key = |ip: IpAddr| a.admit(ip).unwrap().pairing_key();
+        // IPv4 by the exact address (an IPv4-mapped address is IPv4), never by the /24.
+        assert_eq!(key(v4(10, 1, 2, 3)), key(v4(10, 1, 2, 3)));
+        assert_eq!(key(v4(10, 1, 2, 3)), key(v6("::ffff:10.1.2.3")));
+        assert_ne!(key(v4(10, 1, 2, 3)), key(v4(10, 1, 2, 200)));
+        assert_ne!(key(v4(10, 1, 2, 3)), key(v4(10, 1, 3, 3)));
+        // IPv6 by the /64.
+        assert_eq!(key(v6("2001:db8:1:1::1")), key(v6("2001:db8:1:1:ffff::2")));
+        assert_ne!(key(v6("2001:db8:1:1::1")), key(v6("2001:db8:1:2::1")));
+        assert_ne!(key(v4(10, 1, 2, 3)), 0);
+        // The salt is per boot: another instance keys the same network differently.
+        let b = Admission::new(&limits());
+        assert_ne!(
+            key(v4(10, 1, 2, 3)),
+            b.admit(v4(10, 1, 2, 3)).unwrap().pairing_key()
+        );
+        assert_eq!(a.device_key("phone-1"), a.device_key("phone-1"));
+        assert_ne!(a.device_key("phone-1"), a.device_key("phone-2"));
+        assert_ne!(a.device_key("phone-1"), b.device_key("phone-1"));
+        assert_ne!(a.device_key("x"), 0);
     }
 }

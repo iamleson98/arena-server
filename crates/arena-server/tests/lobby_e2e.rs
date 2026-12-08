@@ -2,17 +2,20 @@
 //! tickets seek, get paired, play to mate and read the result back through the HTTP API on the
 //! admin listener; revocation, friend challenges, recovery of the live-game index and shedding.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arena_core::codec::{FLAG_CHALLENGE, FLAG_REMATCH};
 use arena_core::ids::GameId;
+use arena_core::season::{Applied, SeasonRules, SeasonState, Skip};
 use arena_server::admin;
 use arena_server::auth::{Auth, Keyring, ResumeKeys, TicketSigner, TicketSpec};
 use arena_server::config::Config;
 use arena_server::conn::unix_ms;
+use arena_server::lobby::Perf;
 use arena_server::registry::NoticeHandler;
 use arena_server::rest::ApiKey;
 use arena_server::startup::{Running, StartParams, recover_and_start};
@@ -71,7 +74,7 @@ impl World {
         }
     }
 
-    fn config(db: &Path) -> Config {
+    fn config(db: &Path, tweak: impl FnOnce(&mut Config)) -> Config {
         let mut config = Config::default();
         config.shards.count = 4;
         config.shards.queue = 256;
@@ -82,14 +85,21 @@ impl World {
         config.limits.new_conn_per_s = 10_000;
         config.limits.new_conn_burst = 10_000;
         config.lobby.wave_ms = 50;
+        // Every client here connects from 127.0.0.1: one network. The rule has its own test.
+        config.lobby.same_network_rated = false;
         config.store.path = db.to_owned();
+        tweak(&mut config);
         config.validate().unwrap();
         config
     }
 
     /// Starts a server (with its admin listener) on the runtime `rt`.
     async fn start(&self, rt: &ServerRt, db: &Path) -> Up {
-        let config = Self::config(db);
+        self.start_with(rt, db, |_| {}).await
+    }
+
+    async fn start_with(&self, rt: &ServerRt, db: &Path, tweak: impl FnOnce(&mut Config)) -> Up {
+        let config = Self::config(db, tweak);
         let mut keyring = Keyring::new();
         keyring.insert("portal-1", &self.public).unwrap();
         let auth = Arc::new(Auth::new(
@@ -131,6 +141,18 @@ impl World {
         self.signer.sign(&spec)
     }
 
+    /// Logs in with a ticket that carries the device hash `dh`.
+    async fn login_on_device(&self, running: &Running, user: u64, name: &str, dh: &str) -> Client {
+        let mut spec = TicketSpec::new(user, name, unix_ms());
+        spec.device = Some(dh.to_owned());
+        let mut client = self.open(running).await;
+        client
+            .send(json!({"t": "auth", "d": {"ticket": self.signer.sign(&spec)}}))
+            .await;
+        assert_eq!(client.recv().await["t"], "hello");
+        client
+    }
+
     /// Connects and sends the auth frame; the caller reads what comes back.
     async fn connect(&self, running: &Running, user: u64, name: &str) -> Client {
         self.connect_with(running, user, name, None).await
@@ -143,6 +165,15 @@ impl World {
         name: &str,
         hint: Option<f64>,
     ) -> Client {
+        let mut client = self.open(running).await;
+        client
+            .send(json!({"t": "auth", "d": {"ticket": self.ticket(user, name, hint)}}))
+            .await;
+        client
+    }
+
+    /// A TLS WebSocket to the server, before the auth frame.
+    async fn open(&self, running: &Running) -> Client {
         let addr = running.server.local_addr();
         let tcp = TcpStream::connect(addr).await.unwrap();
         let tls = self
@@ -154,11 +185,7 @@ impl World {
             .into_client_request()
             .unwrap();
         let (ws, _) = client_async(request, tls).await.unwrap();
-        let mut client = Client { ws };
-        client
-            .send(json!({"t": "auth", "d": {"ticket": self.ticket(user, name, hint)}}))
-            .await;
-        client
+        Client { ws }
     }
 
     async fn login(&self, running: &Running, user: u64, name: &str) -> Client {
@@ -400,10 +427,8 @@ async fn seekers_are_paired_play_to_mate_and_the_result_is_served_by_the_api() {
     }
     assert_eq!(white.recv_until("end").await["d"]["st"], "mate");
     black.recv_until("end").await;
-    eventually("players freed", || {
-        !running.live.contains(1001) && !running.live.contains(1002)
-    })
-    .await;
+    // The commit that releases `end` frees the players first (D-59).
+    assert!(!running.live.contains(1001) && !running.live.contains(1002));
 
     // The API serves the committed result.
     let (status, game) = get(admin, &format!("/api/v1/games/{gid}")).await;
@@ -938,4 +963,191 @@ async fn archived(running: &Running, gid: &str) -> ArchivedGame {
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+/// D-60: a rated pool never pairs two sockets of one network (every client here is on
+/// 127.0.0.1) while `lobby.same_network_rated` is on; a casual pool does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rated_seeks_from_one_network_wait_and_casual_ones_pair() {
+    let world = World::new();
+    let dir = tempfile::tempdir().unwrap();
+    let rt = server_runtime();
+    let up = world
+        .start_with(&rt, &db_path(&dir), |c| c.lobby.same_network_rated = true)
+        .await;
+    let running = &up.running;
+    let mut alice = world.login(running, 1001, "alice").await;
+    let mut bob = world.login(running, 1002, "bob").await;
+    for client in [&mut alice, &mut bob] {
+        client.seek(180, 0, true).await;
+        client.recv_until("seek-ok").await;
+    }
+    // Six waves.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(running.live.games(), 0, "one network: no rated pair");
+    let (gid, _) = paired(&mut alice, &mut bob, 300, 0, false).await;
+    assert_eq!(
+        running.live.game_of(1001),
+        Some(GameId::parse(&gid).unwrap().get())
+    );
+    drop((alice, bob));
+    up.running.shutdown().await;
+}
+
+/// D-60: two tickets with the same device hash (`dh`) are never paired in a rated pool, even
+/// with the network rule off; another device pairs with either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rated_seeks_from_one_device_wait() {
+    let world = World::new();
+    let dir = tempfile::tempdir().unwrap();
+    let rt = server_runtime();
+    let up = world.start(&rt, &db_path(&dir)).await;
+    let running = &up.running;
+    let mut carol = world.login_on_device(running, 3001, "carol", "dev-a").await;
+    let mut dave = world.login_on_device(running, 3002, "dave", "dev-a").await;
+    for client in [&mut carol, &mut dave] {
+        client.seek(180, 0, true).await;
+        client.recv_until("seek-ok").await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(running.live.games(), 0, "one device: no rated pair");
+    let mut erin = world.login_on_device(running, 3003, "erin", "dev-b").await;
+    erin.seek(180, 0, true).await;
+    erin.recv_until("start").await;
+    assert!(running.live.contains(3003));
+    assert!(running.live.contains(3001) != running.live.contains(3002));
+    drop((carol, dave, erin));
+    up.running.shutdown().await;
+}
+
+/// D-59: players are freed by the commit of their game's `End`, the same commit that releases
+/// the `end` frame, so a player who has read `end` is free and can seek at once. Measures the
+/// time from the command that ends a game to its `end` frame, which bounds the freeing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn players_are_free_by_the_time_they_read_end() {
+    let world = World::new();
+    let dir = tempfile::tempdir().unwrap();
+    let rt = server_runtime();
+    let up = world.start(&rt, &db_path(&dir)).await;
+    let running = &up.running;
+    let mut samples = Vec::new();
+    for k in 0..10u64 {
+        let (a_id, b_id) = (5001 + 2 * k, 5002 + 2 * k);
+        let mut a = world.login(running, a_id, "a").await;
+        let mut b = world.login(running, b_id, "b").await;
+        let (gid, _) = paired(&mut a, &mut b, 180, 0, false).await;
+        let started = Instant::now();
+        a.send(json!({"t": "abort", "d": {"g": gid}})).await;
+        assert_eq!(a.recv_until("end").await["d"]["st"], "aborted");
+        samples.push(started.elapsed());
+        assert!(!running.live.contains(a_id) && !running.live.contains(b_id));
+        a.seek(600, 0, false).await;
+        let answer = loop {
+            let frame = a.recv().await;
+            if frame["t"] == "seek-ok" || frame["t"] == "err" {
+                break frame;
+            }
+        };
+        assert_eq!(answer["t"], "seek-ok", "{answer}");
+        a.send(json!({"t": "seek-cancel"})).await;
+        a.recv_until("seek-end").await;
+    }
+    samples.sort_unstable();
+    eprintln!(
+        "abort to end (players free): min {:?}, p50 {:?}, max {:?}",
+        samples[0], samples[5], samples[9]
+    );
+    assert!(samples[9] < Duration::from_secs(1), "{samples:?}");
+    up.running.shutdown().await;
+}
+
+/// D-56, D-58: a rated friend challenge and a rated rematch are archived with their origin bit
+/// and the season fold skips both (`Skip::Origin`); a rated pool game of the same kind counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rated_challenges_and_rematches_never_count_for_a_season() {
+    let world = World::new();
+    let dir = tempfile::tempdir().unwrap();
+    let rt = server_runtime();
+    let up = world.start(&rt, &db_path(&dir)).await;
+    let running = &up.running;
+    let mut alice = world.login(running, 6001, "alice").await;
+    let mut bob = world.login(running, 6002, "bob").await;
+
+    alice
+        .send(json!({"t": "challenge", "d": {"t": 180, "i": 0, "rated": true, "col": "w"}}))
+        .await;
+    let created = alice.recv_until("challenge-created").await;
+    let token = created["d"]["token"].as_str().unwrap().to_owned();
+    bob.send(json!({"t": "challenge-accept", "d": {"token": token}}))
+        .await;
+    let challenge = alice.recv_until("start").await["d"]["g"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    bob.recv_until("start").await;
+    play_mate(&mut alice, &mut bob, &challenge).await;
+
+    alice
+        .send(json!({"t": "rematch-offer", "d": {"g": challenge}}))
+        .await;
+    bob.recv_until("rematch").await;
+    bob.send(json!({"t": "rematch-accept", "d": {"g": challenge}}))
+        .await;
+    let rematch = bob.recv_until("start").await["d"]["g"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    alice.recv_until("start").await;
+    play_mate(&mut bob, &mut alice, &rematch).await;
+
+    let mut carol = world.login(running, 6003, "carol").await;
+    let mut dave = world.login(running, 6004, "dave").await;
+    let (pool, carol_white) = paired(&mut carol, &mut dave, 180, 0, true).await;
+    if carol_white {
+        play_mate(&mut carol, &mut dave, &pool).await;
+    } else {
+        play_mate(&mut dave, &mut carol, &pool).await;
+    }
+
+    let id = |gid: &str| GameId::parse(gid).unwrap().get();
+    for gid in [&challenge, &rematch, &pool] {
+        archived(running, gid).await;
+    }
+    let rows = running
+        .reader
+        .as_ref()
+        .unwrap()
+        .season_rows(0, 100)
+        .await
+        .unwrap();
+    let mut season = SeasonState::new(SeasonRules {
+        id: "s".into(),
+        name: "s".into(),
+        perf: Perf::Blitz.code(),
+        start_ms: 0,
+        end_ms: u64::MAX,
+        min_games: 1,
+        min_opponents: 1,
+        max_rd: 500,
+        active_days: 30,
+        pair_day_cap: 10,
+        min_plies: 4,
+        day_offset_ms: 0,
+    });
+    let mut seen = HashMap::new();
+    for row in &rows {
+        assert!(row.rated);
+        seen.insert(row.game_id, (row.flags, season.apply(row)));
+    }
+    assert_eq!(
+        seen[&id(&challenge)],
+        (FLAG_CHALLENGE, Applied::Skipped(Skip::Origin))
+    );
+    assert_eq!(
+        seen[&id(&rematch)],
+        (FLAG_REMATCH, Applied::Skipped(Skip::Origin))
+    );
+    assert_eq!(seen[&id(&pool)], (0, Applied::Counted));
+    drop((alice, bob, carol, dave));
+    up.running.shutdown().await;
 }

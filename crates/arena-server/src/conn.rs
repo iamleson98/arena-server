@@ -31,7 +31,7 @@ use crate::auth::{Auth, Reject, RevocationsFull, Session};
 use crate::bucket::TokenBucket;
 use crate::close::CloseReason;
 use crate::config::{Limits, SpectateSection};
-use crate::lobby::{LobbyHandle, LobbyMsg, Req, Who};
+use crate::lobby::{LobbyHandle, LobbyMsg, Origin, Req, Who};
 use crate::metrics::{self, Metrics};
 use crate::registry::{ConnShared, Registration, Registry, ShardSet};
 use crate::shard::{ConnRef, GameHandle, Input, MoveIn, MoveSpec, mono_now_cs, shard_of};
@@ -132,6 +132,11 @@ impl Guard {
     /// The salted key of the connection's network.
     pub fn net(&self) -> u64 {
         self.admitted.net()
+    }
+
+    /// The salted key of the connection's address for the same-network rule of rated pools.
+    pub fn pairing_key(&self) -> u64 {
+        self.admitted.pairing_key()
     }
 
     /// Counts the connection as a guest socket (`Admission::admit_guest`).
@@ -361,7 +366,7 @@ pub async fn run(ctx: Arc<ConnCtx>, mut ws: WebSocket, mut guard: Guard) {
     guard.finish_handshake();
     metrics::inc(&ctx.metrics.upgrades_total);
     let reason = match authenticate(&ctx, &mut ws).await {
-        Ok(session) => serve(&ctx, &mut ws, Role::Player(session)).await,
+        Ok(session) => serve(&ctx, &mut ws, Role::Player(session), guard.pairing_key()).await,
         Err(reason) => reason,
     };
     ctx.metrics.closed(reason);
@@ -377,7 +382,7 @@ pub async fn run_guest(ctx: Arc<ConnCtx>, mut ws: WebSocket, mut guard: Guard) {
         ctx.metrics.refused(Refusal::Draining);
         CloseReason::Overloaded
     } else {
-        serve(&ctx, &mut ws, Role::Guest).await
+        serve(&ctx, &mut ws, Role::Guest, 0).await
     };
     ctx.metrics.closed(reason);
     finish(ws, reason, ctx.limits.retry_after_s).await;
@@ -466,7 +471,12 @@ async fn authenticate(ctx: &ConnCtx, ws: &mut WebSocket) -> Result<Session, Clos
 
 /// The registered phase of a player or a guest. Always ends with the socket removed from the
 /// registry and `ConnGone` sent to the shards it used.
-async fn serve(ctx: &Arc<ConnCtx>, ws: &mut WebSocket, role: Role) -> CloseReason {
+async fn serve(
+    ctx: &Arc<ConnCtx>,
+    ws: &mut WebSocket,
+    role: Role,
+    pairing_key: u64,
+) -> CloseReason {
     let Registration {
         conn,
         mut rx,
@@ -520,6 +530,7 @@ async fn serve(ctx: &Arc<ConnCtx>, ws: &mut WebSocket, role: Role) -> CloseReaso
         probe: None,
         probe_seq: 0,
         resume_issued_ms: 0,
+        pairing_key,
         buf: BytesMut::with_capacity(512),
     };
     let reason = live.run(ws, &mut rx).await;
@@ -615,6 +626,8 @@ struct Live<'a> {
     probe: Option<(u64, Instant)>,
     probe_seq: u64,
     resume_issued_ms: u64,
+    /// The salted key of the socket's address (`Guard::pairing_key`; 0 for a guest).
+    pairing_key: u64,
     buf: BytesMut,
 }
 
@@ -823,6 +836,13 @@ impl Live<'_> {
             user: identity.user,
             name: Arc::clone(&identity.name),
             hint: identity.rating_hint,
+            origin: Origin {
+                addr: self.pairing_key,
+                device: identity
+                    .device
+                    .as_ref()
+                    .map_or(0, |d| self.ctx.admission.device_key(d.as_str())),
+            },
         };
         let msg = match request {
             LobbyRequest::Seek(req) => LobbyMsg::Seek { who, req },
@@ -1375,6 +1395,7 @@ mod tests {
                     user,
                     name: "t".into(),
                     rating_hint: 1500,
+                    device: None,
                 },
                 born_ms: 0,
             }),
@@ -1386,6 +1407,7 @@ mod tests {
             probe: None,
             probe_seq: 0,
             resume_issued_ms: 0,
+            pairing_key: 0,
             buf: BytesMut::new(),
         };
         (live, shared, rx)

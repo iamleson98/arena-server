@@ -1,11 +1,16 @@
 //! SIGHUP: the certificate, the private key, the ticket keyring and the resume keys are read
 //! and validated first and swapped together, so a bad file never leaves the process with a new
-//! keyring and an old certificate (or the reverse).
+//! keyring and an old certificate (or the reverse). After they are installed, the one lobby
+//! setting that may change while running, `lobby.same_network_rated`, is applied
+//! ([`apply_lobby`]); every other setting needs a restart.
+
+use std::sync::atomic::Ordering::Relaxed;
 
 use thiserror::Error;
 
 use crate::auth::{Auth, AuthError};
 use crate::config::Config;
+use crate::lobby::LobbyStats;
 use crate::tls::{TlsError, TlsState};
 
 #[derive(Debug, Error)]
@@ -28,6 +33,12 @@ pub fn reload_keys(config: &Config, auth: &Auth, tls: &TlsState) -> Result<(), R
     auth.install(keys);
     tls.install(certificate);
     Ok(())
+}
+
+/// Applies the reloadable lobby setting; the next pairing wave uses it. True when it changed.
+pub fn apply_lobby(config: &Config, lobby: &LobbyStats) -> bool {
+    let on = config.lobby.same_network_rated;
+    lobby.same_network_rated.swap(on, Relaxed) != on
 }
 
 #[cfg(test)]
@@ -55,6 +66,7 @@ mod tests {
                 user: 1,
                 name: "a".into(),
                 rating_hint: 1500,
+                device: None,
             },
             born_ms: 1_800_000_000_000,
         }
@@ -113,5 +125,20 @@ mod tests {
         assert!(!Arc::ptr_eq(&running, &tls.config()));
         assert_eq!(auth.verify_resume(&token, now), Err(Reject::ResumeMac));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_reload_switches_the_same_network_rule_for_the_next_wave() {
+        let stats = LobbyStats::default();
+        let mut config = Config::default();
+        assert!(
+            apply_lobby(&config, &stats),
+            "default on, the gauge was off"
+        );
+        assert!(stats.same_network_rated.load(Relaxed));
+        assert!(!apply_lobby(&config, &stats), "unchanged");
+        config.lobby.same_network_rated = false;
+        assert!(apply_lobby(&config, &stats));
+        assert!(!stats.same_network_rated.load(Relaxed));
     }
 }

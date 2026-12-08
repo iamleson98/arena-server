@@ -139,6 +139,42 @@ fn rated_same_ip_or_device_refused_but_casual_allowed() {
 }
 
 #[test]
+fn refusals_by_the_same_network_rules_are_counted() {
+    let on = |user, ip_hash, device_hash| Seek {
+        ip_hash,
+        device_hash,
+        ..seek(user, 1500)
+    };
+    // Each of the two seeks is served in turn and probes the other: two refusals per pair. One
+    // address counts as network even when the device is the same too.
+    for (seeks, expected) in [
+        ([on(1, 9, 0), on(2, 9, 0)], (2, 0)),
+        ([on(1, 8, 5), on(2, 9, 5)], (0, 2)),
+        ([on(1, 9, 5), on(2, 9, 5)], (2, 0)),
+    ] {
+        let mut skipped = Skipped::default();
+        assert!(pair_counting(&seeks, &mut skipped).is_empty());
+        assert_eq!((skipped.network, skipped.device), expected);
+    }
+    // Other rules are not counted: one address outside the window, and casual pools.
+    let mut skipped = Skipped::default();
+    let far = Seek {
+        rating: 2000,
+        ..on(2, 9, 5)
+    };
+    assert!(pair_counting(&[on(1, 9, 5), far], &mut skipped).is_empty());
+    let casual = |user| Seek {
+        rated: false,
+        ..on(user, 9, 5)
+    };
+    assert_eq!(
+        pair_counting(&[casual(6), casual(7)], &mut skipped).len(),
+        1
+    );
+    assert_eq!(skipped, Skipped::default());
+}
+
+#[test]
 fn colour_preferences_and_balance() {
     let mut a = seek(1, 1500);
     let mut b = seek(2, 1500);

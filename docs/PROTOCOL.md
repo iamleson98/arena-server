@@ -36,7 +36,7 @@ lobby (seeks, quick pairing, friend challenges). Chat is not in v1.
 | `move` | `{"g","u":"e2e4","l"?:<lag_cs>,"v"?:<seen_v>}` | `l` is the client's lag claim in centiseconds, capped by the server at `min(claim, RTT, 100)`. `v`, if present, must not predate the last **move** event of the game (offers and other events do not make a move stale), else `err stale` plus a `full`. |
 | `resign`, `abort`, `draw-offer`, `draw-accept`, `draw-decline`, `claim-draw`, `flag`, `claim-abandon` | `{"g"}` | See section 4. |
 | `resync` | `{"g","v"}` | Always answered with `full`. |
-| `seek` | `{"t","i","rated"?,"col"?}` | Wait in the quick-pairing pool of that time control (section 7). `t` initial seconds, `i` increment seconds (integers), `rated` default `false`, `col` `"w"`, `"b"` or `"r"` (default). Answered `seek-ok`, or `err`. |
+| `seek` | `{"t","i","rated"?,"col"?}` | Wait in the quick-pairing pool of that time control (section 7). `t` initial seconds, `i` increment seconds (integers), `rated` default `false`, `col` `"w"`, `"b"` or `"r"` (default). A **rated** seek ignores `col`: rated colours are always a coin flip (D-61). Answered `seek-ok`, or `err`. |
 | `seek-cancel` | none | Leave every pool. Always answered `seek-end` (`why: "cancel"`). |
 | `challenge` | `{"to"?:"<user>","t","i","rated"?,"col"?}` | A friend link (section 7). `to` is a canonical decimal user id: only that user may accept. Answered `challenge-created`, or `err`. |
 | `challenge-accept` | `{"token":"<32 lowercase hex>"}` | Take a link. Both players get `start`, or the acceptor gets `err`. |
@@ -176,6 +176,7 @@ PASETO **v4.public** (Ed25519). Footer `{"kid":"<key id>"}` names the key in the
 | `iat`, `exp` | RFC 3339 strings, strict form `YYYY-MM-DDTHH:MM:SS[.f]` + `Z` or `+HH:MM`. `exp > iat` and `exp - iat <= 60 s`. |
 | `jti` | 32 lowercase hex digits (128 bit), single use |
 | `aud` | exactly `arena-ws` |
+| `dh` | optional device hash: 1 to 64 characters of `A-Z a-z 0-9 _ -` (anything else refuses the ticket as a bad claim). The portal derives it from the player's device (for example a keyed hash of a device cookie; never a raw identifier). Rated pools never pair two seeks carrying the same `dh` (section 7, D-60). It travels into the resume token and is never logged or shown. |
 
 Clock rules: the server accepts a ticket while `iat <= now + 5 s` and `now <= exp + 5 s` (5 s of
 portal-to-server clock skew, configurable up to 30 s) and refuses `iat` earlier than **boot minus
@@ -186,7 +187,8 @@ the player is about to connect; 30 s lifetimes are enough.
 ### 5.3 Resume token
 
 After any successful login the server issues an HMAC-SHA256 token (`r1.` + hex) over the user,
-name, rating hint, expiry and a random nonce. It is opaque to the client. It is valid 15 minutes,
+name, rating hint, expiry, a random nonce and the ticket's `dh` when it had one (payload version
+byte 2; version 1, without a device, is still issued and accepted). It is opaque to the client. It is valid 15 minutes,
 **accepted as the auth frame instead of a ticket**, and not single use (a client may hold several
 sockets). Every `hello` carries a fresh one and the server sends another inside an `n` answer once
 the current one is 10 minutes old, so a long game keeps a usable token; a chain of refreshes ends
@@ -336,8 +338,10 @@ before the listener opens, so a recovered player is still "playing").
   `bullet` (2), under 480 s `blitz` (3), under 1500 s `rapid` (4), else `classical` (5).
 - **One live game per user.** A user in a game gets `err already-playing` for `seek`,
   `challenge`, `challenge-accept` and the rematch frames (and for accepting a link whose creator is playing). A new
-  game cancels the user's seeks. The user is free again as soon as the result is decided (before
-  the `end` frame is released).
+  game cancels the user's seeks. The user is free again when the game's `End` journal record is
+  committed, the same commit that releases the `end` frame: a client that has read `end` is free
+  (D-59). Between the result and that commit (normally one writer tick, about 10 ms) requests
+  are `err already-playing`, and during a store outage until the store writes again.
 - **Limits.** 10 seeks, challenges and accepts per user per minute (`lobby.rate_per_min`; over:
   `err rate-limited`, the rate of malformed or refused requests counts too, `seek-cancel` is
   free); at most 4 seeks per user (one per pool; a repeat of the same pool is idempotent) and
@@ -347,13 +351,24 @@ before the listener opens, so a recovered player is still "playing").
 - **Quick pairing.** Pools per `(initial, increment, rated)`. A wave every 2 s
   (`lobby.wave_ms`), or at once when a pool holds 20 seeks. Each wave pairs with
   `arena_core::pairing`: the rating window is +-50 widening linearly to +-500 over 30 s; the
-  last opponent is avoided until one side has waited 60 s; two seekers who both ask for the same
-  colour never pair. A seek that finds nobody leaves after `lobby.seek_ttl_ms` (120 s, `seek-end`
+  last opponent is avoided until one side has waited 60 s; in a casual pool two seekers who both
+  ask for the same colour never pair, and the colours follow the wishes, then the opposite of the
+  colour each played last, then the longer wait. **A rated pool takes no colour wish**: `col` is
+  ignored and each pair's colours are a fair coin flip (D-61), so neither side can choose white
+  or arrange colours with a partner. A seek that finds nobody leaves after `lobby.seek_ttl_ms` (120 s, `seek-end`
   `expired`). The paired users' other seeks are cancelled. Lobby pairing works on ids: a paired
   user without an open socket still gets the game (and learns it from `hello.g`).
-- **Same-network rule not applied.** The rule "no rated pairing of the same IP /24 (/64) or
-  device" needs addresses, which the socket layer knows and the lobby does not; the hashes are
-  passed as 0 in v1. Open item: the socket layer should hand the lobby a network hash.
+- **Same-network rule (D-60).** A rated pool never pairs two seeks from one address: the exact
+  IPv4 address or the IPv6 /64 of the socket's peer (an IPv4-mapped IPv6 address counts as
+  IPv4), hashed with the per-boot salt of the admission limits, so the lobby never sees an
+  address. Not the IPv4 /24: carrier NAT puts thousands of strangers on one /24, while players
+  at one home share the exact address. `lobby.same_network_rated` (default `true`; SIGHUP
+  applies a change at the next wave) turns this part off, for a school or a club behind one
+  NAT. Independently, a rated pool never pairs two seeks whose tickets carry the same `dh`
+  (section 5.2). Casual pools apply neither rule. Candidates refused by either rule are counted
+  in `arena_lobby_pairs_skipped_total{rule="network"|"device"}` (again in every wave the two
+  keep waiting). A seek carries the address of the socket it was sent on; a repeated seek takes
+  the newest. The server sits behind no proxy (D-29), so the peer address is the player's.
 - **Ratings** used for pairing and shown in `full` come from a cache of `Reader::rating` (10 s,
   250 ms read timeout); a user without a rating row is seeded from the ticket's `rh` (D-09) as
   provisional. The stored rating wins for a known user. A result written just now may not be in

@@ -43,6 +43,7 @@ rotation_escalate_after = 5  # rotation failures in a row before new games are s
 [lobby]
 seek_ttl_ms = 120000         # a seek that finds nobody leaves its pool after this long
 rate_per_min = 10            # seeks, challenges and accepts per user per minute
+same_network_rated = true    # rated pools never pair one IPv4 address or IPv6 /64; off for a school or club behind one NAT (SIGHUP applies it)
 
 [api]
 key_file = "/etc/arena/api.key"   # openssl rand -hex 32; unset: no /api/v1 (docs/RUNBOOK.md section 10)
