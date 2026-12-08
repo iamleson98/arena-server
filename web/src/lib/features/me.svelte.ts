@@ -1,5 +1,6 @@
 import { getContext, setContext } from 'svelte';
 import {
+	meFromResponse,
 	participationOf,
 	standingOf,
 	type MeUser,
@@ -9,13 +10,7 @@ import {
 
 // Personalised bits of public pages (own row, join call to action, avatar) come from client-side
 // fetches, so the page HTML stays identical for everyone and cacheable. A 401, 404 or any failure
-// means "signed out": the page then shows its anonymous form.
-
-const isUser = (value: unknown): value is MeUser =>
-	typeof value === 'object' &&
-	value !== null &&
-	typeof (value as MeUser).displayName === 'string' &&
-	typeof (value as MeUser).emailVerified === 'boolean';
+// means "signed out": the page then shows its anonymous form. A 429 keeps what was known.
 
 export class MeStore {
 	user = $state<MeUser | null>(null);
@@ -25,14 +20,19 @@ export class MeStore {
 	loaded = $state(false);
 
 	async load(): Promise<void> {
+		let user: MeUser | null | 'keep';
 		try {
 			const response = await fetch('/api/me', { cache: 'no-store' });
 			const body: unknown = response.ok ? await response.json() : null;
-			const user = (body as { user?: unknown } | null)?.user;
-			this.user = isUser(user) ? user : null;
+			user = meFromResponse(response.status, body);
 		} catch {
-			this.user = null;
+			user = meFromResponse(null, null);
 		}
+		if (user === 'keep') {
+			this.loaded = true;
+			return;
+		}
+		this.user = user;
 		if (this.user === null) {
 			this.participation = 'none';
 			this.loaded = true;

@@ -27,6 +27,11 @@ EnvironmentFile=/etc/chess-arena/env
 # NODE_ENV=production switches on the startup refusals (loopback HOST, CF-Connecting-IP, admin
 # keys, Cloudflare Access settings). It is set here so the env file cannot forget it.
 Environment=NODE_ENV=production
+# V8's old space is capped well under MemoryHigh, so the heap collects before the kernel reclaims.
+Environment=NODE_OPTIONS=--max-old-space-size=384
+# libuv's pool runs scrypt (password hashing), file I/O and DNS: two threads keep a burst of
+# sign-ins from taking every core from the request loop and from arena-server on the same host.
+Environment=UV_THREADPOOL_SIZE=2
 ExecStart=/usr/bin/node build
 Restart=always
 RestartSec=3
@@ -40,6 +45,12 @@ LimitNOFILE=65536
 # kernel reclaim first, MemoryMax kills the process; Restart=always brings it back.
 MemoryHigh=768M
 MemoryMax=1G
+# arena-server (the games and clocks) shares the host and wins every contest for it: the portal is
+# capped at 1.5 cores, gets a fifth of the default CPU weight, runs at nice 5 and half the I/O weight.
+CPUQuota=150%
+CPUWeight=20
+Nice=5
+IOWeight=50
 # New files (database, WAL, media, lock) are private to the service user.
 UMask=0077
 

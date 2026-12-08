@@ -2,10 +2,10 @@
 	// What the socket is doing, when it is not simply open: connecting, waiting to reconnect (with
 	// "retry now"), pushed out by another tab (reconnecting only when the user asks), denied,
 	// signed out or refused a ticket.
-	import type { ArenaSocket, SocketStatus } from '#lib/arena-client/index.js';
+	import type { ArenaSocket, SocketStatus, TicketRefusal } from '#lib/arena-client/index.js';
 	import LoginLink from '#lib/components/account/LoginLink.svelte';
 	import { Alert, AlertDescription } from '#lib/components/ui/alert/index.js';
-	import { useI18n } from '#lib/i18n/index.js';
+	import { useI18n, type TranslationKey } from '#lib/i18n/index.js';
 	import { SuiButton } from '#lib/sui/button/index.js';
 
 	let {
@@ -14,7 +14,20 @@
 		returnTo
 	}: { status: SocketStatus; socket: ArenaSocket | null; returnTo: string } = $props();
 
-	const { t } = useI18n();
+	const { t, localized } = useI18n();
+	const refusalKey = (refusal: TicketRefusal | null): TranslationKey =>
+		refusal === null ? 'play.refused' : `play.refused.${refusal}`;
+	/** Where the player fixes a refusal: the rules to accept, or the account page. */
+	const refusalFix = (refusal: TicketRefusal | null): { href: string; label: string } | null => {
+		if (refusal === 'rules_not_accepted') {
+			const href = `${localized('/play/rules')}?${new URLSearchParams({ returnTo })}`;
+			return { href, label: t('play.refused.rulesLink') };
+		}
+		if (refusal === 'guardian_pending' || refusal === 'email_unverified') {
+			return { href: localized('/me'), label: t('play.refused.accountLink') };
+		}
+		return null;
+	};
 	let seconds = $state(0);
 
 	$effect(() => {
@@ -52,8 +65,18 @@
 		<AlertDescription>{t('play.conn.denied')}</AlertDescription>
 	</Alert>
 {:else if status.kind === 'refused'}
+	{@const fix = refusalFix(status.refusal)}
 	<Alert variant="destructive" role="alert">
-		<AlertDescription>{t('play.refused')}</AlertDescription>
+		<AlertDescription>
+			<p>{t(refusalKey(status.refusal))}</p>
+			{#if fix}
+				<div class="mt-3">
+					<SuiButton variant="outline" class="min-h-11" href={fix.href}
+						>{fix.label}</SuiButton
+					>
+				</div>
+			{/if}
+		</AlertDescription>
 	</Alert>
 {:else if status.kind === 'signed-out'}
 	<div class="bg-surface flex flex-col items-start gap-3 rounded-xl p-4">

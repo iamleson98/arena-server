@@ -76,9 +76,23 @@ export function rowsFromBody(body: LiveBody): RankedPlayer[] {
 export const POLL_BASE_MS = 12_000;
 export const POLL_MAX_MS = 120_000;
 
-/** Delay before the next poll: the base interval, doubling with each failure up to a cap. */
-export const pollDelay = (failures: number, base = POLL_BASE_MS, max = POLL_MAX_MS): number =>
-	Math.min(max, base * 2 ** Math.max(0, Math.min(failures, 10)));
+/** Each delay is spread by ±20 % so tabs opened together do not poll in lockstep. */
+export const POLL_JITTER = 0.2;
+
+/**
+ * Delay before the next poll: the base interval, doubling with each failure up to a cap, then
+ * spread by ±`POLL_JITTER`.
+ */
+export const pollDelay = (
+	failures: number,
+	random: () => number = Math.random,
+	base = POLL_BASE_MS,
+	max = POLL_MAX_MS
+): number =>
+	Math.round(
+		Math.min(max, base * 2 ** Math.max(0, Math.min(failures, 10))) *
+			(1 - POLL_JITTER + 2 * POLL_JITTER * random())
+	);
 
 /** Rows whose rank moved compared with `before` (keyed by display name); rows new to the list are not marked. */
 export function movedKeys(

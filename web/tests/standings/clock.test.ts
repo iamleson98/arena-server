@@ -98,9 +98,7 @@ describe('season_clock', () => {
 		]);
 		const first = t.db.select().from(outbox).all()[0]!;
 		expect(first.kind).toBe('cf_purge');
-		expect(first.payload).toEqual({
-			paths: ['/', '/en', '/standings', '/en/standings', '/tournaments', '/api/season/status']
-		});
+		expect(first.payload).toEqual({ tags: ['season', 'standings'] });
 		expect(first.status).toBe('pending');
 	});
 

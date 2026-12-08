@@ -17,6 +17,7 @@ import {
 	getTournament,
 	getTournamentList
 } from '../../src/lib/server/portal/index.ts';
+import { listActive } from '../../src/lib/server/participation/announcements.ts';
 import { independentStandings } from '../standings/independent.ts';
 import {
 	addFinalSnapshot,
@@ -195,7 +196,9 @@ describe('getHome', () => {
 		expectJsonSafe(home);
 		expect(home.sponsors.title.map((s) => s.id)).toEqual(['sp1']);
 		expect(home.sponsors.title[0]).not.toHaveProperty('amount');
-		expect(home.announcements.map((a) => a.id)).toEqual(['a1']);
+		// the announcement reaches every page through the layout's shell, not the home model
+		expect(home).not.toHaveProperty('announcements');
+		expect(listActive(t.db, NOW).map((a) => a.id)).toEqual(['a1']);
 		expect(home.champions).toHaveLength(1);
 		expect(home.champions[0]).toMatchObject({ seasonId: 'old', seasonName: 'Season 0' });
 		expect(home.champions[0]!.places.map((p) => [p.rank, p.name])).toEqual([

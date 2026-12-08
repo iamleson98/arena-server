@@ -1,7 +1,7 @@
 import { and, desc, eq, lte, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import type { Db } from '../db/connection.ts';
-import { rulesVersion, seasonParticipant } from '../db/schema.ts';
+import { rulesVersion, seasonParticipant, user } from '../db/schema.ts';
 import { userActor } from '../db/ids.ts';
 import { audit } from '../standings/audit.ts';
 import type { Conn } from '../sync/state.ts';
@@ -124,11 +124,70 @@ export function needsReacceptance(
 		.some((row) => versionNumber(row.version) > accepted);
 }
 
+/**
+ * Inside a transaction: the account accepts `version` (already checked to be current) on its own
+ * row (`user.rules_version`, which the play ticket checks). A compare-and-set on the version, so a
+ * repeat changes nothing; the caller audits. `null` when there is no such user.
+ */
+export function recordAccountAcceptance(
+	tx: Conn,
+	userId: number,
+	version: string,
+	now: number
+): { changed: boolean; previous: string | null } | null {
+	const row = tx
+		.select({ previous: user.rulesVersion })
+		.from(user)
+		.where(eq(user.id, userId))
+		.get();
+	if (!row) return null;
+	const updated = tx
+		.update(user)
+		.set({ rulesVersion: version, rulesAcceptedAt: now })
+		.where(and(eq(user.id, userId), sql`${user.rulesVersion} IS NOT ${version}`))
+		.run();
+	return { changed: updated.changes === 1, previous: row.previous };
+}
+
+export type AcceptPlatformRulesResult =
+	{ ok: true; changed: boolean } | { ok: false; error: 'not_current' | 'unknown_user' };
+
+/**
+ * An account accepts the rules in force (the version it was shown) outside any season: what play
+ * needs after a material change (`/play/rules`). One transaction with its audit row; a repeat is
+ * a no-op.
+ */
+export function acceptPlatformRules(
+	db: Db,
+	userId: number,
+	version: string,
+	now: number
+): AcceptPlatformRulesResult {
+	return db.transaction((tx): AcceptPlatformRulesResult => {
+		const current = getCurrentRules(tx, now);
+		if (!current || current.version !== version) return { ok: false, error: 'not_current' };
+		const account = recordAccountAcceptance(tx, userId, current.version, now);
+		if (!account) return { ok: false, error: 'unknown_user' };
+		if (!account.changed) return { ok: true, changed: false };
+		audit(tx, {
+			at: now,
+			actor: userActor(userId),
+			action: 'rules.accept',
+			target: userActor(userId),
+			payload: { seasonId: null, version: current.version, previous: account.previous }
+		});
+		return { ok: true, changed: true };
+	});
+}
+
 export type AcceptRulesResult =
 	| { ok: true; changed: boolean }
 	| { ok: false; error: 'not_participant' | 'not_current' | 'not_active' };
 
-/** Records that a participant accepted the current rules (version and time); a repeat is a no-op. */
+/**
+ * Records that a participant accepted the current rules (version and time), on the participant
+ * row and on the account (so play is unblocked too); a repeat is a no-op.
+ */
 export function acceptRules(
 	db: Db,
 	input: { seasonId: string; userId: number; version: string },
@@ -146,11 +205,15 @@ export function acceptRules(
 		if (!row) return { ok: false, error: 'not_participant' };
 		if (row.status !== 'pending' && row.status !== 'active')
 			return { ok: false, error: 'not_active' };
-		if (row.rulesVersionAccepted === current.version) return { ok: true, changed: false };
-		tx.update(seasonParticipant)
-			.set({ rulesVersionAccepted: current.version, rulesAcceptedAt: now })
-			.where(where)
-			.run();
+		const participantChanged = row.rulesVersionAccepted !== current.version;
+		if (participantChanged) {
+			tx.update(seasonParticipant)
+				.set({ rulesVersionAccepted: current.version, rulesAcceptedAt: now })
+				.where(where)
+				.run();
+		}
+		const account = recordAccountAcceptance(tx, input.userId, current.version, now);
+		if (!participantChanged && !account?.changed) return { ok: true, changed: false };
 		audit(tx, {
 			at: now,
 			actor: userActor(input.userId),
@@ -159,7 +222,8 @@ export function acceptRules(
 			payload: {
 				seasonId: input.seasonId,
 				version: current.version,
-				previous: row.rulesVersionAccepted
+				previous: row.rulesVersionAccepted,
+				accountPrevious: account?.previous ?? null
 			}
 		});
 		return { ok: true, changed: true };

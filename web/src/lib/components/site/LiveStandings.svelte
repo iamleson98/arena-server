@@ -12,7 +12,7 @@
 		initial,
 		ageMs,
 		stale
-	}: { initial: RankedPlayer[]; ageMs: number | null; stale: boolean } = $props();
+	}: { initial: RankedPlayer[]; ageMs: number | null | undefined; stale: boolean } = $props();
 
 	const { t, localized } = useI18n();
 	const me = useMe();

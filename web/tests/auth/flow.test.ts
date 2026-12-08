@@ -17,9 +17,13 @@ vi.mock('../../src/lib/server/mail/mailer.ts', () => ({
 	}
 }));
 
-import { authLimits, signinBackoff } from '../../src/lib/server/auth/rate-limit.ts';
+import { passwordAccountOf } from '../../src/lib/server/auth/accounts.ts';
+import { knownDeviceKey, knownDeviceOf } from '../../src/lib/server/auth/known-device.ts';
+import { GLOBAL, authLimits, signinBackoff } from '../../src/lib/server/auth/rate-limit.ts';
 import { closeDb, db } from '../../src/lib/server/db/index.ts';
 import { migrateDb } from '../../src/lib/server/db/migrate.ts';
+import { eq } from 'drizzle-orm';
+import { GUARDIAN_CONSENT_VERSION } from '../../src/lib/schemas/profile.ts';
 import { auditLog, identity, session, user } from '../../src/lib/server/db/schema.ts';
 import { Browser } from './browser.ts';
 import { CLIENT_ID, CLIENT_SECRET, GOOGLE_CODE, fakeGoogle } from './google.ts';
@@ -117,6 +121,9 @@ describe('accounts end to end: the real hook, actions and routes with a cookie j
 		expect(finished.setCookies).toEqual([
 			expect.stringMatching(
 				/^__Host-session=[A-Za-z0-9_-]{43}; Path=\/; Max-Age=\d+; HttpOnly; Secure; SameSite=Lax$/
+			),
+			expect.stringMatching(
+				/^__Host-known-device=[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}; Path=\/; Max-Age=31536000; HttpOnly; Secure; SameSite=Lax$/
 			)
 		]);
 		expect(await me(laptop)).toMatchObject({
@@ -334,8 +341,8 @@ describe('accounts end to end: the real hook, actions and routes with a cookie j
 		expect((await me(phone)).authenticated).toBe(false);
 	});
 
-	it('signs up with Google: a display name is chosen first, and nothing links by email', async () => {
-		await signUp(new Browser(), 'magnus@example.org', 'Magnus');
+	it('signs up with Google: a display name is chosen first', async () => {
+		await signUp(new Browser(), 'magnus.p@example.org', 'Magnus');
 		const google = fakeGoogle();
 		vi.stubGlobal('fetch', google.fetch);
 		const browser = new Browser();
@@ -354,7 +361,6 @@ describe('accounts end to end: the real hook, actions and routes with a cookie j
 		expect(browser.jar.has('__Host-signup')).toBe(true);
 		expect(browser.jar.has('__Host-oauth')).toBe(false);
 		expect(browser.jar.has('__Host-session')).toBe(false);
-		// the Google address belongs to a password account: it was not linked to it
 		expect(db().select().from(identity).all()).toHaveLength(1);
 
 		const taken = await post(browser, '/signup/google', { displayName: 'magnus', ...ADULT });
@@ -380,6 +386,26 @@ describe('accounts end to end: the real hook, actions and routes with a cookie j
 		);
 		expect(signedIn.response.headers.get('location')).toBe('/standings');
 		expect((await me(again)).user?.displayName).toBe('Magnus G');
+		// a Google-only account has no password sign-in to protect: no known-device cookie
+		expect(again.jar.has('__Host-known-device')).toBe(false);
+	});
+
+	it('refuses a Google sign-up whose address an account already holds: no link, no second account', async () => {
+		await signUp(new Browser(), 'magnus@example.org', 'Magnus');
+		const google = fakeGoogle();
+		vi.stubGlobal('fetch', google.fetch);
+		const browser = new Browser();
+		const started = await post(browser, '/auth/google', { returnTo: '/standings' });
+		const url = started.response.headers.get('location') ?? '';
+		google.rememberNonce(url);
+		const back = await browser.request(
+			`/auth/google/callback?code=${encodeURIComponent(GOOGLE_CODE)}&state=${new URL(url).searchParams.get('state')}`
+		);
+		expect(back.response.headers.get('location')).toBe('/auth/error?reason=email_in_use');
+		expect(browser.jar.has('__Host-signup')).toBe(false);
+		expect(browser.jar.has('__Host-session')).toBe(false);
+		expect(db().select().from(identity).all()).toHaveLength(1);
+		expect(db().select().from(user).all()).toHaveLength(1);
 	});
 
 	it('links Google only from a signed-in /me, explicitly', async () => {
@@ -395,6 +421,26 @@ describe('accounts end to end: the real hook, actions and routes with a cookie j
 
 		const browser = new Browser();
 		await signUp(browser, 'quan@example.org', 'Quan');
+		// a session alone cannot start a link: the password must be entered again first
+		const early = await post(browser, '/auth/google', { purpose: 'link', returnTo: '/me' });
+		expect(early.response.headers.get('location')).toBe('/auth/error?reason=reauth_required');
+		const wrong = await post(browser, '/me?/reauth', { currentPassword: 'not the password' });
+		expect(await formError(wrong, 'currentPassword')).toBe('Mật khẩu hiện tại không đúng.');
+		const reauth = await post(browser, '/me?/reauth', { currentPassword: PASSWORD });
+		expect(await body(reauth)).toEqual({ type: 'success', data: { reauthSeconds: 300 } });
+		const before = await browser.request('/api/me/account', { navigate: false });
+		expect(
+			((await before.response.json()) as { account: { reauthSeconds: number } }).account
+				.reauthSeconds
+		).toBeGreaterThan(295);
+		// another browser of the same account has not entered the password
+		const other = new Browser();
+		await signIn(other, 'quan@example.org');
+		const otherStart = await post(other, '/auth/google', { purpose: 'link', returnTo: '/me' });
+		expect(otherStart.response.headers.get('location')).toBe(
+			'/auth/error?reason=reauth_required'
+		);
+
 		const started = await post(browser, '/auth/google', { purpose: 'link', returnTo: '/me' });
 		const url = started.response.headers.get('location') ?? '';
 		google.rememberNonce(url);
@@ -407,5 +453,203 @@ describe('accounts end to end: the real hook, actions and routes with a cookie j
 			account: { google: { email: 'magnus@example.org' } }
 		});
 		expect(outbox.mails.at(-1)?.kind).toBe('google_linked');
+
+		// unlinking needs the password, signs the other devices out and is audited
+		const refused = await post(browser, '/me?/unlinkGoogle', {
+			currentPassword: 'not the password'
+		});
+		expect(refused.response.status).toBe(400);
+		const unlinked = await post(browser, '/me?/unlinkGoogle', { currentPassword: PASSWORD });
+		expect(await body(unlinked)).toEqual({ type: 'success', data: { googleUnlinked: true } });
+		expect((await me(browser)).authenticated).toBe(true);
+		expect((await me(other)).authenticated).toBe(false);
+		expect(db().select().from(identity).where(eq(identity.provider, 'google')).all()).toEqual(
+			[]
+		);
+		expect(outbox.mails.at(-1)).toMatchObject({
+			kind: 'google_unlinked',
+			to: 'quan@example.org'
+		});
+		const audited = db().select({ action: auditLog.action }).from(auditLog).all();
+		expect(audited.map((row) => row.action)).toContain('account.google_unlinked');
+		const again = await post(browser, '/me?/unlinkGoogle', { currentPassword: PASSWORD });
+		expect((await body(again)).data?.code).toBe('not_linked');
+	});
+
+	it('never lets failures from elsewhere lock out a known device; a reset ends every lockout', async () => {
+		const owner = new Browser();
+		await signUp(owner, 'quan@example.org', 'Quan');
+		const neighbour = new Browser();
+		await signUp(neighbour, 'other@example.org', 'Other');
+		const attacker = '192.0.2.50';
+		// one address guesses until it is locked out
+		for (let attempt = 0; attempt < 6; attempt++) {
+			await signIn(new Browser(), 'quan@example.org', 'wrong password!', attacker);
+		}
+		const locked = await signIn(new Browser(), 'quan@example.org', PASSWORD, attacker);
+		expect((await body(locked)).data?.code).toBe('locked');
+		// many addresses guess too, until the loose ceiling for untrusted clients is spent
+		for (let i = 1; i <= 25; i++) {
+			await signIn(new Browser(), 'quan@example.org', 'wrong password!', `198.51.100.${i}`);
+		}
+		const ceiling = await signIn(new Browser(), 'quan@example.org', PASSWORD, '203.0.113.9');
+		expect((await body(ceiling)).data?.code).toBe('rate_limited');
+
+		// the owner's browser is a known device of the account: none of this applies to it,
+		// even behind the attacker's address (CGNAT)
+		const ownerIn = await signIn(owner, 'quan@example.org', PASSWORD, attacker);
+		expect(ownerIn.response.status).toBe(303);
+
+		// a forged cookie, or another account's, is just an untrusted client
+		const forged = new Browser();
+		forged.jar.set('__Host-known-device', `${'A'.repeat(22)}.${'B'.repeat(43)}`);
+		const borrowed = new Browser();
+		borrowed.jar.set('__Host-known-device', neighbour.jar.get('__Host-known-device') ?? '');
+		expect(borrowed.jar.get('__Host-known-device')).toMatch(/\./);
+		for (const browser of [forged, borrowed]) {
+			const refused = await signIn(browser, 'quan@example.org', PASSWORD, attacker);
+			expect(refused.response.status).toBe(429);
+			expect(browser.jar.has('__Host-session')).toBe(false);
+		}
+
+		// a completed password reset proves the owner: every lockout of the address ends, and
+		// the cookies issued under the old password stop proving anything
+		const stale = owner.jar.get('__Host-known-device') ?? '';
+		const trusted = () =>
+			knownDeviceOf(knownDeviceKey(), stale, passwordAccountOf(db(), 'quan@example.org'));
+		expect(trusted()).not.toBeNull();
+		const kiosk = new Browser();
+		await post(kiosk, '/reset?/request', { email: 'quan@example.org' });
+		await post(kiosk, '/reset?/finish', {
+			token: linkToken('reset_password', 'quan@example.org'),
+			password: 'a brand new passphrase',
+			confirm: 'a brand new passphrase'
+		});
+		const after = await signIn(
+			new Browser(),
+			'quan@example.org',
+			'a brand new passphrase',
+			attacker
+		);
+		expect(after.response.status).toBe(303);
+		expect(trusted()).toBeNull();
+	});
+
+	it('keeps a known device signing in while untrusted sign-ins have spent the hashing budget', async () => {
+		const owner = new Browser();
+		await signUp(owner, 'quan@example.org', 'Quan');
+		const drain = () => {
+			while (authLimits.signinGlobal.take(GLOBAL, Date.now()).ok);
+		};
+		drain();
+		const stranger = await signIn(new Browser(), 'quan@example.org', PASSWORD);
+		expect((await body(stranger)).data?.code).toBe('rate_limited');
+		drain();
+		expect((await signIn(owner, 'quan@example.org', PASSWORD)).response.status).toBe(303);
+	});
+
+	it('locks re-entering the password on /me per account, and a reset lifts it', async () => {
+		const browser = new Browser();
+		await signUp(browser, 'quan@example.org', 'Quan');
+		const before = browser.jar.get('__Host-known-device');
+		for (let attempt = 0; attempt < 6; attempt++) {
+			const wrong = await post(browser, '/me?/reauth', {
+				currentPassword: 'not the password'
+			});
+			expect((await body(wrong)).data?.code).toBe('wrong_password');
+		}
+		// every form that takes the current password, even with the right one
+		for (const [action, form] of [
+			['/me?/reauth', { currentPassword: PASSWORD }],
+			['/me?/unlinkGoogle', { currentPassword: PASSWORD }],
+			['/me?/changeEmail', { currentPassword: PASSWORD, newEmail: 'new@example.org' }]
+		] as const) {
+			const locked = await post(browser, action, form);
+			expect(locked.response.status).toBe(429);
+			expect((await body(locked)).data).toMatchObject({
+				code: 'locked',
+				retryAfterSeconds: 30
+			});
+		}
+		expect(outbox.mails.some((mail) => mail.to === 'new@example.org')).toBe(false);
+
+		await post(new Browser(), '/reset?/request', { email: 'quan@example.org' });
+		await post(new Browser(), '/reset?/finish', {
+			token: linkToken('reset_password', 'quan@example.org'),
+			password: 'a brand new passphrase',
+			confirm: 'a brand new passphrase'
+		});
+		const again = new Browser();
+		await signIn(again, 'quan@example.org', 'a brand new passphrase');
+		const changed = await post(again, '/me?/changePassword', {
+			currentPassword: 'a brand new passphrase',
+			password: 'another fine passphrase',
+			confirm: 'another fine passphrase'
+		});
+		expect(await body(changed)).toMatchObject({ data: { passwordChanged: true } });
+		// this browser stays a known device under the new password; the old cookie does not
+		const account = passwordAccountOf(db(), 'quan@example.org');
+		const current = again.jar.get('__Host-known-device');
+		expect(knownDeviceOf(knownDeviceKey(), current, account)).not.toBeNull();
+		expect(knownDeviceOf(knownDeviceKey(), before, account)).toBeNull();
+	});
+
+	it("asks a minor's guardian to confirm by email, resendable from /me", async () => {
+		const year = new Date(Date.now() + 7 * 3_600_000).getUTCFullYear();
+		const minor = { birthDate: `${year - 17}-01-01`, acceptRules: 'on' };
+		const browser = new Browser();
+		await post(browser, '/signup?/request', { email: 'teen@example.org' });
+		const finish = (extra: Record<string, string>) =>
+			post(browser, '/signup?/finish', {
+				token: linkToken('signup', 'teen@example.org'),
+				displayName: 'Teen',
+				...minor,
+				password: PASSWORD,
+				confirm: PASSWORD,
+				...extra
+			});
+		const missing = await finish({});
+		expect(await formError(missing, 'guardianName')).toBeDefined();
+		expect(await formError(missing, 'guardianEmail')).toBeDefined();
+		const self = await finish({ guardianName: 'Mẹ', guardianEmail: 'teen@example.org' });
+		expect((await body(self)).data?.code).toBe('guardian_self');
+		const done = await finish({ guardianName: 'Mẹ', guardianEmail: 'Me@Example.org' });
+		expect(done.response.status).toBe(303);
+		expect(outbox.mails.at(-1)).toMatchObject({
+			kind: 'guardian_consent',
+			to: 'me@example.org'
+		});
+		expect(outbox.mails.at(-1)?.text).toContain('"Teen"');
+
+		const account = async () =>
+			(
+				(await (
+					await browser.request('/api/me/account', { navigate: false })
+				).response.json()) as {
+					account: { guardian: { name: string; email: string; pending: boolean } };
+				}
+			).account.guardian;
+		expect(await account()).toEqual({ name: 'Mẹ', email: 'me@example.org', pending: true });
+
+		const first = linkToken('guardian_consent', 'me@example.org');
+		const resent = await post(browser, '/me?/resendGuardian', {});
+		expect(await body(resent)).toEqual({ type: 'success', data: { guardianSent: true } });
+		const second = linkToken('guardian_consent', 'me@example.org');
+		expect(second).not.toBe(first);
+		// a new link replaces the old one
+		const stale = await post(new Browser(), '/guardian', { token: first });
+		expect((await body(stale)).data?.code).toBe('token_invalid');
+		const consented = await post(new Browser(), '/guardian', { token: second });
+		expect(await body(consented)).toEqual({ type: 'success', data: { consented: true } });
+		expect(await account()).toEqual({ name: 'Mẹ', email: 'me@example.org', pending: false });
+		expect(db().select().from(user).get()).toMatchObject({
+			guardianConsentVersion: GUARDIAN_CONSENT_VERSION
+		});
+		const audited = db().select({ action: auditLog.action }).from(auditLog).all();
+		expect(audited.map((row) => row.action)).toContain('account.guardian_consent');
+		// nothing more to send once the consent is there
+		outbox.mails.length = 0;
+		await post(browser, '/me?/resendGuardian', {});
+		expect(outbox.mails).toEqual([]);
 	});
 });

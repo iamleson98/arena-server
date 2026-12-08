@@ -1,19 +1,24 @@
 // Runs a local arena-server for the play UI (development and the arena e2e). It writes a dev
 // configuration next to its keys in `data/arena-dev/` (an Ed25519 ticket key whose public half is
-// in the arena keyring, a self-signed certificate, a resume key), allows the portal origins and
-// starts the `arena` binary, built from the Rust workspace at the repository root, in the
-// foreground.
+// in the arena keyring under the kid `portal-dev`, the portal's device hash key, a self-signed
+// certificate, a resume key), allows the portal origins and starts the `arena` binary, built from
+// the Rust workspace at the repository root, in the foreground.
 //
 //   node scripts/arena-dev.ts [--build] [--fresh] [--memory] [--port 4190]
 //                             [--origin http://localhost:3003] [--dir data/arena-dev]
 //
 // Then start the portal with the lines it prints (the dev server proxies `/__arena` to the
-// arena's TLS port, so the browser never sees the self-signed certificate):
+// arena's TLS port, so the browser never sees the self-signed certificate; the portal signs
+// tickets at `POST /api/play/ticket` with the dev key):
 //
-//   PUBLIC_ARENA_URL=/__arena ARENA_DEV_PROXY=https://127.0.0.1:4190 ARENA_DEV_TICKETS=true \
-//   ARENA_DEV_KEY_FILE=data/arena-dev/ticket-ed25519.pem bun run dev
+//   ORIGIN=http://localhost:3003 AUTH_INSECURE_DEV_COOKIES=true PUBLIC_ARENA_URL=/__arena \
+//   ARENA_DEV_PROXY=https://127.0.0.1:4190 ARENA_TICKET_KID=portal-dev \
+//   ARENA_TICKET_KEY_FILE=data/arena-dev/ticket-ed25519.pem \
+//   DEVICE_HASH_KEY_FILE=data/arena-dev/device-hash.key bun run dev
 //
-// and open http://localhost:3003/play?u=1 in one tab and /play?u=2 in another (dev users).
+// and sign in with two accounts whose email is verified, in two browser profiles (or a private
+// window): `bun run seed:demo` makes `demo_player@demo.test` (password `demo-password-2026`),
+// a second one signs up at /signup (the link lands in `data/outbox/`).
 import { execFileSync, spawn } from 'node:child_process';
 import { generateKeyPairSync, randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -67,7 +72,7 @@ function writeSecret(file: string, text: string): void {
 	chmodSync(file, 0o600);
 }
 
-// The ticket key: the portal's dev route signs with the private half; the arena trusts the public.
+// The ticket key: the portal signs with the private half; the arena trusts the public.
 const keyFile = path.join(dir, 'ticket-ed25519.pem');
 const pubFile = path.join(dir, 'ticket-ed25519.pub.hex');
 if (!existsSync(keyFile) || !existsSync(pubFile)) {
@@ -78,6 +83,10 @@ if (!existsSync(keyFile) || !existsSync(pubFile)) {
 	writeFileSync(pubFile, der.subarray(der.length - 32).toString('hex'));
 }
 const publicHex = readFileSync(pubFile, 'utf8').trim();
+
+// The portal's device hash key (the ticket's `dh`); arena never sees it.
+const deviceFile = path.join(dir, 'device-hash.key');
+if (!existsSync(deviceFile)) writeSecret(deviceFile, randomBytes(32).toString('hex'));
 
 const resumeFile = path.join(dir, 'resume.key');
 if (!existsSync(resumeFile)) writeSecret(resumeFile, randomBytes(32).toString('hex'));
@@ -134,6 +143,11 @@ handshake_concurrency = 256
 [spectate]
 max_guest_sockets = 256
 
+[lobby]
+# every local player connects from this one machine: the rated same-address rule (D-60) would
+# never pair them; the ticket's device hash still keeps two accounts of one browser apart
+same_network_rated = false
+
 [pub]
 max_http_conns = 256
 
@@ -150,7 +164,7 @@ console.log(`arena dev server: wss://127.0.0.1:${wsPort} (admin http://127.0.0.1
 console.log('portal env:');
 console.log(
 	`  PUBLIC_ARENA_URL=/__arena ARENA_DEV_PROXY=https://127.0.0.1:${wsPort} ` +
-		`ARENA_DEV_TICKETS=true ARENA_DEV_KEY_FILE=${keyFile} ARENA_DEV_KID=${KID}`
+		`ARENA_TICKET_KID=${KID} ARENA_TICKET_KEY_FILE=${keyFile} DEVICE_HASH_KEY_FILE=${deviceFile}`
 );
 
 const args = ['--config', configFile];

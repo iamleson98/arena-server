@@ -40,10 +40,138 @@ The demo database is about 0.5 MB, so these only show the scripts run, not how l
 production size: `backup.ts` snapshot 9 .. 48 ms (`VACUUM INTO` + `integrity_check`), `audit-verify.ts`
 and `audit-head.ts` on 3 audit rows, `gc.ts` 5 logos kept.
 
+## Measured: sign-in hashing (`scripts/perf/scrypt-verify.ts`)
+
+- **Command**: `cd web && bun scripts/perf/scrypt-verify.ts 5 1 4 8 16`, then
+  `bun scripts/perf/scrypt-verify.ts 5 1 2 4` for the 2-in-flight row: back-to-back
+  `verifyPassword` calls with the production parameters (scrypt N = 2^15, r = 8, p = 1, 64-byte key,
+  32 MiB of memory per check), 5 seconds at each number of checks in flight.
+- **Machine**: a developer laptop (Apple M2 Pro, 10 cores, macOS, **Bun 1.4.6**; Node is not
+  installed there, so the production runtime was not measured), load average about 2.7 (first run)
+  and 4.8 (second run), 2026-12-09. **Not the production server.**
+
+| Checks in flight | Checks per second | Median per check (ms) |
+| ---------------- | ----------------- | --------------------- |
+| 1                | 21.5              | 46.0                  |
+| 2                | 40.6              | 48.8                  |
+| 4                | 79.5              | 49.9                  |
+| 8                | 133.3             | 58.8                  |
+| 16               | 147.5             | 86.3                  |
+
+The second run gave 22.1 and 80.3 checks per second at 1 and 4 in flight, within 3 % of the first.
+Under Node, asynchronous scrypt runs on the libuv thread pool, shared with file and DNS work.
+`chess-arena.service` sets `UV_THREADPOOL_SIZE=2`, so sign-in hashing cannot take every core from
+the request loop and arena-server: at most 2 checks run at once, the **2-in-flight row is the
+ceiling** of the production process, and hashing uses at most 2 x 32 MiB of memory. Bun runs more
+at once, so its rows above 2 do not apply.
+
+**Sizing rule for the sign-in limits** (`web/src/lib/server/auth/rate-limit.ts`):
+
+- `authLimits.signinGlobal` (untrusted clients): refill = half the 2-in-flight rate, rounded down
+  to a multiple of 5; burst = 5 seconds of refill. From the row above, that is **20 per second,
+  burst 100**. It was 40 per second with burst 200 while the pool was 4 threads, and 5 per second
+  with burst 300 before any measurement.
+- `authLimits.signinDeviceGlobal` (browsers with a valid known-device cookie of the account, with
+  limiters of their own): a quarter of the untrusted refill, with the same 5-second burst: **5 per
+  second, burst 25**. It comes out of the half kept free.
+- Together that is 25 checks per second. The remaining 15 or so per second stay free for sign-ups,
+  resets, password changes, password re-entry on `/me` and the pool's other work.
+
+Spending `signinGlobal` at the per-IP rate (0.5 per second) takes about 40 addresses; a full burst
+clears in about 2.5 seconds of hashing. A known device needs a cookie that only a correct sign-in to
+that account issues, and it does not share these buckets, so a flood of untrusted guesses cannot
+lock the owner's browser out. Past a limit the answer stays a 429 (a Turnstile challenge is an open
+owner decision).
+
+What this does **not** show is the production host's rate. Before launch, run
+`UV_THREADPOOL_SIZE=2 node scripts/perf/scrypt-verify.ts 5 1 2` there and re-derive both limits with
+the same rule.
+
+## Measured: ticket limiter (`scripts/perf/ticket-limiter.ts`)
+
+- **Command**: `cd web && bun scripts/perf/ticket-limiter.ts` (three runs): one ticket for each of
+  100 000 distinct players against `ticketLimits.user` (`web/src/lib/server/ticket/grant.ts`,
+  `maxKeys: 100_000`), the heap measured after a forced collection before and after.
+- **Machine**: the same developer laptop as above (Apple M2 Pro, **Bun 1.4.6**; Node is not installed
+  there), 2026-12-09. **Not the production runtime.**
+- **Result**: **12.4 MB of heap at 100 000 keys (124 B per key)**, the same in all three runs; filling
+  all keys took 10-12 ms. A 100 001st player shares the overflow bucket, as designed.
+
+Why 100 000: with the default 10 000 keys, a mass reconnect (an arena restart) would put every player
+after the 10 000th into one shared overflow bucket of 6 tickets, refusing almost all of them for
+minutes. Idle buckets (refilled after 60 s) are swept when the map is full, so the map stays near the
+number of players asking within a minute. Before launch, re-run it on the production host with
+`node --expose-gc scripts/perf/ticket-limiter.ts` (V8 may differ from the figure above).
+
+## Measured: Portal (web) origin (`web/scripts/load/`, k6)
+
+- **Machine**: a 10-core developer Mac (Apple M2 Pro, macOS), **Node 24.22.1** (the one bundled with
+  Zed; Node 26 is not installed there), k6 on the same machine, 2026-12-09. Other agents were
+  building and testing on it at the same time: run-to-run noise is large (the same build gave p99
+  9 ms or 179 ms at 200 rps). **Not the production server; the production numbers come in slice 8.**
+- **Setup**: `bun run build`, a fresh demo database (`DATABASE_PATH=./data/load.db bun run
+seed:demo`: one live season, 40 players), `sh scripts/load/run-server.sh` (`node build` on
+  127.0.0.1:4173, `ADDRESS_HEADER=CF-Connecting-IP`, `scripts/load/loop-monitor.mjs` preloaded to log
+  the event-loop delay p99 and the RSS every 5 s). No Cloudflare in front: every request is an origin
+  miss. Before = the branch before the caching slice; after = with it (memoised home, standings
+  page 1 and live endpoint, prepared statements, SQLite pragmas, `__data.json` cacheable).
+- **Not measured**: Lighthouse (not installed), anything through Cloudflare, the production host.
+
+**(a) Origin misses**, `k6 run -e RATE=<n> scripts/load/origin-mix.js`, 30 s per rate. Mix: 25 % home,
+20 % standings page 1, 10 % standings `?q=`, 15 % a player, 10 % a tournament, 20 % `__data.json` of
+home or standings. Latency in ms; loop = highest 5-second event-loop delay p99 during the run;
+RSS at the end of the run. Before used 8 player pages, after all 40 (a seed change in between).
+
+| rps | before p95 / p99         | before loop / RSS | after p95 / p99              | after loop / RSS     | errors (both) |
+| --- | ------------------------ | ----------------- | ---------------------------- | -------------------- | ------------- |
+| 50  | 10.0 / 16.3              | 6.7 / 345 MB      | 7.6 / 9.4                    | 5.5 / 322 MB         | 0 %           |
+| 100 | 10.9 / 31.4              | 14.4 / 362 MB     | 5.5 / 7.0                    | 4.7 / 341 MB         | 0 %           |
+| 200 | 15.7 / 179               | 17.7 / 412 MB     | 4.5 / 6.4-6.8                | 4.3 / 422-449 MB     | 0 %           |
+| 400 | 29.5-51.1 / 44-107       | 56.1 / 522 MB     | 5.0-5.1 / 11-11.7            | 3.8-3.9 / 446-456 MB | 0 %           |
+| 800 | 735 / 870, 44.6 % failed | 462 / 581 MB      | 1 100 / 1 230, 26.3 % failed | 676 / 767 MB         | saturated     |
+
+The origin is one Node process (one core): it saturates between 400 and 800 rps of misses either
+way; with the production options (`NODE_OPTIONS=--max-old-space-size=384`, `UV_THREADPOOL_SIZE=2`)
+400 rps held (p95 7.9 ms, RSS 319 MB) and 600 rps did not (p95 1.29 s, 6.5 % failed). Below 200 rps the
+difference is within the noise; at 400 rps the caching slice took p95 from 30-51 ms to 5 ms and the
+loop p99 from 56 ms to 4 ms. Idle RSS: 210-235 MB.
+
+**(c) `/api/me`**, `k6 run -e COOKIE=<dev session> scripts/load/me.js`: 20 rps anonymous plus 20 rps
+with one session, 30 s, each request from a random `CF-Connecting-IP`.
+
+|        | anonymous p95 / p99 (ms) | anonymous errors | session p95 / p99 (ms) | session 429 |
+| ------ | ------------------------ | ---------------- | ---------------------- | ----------- |
+| before | 3.7 / 4.6                | 0 %              | 3.8 / 4.6              | 85 %        |
+| after  | 3.6 / 4.6                | 0 %              | 3.8 / 4.6              | 85 %        |
+
+Latency is the same; the change is that an anonymous request no longer spends any limiter (the
+global `/api/me` budget stays for signed-in players). The 85 % of 429 on the session side is the
+per-user limit (1 per second, burst 60) doing its job against one user asking 20 times a second.
+
+**(d) Live polling**, `k6 run scripts/load/live-poll.js`: 600 virtual tabs, each polls
+`/api/live/standings?limit=50` with its ETag and `/api/season/status` every 10-14 s (first poll spread
+over 12 s), 60 s, about 81 requests per second, 0 errors.
+
+|        | live p95 / p99 (ms) | status p95 / p99 (ms) | loop p99 (max) |
+| ------ | ------------------- | --------------------- | -------------- |
+| before | 4.8 / 6.3           | 2.4 / 3.3             | 4.8 ms         |
+| after  | 2.8 / 4.0           | 1.4 / 2.1             | 2.2 ms         |
+
+All 600 tabs starting in the same millisecond reset about 10 % of the connections on macOS (listen
+backlog 128), before and after: an artefact of the client, not of the origin (cloudflared keeps a
+few long-lived connections to it).
+
+**Client JavaScript** (`bun run build`; the entry plus the statically imported chunks of the route,
+brotli files written by adapter-node): home **94.0 KiB** brotli (278.9 KiB raw, 46 files), `/play`
+**131.9 KiB** brotli (415.7 KiB raw, 45 files). `chess.js` is only in the chunk shared by the
+`(arena)` routes (`c`, `game/[id]`, `play`, `watch`), checked in
+`.svelte-kit/output/client/.vite/manifest.json`.
+
 ## Not measured (do before launch; `docs/portal/LAUNCH-CHECKLIST.md` item 10)
 
-- HTTP throughput and latency of the origin and through Cloudflare; the "1 000 concurrent visitors,
-  p95 < 300 ms origin" in ARCHITECTURE §1 is a **design target**, not a result.
+- HTTP throughput and latency of the origin on the production host and through Cloudflare (the
+  dev-Mac origin numbers above do not transfer); the "1 000 concurrent visitors, p95 < 300 ms
+  origin" in ARCHITECTURE §1 is a **design target**, not a result.
 - Cache hit ratio at the edge; origin requests per second at a cache miss storm after a purge.
 - Process memory (RSS) at idle, under load and after 24 hours; the `MemoryHigh=768M` / `MemoryMax=1G`
   in `chess-arena.service` are starting values, not derived from a measurement.

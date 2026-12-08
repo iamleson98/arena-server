@@ -15,6 +15,7 @@ import {
 	type Env
 } from './config.ts';
 import { adminSecretKeys, stepUpMs } from './stepup/config.ts';
+import { ticketKeys } from '../ticket/keys.ts';
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', '[::1]', 'localhost']);
 const REQUIRED_ADDRESS_HEADER = 'cf-connecting-ip';
@@ -29,7 +30,8 @@ const REQUIRED_ADDRESS_HEADER = 'cf-connecting-ip';
  * valid `ADMIN_STEPUP_MINUTES` (at most 5), and the Cloudflare Access settings (`ACCESS_AUD`,
  * `ACCESS_TEAM_DOMAIN`). `ADMIN_ACCESS_GATE=off` is refused in production; the only way to run
  * without that second gate is `ADMIN_ACCESS_GATE_OFF_UNTIL` (at most 24 h ahead), which logs a
- * warning here and an audit row at boot.
+ * warning here and an audit row at boot. Play needs the arena ticket keys (`ARENA_TICKET_KID`,
+ * `ARENA_TICKET_KEY_FILE`, `DEVICE_HASH_KEY_FILE`, files of mode 0600).
  */
 export function assertStartup(env: Env = process.env, now: number = Date.now()): void {
 	if (!isProductionLike(env)) return;
@@ -62,6 +64,7 @@ export function assertStartup(env: Env = process.env, now: number = Date.now()):
 	check(() => mailSettings(env));
 	check(() => adminSecretKeys(env));
 	check(() => stepUpMs(env));
+	check(() => ticketKeys(env));
 	check(() => {
 		const access = accessGateSettings(env, now);
 		if (access.mode === 'off' && access.reason === 'temporary') {

@@ -2,7 +2,24 @@ import pino from 'pino';
 
 /** The `redact` option of the logger, exported so tests exercise the real thing. */
 export const LOG_REDACT: { paths: string[]; remove: boolean } = {
-	paths: ['*.token', '*.cookie', '*.authorization', '*.ip', '*.query', 'req.headers'],
+	paths: [
+		'*.token',
+		'*.cookie',
+		'*.authorization',
+		'*.ip',
+		'*.query',
+		'*.ticket',
+		'*.dh',
+		'*.deviceId',
+		'*.dev_id',
+		// the same fields at the top level of a log object (`*.` matches one level down only)
+		'token',
+		'ticket',
+		'dh',
+		'deviceId',
+		'dev_id',
+		'req.headers'
+	],
 	remove: true
 };
 

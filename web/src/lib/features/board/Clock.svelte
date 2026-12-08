@@ -3,6 +3,7 @@
 	// socket keeps (`hello.ts`/`n.ts` plus `performance.now()`), never the device clock.
 	import {
 		formatClock,
+		msUntilNextDigit,
 		remainingMs,
 		type ClockSnapshot,
 		type ServerClock,
@@ -21,16 +22,26 @@
 		label: string;
 	} = $props();
 
-	const TICK_MS = 100;
 	const LOW_MS = 20_000;
 
 	let now = $state<number | null>(null);
 
+	// A running clock re-renders only when its displayed digits change: once a second, every tenth
+	// under 10 s.
 	$effect(() => {
-		now = serverClock?.now() ?? null;
-		if (!serverClock || clock?.run !== side) return;
-		const timer = setInterval(() => (now = serverClock.now()), TICK_MS);
-		return () => clearInterval(timer);
+		const started = serverClock?.now() ?? null;
+		now = started;
+		if (!serverClock || !clock || clock.run !== side) return;
+		const snapshot = clock;
+		const next = (at: number | null) => msUntilNextDigit(remainingMs(snapshot, side, at));
+		let timer: ReturnType<typeof setTimeout>;
+		const tick = () => {
+			const at = serverClock.now();
+			now = at;
+			timer = setTimeout(tick, next(at));
+		};
+		timer = setTimeout(tick, next(started));
+		return () => clearTimeout(timer);
 	});
 
 	const ms = $derived(clock ? remainingMs(clock, side, now) : null);

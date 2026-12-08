@@ -1,7 +1,6 @@
 <script lang="ts">
 	import CalendarIcon from '@lucide/svelte/icons/calendar-clock';
 	import ExternalLinkIcon from '@lucide/svelte/icons/external-link';
-	import { invalidateAll } from '$app/navigation';
 	import { page } from '$app/state';
 	import { SuiButton } from '#lib/sui/button/index.js';
 	import Card from '#lib/components/site/Card.svelte';
@@ -14,6 +13,7 @@
 	import Seo from '#lib/components/site/Seo.svelte';
 	import { formatPoints, formatWhen } from '#lib/features/format.js';
 	import { breadcrumbs } from '#lib/features/seo.js';
+	import { invalidateAllSpread, useDataAge } from '#lib/features/season-status.svelte.js';
 	import { pageCount } from '#lib/features/standings/query.js';
 	import { useMe } from '#lib/features/me.svelte.js';
 	import { useI18n } from '#lib/i18n/index.js';
@@ -26,18 +26,14 @@
 	const me = useMe();
 
 	const running = $derived(tour.phase === 'running');
-	const ageMs = $derived(
-		model.resultsFetchedAt === null
-			? null
-			: Math.max(0, model.serverNow - model.resultsFetchedAt)
-	);
+	const age = useDataAge(() => model.resultsFetchedAt);
 	const pages = $derived(pageCount(model.paging.total, model.paging.pageSize));
 
 	// A running tournament refreshes its table from the mirror every 30 s while the tab is visible.
 	$effect(() => {
 		if (!running) return;
 		const timer = setInterval(() => {
-			if (!document.hidden) void invalidateAll();
+			if (!document.hidden) void invalidateAllSpread();
 		}, 30_000);
 		return () => clearInterval(timer);
 	});
@@ -139,7 +135,7 @@
 			<h2 id="t-results" class="text-text">
 				{running ? t('site.results.live') : t('site.results.title')}
 			</h2>
-			<DataAge {ageMs} live={running} />
+			<DataAge ageMs={age.ms} live={running} />
 		</div>
 		{#if !model.final && !running && model.results.length > 0}
 			<p class="text-text-muted mb-2 text-sm">{t('site.results.provisional')}</p>

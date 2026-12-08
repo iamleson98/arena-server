@@ -5,6 +5,8 @@ export type RateDecision = { ok: true } | { ok: false; retryAfterSeconds: number
 export type RateLimiter = {
 	/** Spends one token of `key`'s bucket. */
 	take(key: string, now?: number): RateDecision;
+	/** Drops the buckets whose key matches (they start full again). */
+	forget(match: (key: string) => boolean): void;
 	/** Buckets currently held (the overflow bucket not included). */
 	size(): number;
 	reset(): void;
@@ -66,6 +68,9 @@ export function createRateLimiter(options: {
 			}
 			return spend(bucket, now);
 		},
+		forget(match) {
+			for (const key of buckets.keys()) if (match(key)) buckets.delete(key);
+		},
 		size: () => buckets.size,
 		reset() {
 			buckets.clear();
@@ -97,6 +102,21 @@ export const GLOBAL = '*';
  * put many subscribers behind one address (CGNAT), so a low per-IP limit would lock real players
  * out; the per-address limits and the sign-in backoff are what stop guessing at one account.
  *
+ * Sign-in guessing is limited per (address, client) (`signinPair`): the client is the browser's
+ * known-device cookie for that account when it holds a valid one, otherwise its network address.
+ * Failures from one client therefore never lock out another, least of all the owner's own
+ * browser. The two kinds of client never share a bucket: untrusted sign-ins take `signinIp`,
+ * `signinGlobal`, `signinClient` and the loose per-address ceiling `signinAddress`; sign-ins from
+ * a known device take only the `signinDevice*` limiters, so a flood of untrusted guesses cannot
+ * spend the owner's allowance. The route-wide limiters come first, so a caller they refuse never
+ * creates a per-(address, client) bucket.
+ *
+ * `signinGlobal` and `signinDeviceGlobal` keep scrypt work within what the process can hash
+ * (docs/portal/CAPACITY.md, "Sign-in hashing"): `signinGlobal` is half the measured checks per
+ * second with 2 in flight (the service's `UV_THREADPOOL_SIZE`), with a 5-second burst; the
+ * known-device bucket is a quarter of that on top, out of the half kept for everything else.
+ * Draining `signinGlobal` takes about 40 addresses at the full per-IP rate.
+ *
  * Turnstile hook point: when an `*Ip` limiter refuses, the form is where a Cloudflare Turnstile
  * challenge would be demanded instead of an outright 429.
  */
@@ -104,10 +124,18 @@ export const authLimits = {
 	/** Google sign-in starts and callbacks. */
 	oidcIp: createRateLimiter({ capacity: 30, refillPerSecond: 0.5 }),
 	oidcGlobal: createRateLimiter({ capacity: 300, refillPerSecond: 5, maxKeys: 1 }),
-	/** Email + password sign-in attempts. */
+	/** Email + password sign-in attempts from untrusted clients. */
 	signinIp: createRateLimiter({ capacity: 30, refillPerSecond: 0.5 }),
-	signinAddress: createRateLimiter({ capacity: 10, refillPerSecond: 1 / 60 }),
-	signinGlobal: createRateLimiter({ capacity: 300, refillPerSecond: 5, maxKeys: 1 }),
+	signinGlobal: createRateLimiter({ capacity: 100, refillPerSecond: 20, maxKeys: 1 }),
+	/** Per (address, network address): the strict allowance of one untrusted client. */
+	signinClient: createRateLimiter({ capacity: 10, refillPerSecond: 1 / 60, maxKeys: 20_000 }),
+	/** Per address: a loose ceiling on untrusted guessing from everywhere at once. */
+	signinAddress: createRateLimiter({ capacity: 30, refillPerSecond: 1 / 30 }),
+	/** Sign-in attempts from a browser with a valid known-device cookie of the account. */
+	signinDeviceIp: createRateLimiter({ capacity: 30, refillPerSecond: 0.5 }),
+	signinDeviceGlobal: createRateLimiter({ capacity: 25, refillPerSecond: 5, maxKeys: 1 }),
+	/** Per (address, device): the strict allowance of one known browser. */
+	signinDevice: createRateLimiter({ capacity: 10, refillPerSecond: 1 / 60, maxKeys: 20_000 }),
 	/** Requests that send mail (sign-up link, reset link, email change). */
 	mailIp: createRateLimiter({ capacity: 10, refillPerSecond: 1 / 60 }),
 	/** Per destination address: over the limit, nothing is sent and the answer is the same. */
@@ -129,6 +157,12 @@ const ADDRESS_KEY = randomBytes(32);
 export const addressKey = (email: string): string =>
 	createHmac('sha256', ADDRESS_KEY).update(email).digest('hex').slice(0, 32);
 
+/**
+ * The sign-in key of one client at one address: `device:<nonce>` for a valid known-device
+ * cookie of that account, else `ip:<clientKey>`.
+ */
+export const signinPair = (address: string, client: string): string => `${address}|${client}`;
+
 export type Backoff = {
 	/** Refused while the key is locked out. */
 	check(key: string, now: number): RateDecision;
@@ -136,6 +170,8 @@ export type Backoff = {
 	fail(key: string, now: number): void;
 	/** A success forgets the key. */
 	succeed(key: string): void;
+	/** Forgets every key that matches. */
+	forget(match: (key: string) => boolean): void;
 	reset(): void;
 };
 
@@ -176,18 +212,43 @@ export function createBackoff(options: {
 		succeed(key) {
 			entries.delete(key);
 		},
+		forget(match) {
+			for (const key of entries.keys()) if (match(key)) entries.delete(key);
+		},
 		reset() {
 			entries.clear();
 		}
 	};
 }
 
-/** Sign-in lockout per email address: 5 free failures, then 30 s doubling up to 15 minutes. */
+/**
+ * Sign-in lockout per (address, client) (`signinPair`): 5 free failures, then 30 s doubling up to
+ * 15 minutes.
+ */
 export const signinBackoff = createBackoff({
 	freeFailures: 5,
 	baseMs: 30_000,
 	maxMs: 15 * 60_000
 });
+
+/**
+ * The lockout key (in `signinBackoff`) of re-entering the current password on `/me` (password
+ * and email change, re-authentication, Google unlink): one per account, whichever session asks.
+ */
+export const reentryKey = (userId: number): string => `user:${userId}`;
+
+/**
+ * Forgets every sign-in failure and spent allowance of one address, from every client, and the
+ * account's re-entry lockout: a completed password reset proves the owner, who must not stay
+ * locked out by someone else.
+ */
+export function forgetSigninFailures(address: string, userId: number): void {
+	const ofAddress = (key: string) => key === address || key.startsWith(`${address}|`);
+	authLimits.signinClient.forget(ofAddress);
+	authLimits.signinDevice.forget(ofAddress);
+	authLimits.signinAddress.forget(ofAddress);
+	signinBackoff.forget((key) => ofAddress(key) || key === reentryKey(userId));
+}
 
 const JSON_HEADERS = { 'content-type': 'application/json', 'cache-control': 'no-store' };
 

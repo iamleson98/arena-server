@@ -9,6 +9,7 @@ import {
 	deployment,
 	googleClient,
 	maxPendingStates,
+	recentlyReauthenticated,
 	safeReturnTo,
 	serviceBusy,
 	takeAll,
@@ -20,8 +21,10 @@ import { db } from '#lib/server/db/index.js';
 import type { RequestHandler } from './$types';
 
 // Starts a Google sign-in (or, with `purpose=link` from a signed-in `/me`, a link): a form POST,
-// same-origin only, so no other site can start one in this browser. A stored single-use state
-// plus a cookie that binds this browser; the answer is a redirect to Google.
+// same-origin only, so no other site can start one in this browser. A link also needs the
+// password entered again on this session within the last 5 minutes, so a borrowed or stolen
+// session alone cannot attach the thief's Google account. A stored single-use state plus a
+// cookie that binds this browser; the answer is a redirect to Google.
 export const POST: RequestHandler = async (event) => {
 	const now = Date.now();
 	let config: ReturnType<typeof deployment>;
@@ -52,9 +55,17 @@ export const POST: RequestHandler = async (event) => {
 	const form = await event.request.formData().catch(() => null);
 	const returnTo = form?.get('returnTo');
 	const link = form?.get('purpose') === 'link';
-	const user = event.locals.user;
-	if (link && !user) redirect(303, authErrorLocation('invalid_request'));
+	const { user, session } = event.locals;
+	if (link && (!user || !session)) redirect(303, authErrorLocation('invalid_request'));
 	if (!link && user) redirect(303, safeReturnTo(returnTo));
+	if (
+		link &&
+		user &&
+		session &&
+		!recentlyReauthenticated(db(), { sessionId: session.id, userId: user.id, now })
+	) {
+		redirect(303, authErrorLocation('reauth_required'));
+	}
 
 	const started = beginOidc(db(), client, {
 		purpose: link ? 'link' : 'signin',

@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs';
 import { expect, test, type Page } from '@playwright/test';
 import { ARENA_BINARY } from '../playwright.arena.config.ts';
+import { createPlayer, signIn } from './players.ts';
 
 test.skip(
 	!existsSync(ARENA_BINARY),
@@ -34,19 +35,23 @@ test('two players quick-pair a rated 5+3, play, a guest watches, resign shows re
 }) => {
 	// fresh ids per run: a reused arena server remembers earlier games of a user
 	const base = 1000 + Math.floor(Math.random() * 1_000_000);
+	const alice = createPlayer(base, `E2E${base}`);
+	const bob = createPlayer(base + 1, `E2E${base + 1}`);
 	const [ctxA, ctxB, ctxGuest] = await Promise.all([
 		browser.newContext(),
 		browser.newContext(),
 		browser.newContext()
 	]);
+	await signIn(ctxA, alice);
+	await signIn(ctxB, bob);
 	const a = await ctxA.newPage();
 	const b = await ctxB.newPage();
 	const guest = await ctxGuest.newPage();
 	const errors: string[] = [];
 	for (const page of [a, b, guest]) page.on('pageerror', (e) => errors.push(e.message));
 
-	await a.goto(`/play?u=${base}`);
-	await b.goto(`/play?u=${base + 1}`);
+	await a.goto('/play');
+	await b.goto('/play');
 	const tile = (page: Page) => page.getByRole('button', { name: 'Tìm đối thủ 5+3' });
 	await tile(a).click();
 	await expect(a.getByText('Đang tìm đối thủ 5+3…')).toBeVisible();
@@ -71,7 +76,7 @@ test('two players quick-pair a rated 5+3, play, a guest watches, resign shows re
 
 	// a guest finds the game on /watch and follows it over the guest socket
 	await guest.goto('/watch');
-	const link = guest.getByRole('link', { name: new RegExp(`Dev ${base}`) });
+	const link = guest.getByRole('link', { name: new RegExp(alice.name) });
 	await expect(async () => {
 		await guest.reload();
 		await expect(link).toBeVisible({ timeout: 2000 });

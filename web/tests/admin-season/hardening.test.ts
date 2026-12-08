@@ -4,7 +4,6 @@ import {
 	isFairPlayAction
 } from '../../src/lib/features/admin/dashboard/redact.ts';
 import { outbox } from '../../src/lib/server/db/schema.ts';
-import { SPONSOR_PURGE_PATHS } from '../../src/lib/server/standings/purge.ts';
 import { Semaphore, MediaError } from '../../src/lib/server/sponsors/media.ts';
 import {
 	createSponsor,
@@ -65,14 +64,8 @@ describe('sponsor mutations purge the Cloudflare cache in the same transaction',
 			at
 		);
 		expect(purges()).toHaveLength(1);
-		expect(purges()[0]!.payload).toEqual({ paths: [...SPONSOR_PURGE_PATHS] });
-		expect(SPONSOR_PURGE_PATHS).toEqual([
-			'/',
-			'/en',
-			'/sponsors',
-			'/en/sponsors',
-			'/api/sponsors'
-		]);
+		// the `sponsors` cache tag: home, /sponsors (both languages) and /api/sponsors
+		expect(purges()[0]!.payload).toEqual({ tags: ['sponsors'] });
 		expect(purges()[0]!.dedupeKey).toBe(`cf_purge:sponsors:${at}`);
 
 		expect(updateSponsor(t.db, 'boss', id, { name: 'AA' }, at + 1)).toEqual({ changed: false });

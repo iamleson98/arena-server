@@ -9,11 +9,12 @@ title = "chess-arena gitleaks"
 useDefault = true
 
 [[allowlists]]
-description = "Test fixtures, mock Lichess recordings and the generated migrations"
+description = "Test fixtures (the portal ticket fixture holds a public test key), mock recordings and the generated migrations"
 paths = [
   '''web/tests/''',
   '''web/e2e/''',
   '''web/drizzle/''',
+  '''crates/arena-server/tests/fixtures/''',
   '''(^|/)[^/]*\.test\.ts$''',
 ]
 

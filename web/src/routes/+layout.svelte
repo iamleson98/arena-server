@@ -73,10 +73,15 @@
 	<StaleBanner />
 	<AnnouncementBanner announcement={data.shell.announcement} />
 {/if}
-<main id="main" class={admin ? '' : 'pb-24 md:pb-0'}>
+<main id="main">
 	{@render children()}
 </main>
 {#if !admin}
 	<Footer />
+	<div
+		class="md:hidden"
+		style="height: calc(4rem + env(safe-area-inset-bottom))"
+		aria-hidden="true"
+	></div>
 	<BottomTabBar />
 {/if}

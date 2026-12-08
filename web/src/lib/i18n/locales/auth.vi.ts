@@ -16,12 +16,15 @@ export const authVi = {
 	'auth.f.newEmail': 'Email mới',
 	'auth.f.displayName': 'Tên hiển thị',
 	'auth.f.displayNameHint':
-		'1 đến 20 ký tự: chữ, số, dấu cách, _ - . Tên này công khai trên bảng xếp hạng và trong ván cờ, và không đổi được sau này.',
+		'1 đến 20 ký tự: chữ cái Latinh (có dấu tiếng Việt), số, dấu cách, _ - . Tên này công khai trên bảng xếp hạng và trong ván cờ, và không đổi được sau này. Tên trông giống một tên đã có (như Lê và Le, rn và m, 0 và o) bị coi là trùng.',
 	'auth.f.passwordHint': 'Ít nhất 10 ký tự. Một cụm vài từ dễ nhớ là lựa chọn tốt.',
 	'auth.f.birthDate': 'Ngày sinh',
 	'auth.f.birthDateHint': 'Bạn cần từ 16 tuổi. Ngày sinh không hiển thị công khai.',
-	'auth.f.guardian': 'Cha mẹ hoặc người giám hộ của tôi đồng ý cho tôi tham gia',
-	'auth.f.guardianHint': 'Bắt buộc với người chơi dưới 18 tuổi.',
+	'auth.f.guardianTitle': 'Cha mẹ hoặc người giám hộ',
+	'auth.f.guardianIntro':
+		'Chỉ dành cho người chơi dưới 18 tuổi. Chúng tôi gửi thư để cha mẹ hoặc người giám hộ hợp pháp xác nhận đồng ý trên trang web; cần có sự đồng ý này trước khi tham gia mùa giải hoặc nhận giải.',
+	'auth.f.guardianName': 'Họ tên cha mẹ hoặc người giám hộ',
+	'auth.f.guardianEmail': 'Email của cha mẹ hoặc người giám hộ',
 	'auth.f.rules': 'Tôi đã đọc và đồng ý với thể lệ',
 	'auth.f.rulesLink': 'Đọc thể lệ',
 
@@ -31,10 +34,11 @@ export const authVi = {
 	'auth.v.passwordLong': 'Mật khẩu dài tối đa 128 ký tự.',
 	'auth.v.mismatch': 'Hai mật khẩu không khớp.',
 	'auth.v.name':
-		'Tên gồm 1 đến 20 ký tự: chữ, số và _ - . cùng dấu cách (không ở đầu, cuối, không hai dấu liền nhau).',
+		'Tên gồm 1 đến 20 ký tự: chữ cái Latinh (có dấu tiếng Việt), số và _ - . cùng dấu cách (không ở đầu, cuối, không hai dấu liền nhau).',
 	'auth.v.birthDate': 'Nhập một ngày sinh hợp lệ.',
 	'auth.v.tooYoung': 'Bạn cần từ 16 tuổi trở lên để tham gia.',
-	'auth.v.guardian': 'Người chơi dưới 18 tuổi cần sự đồng ý của cha mẹ hoặc người giám hộ.',
+	'auth.v.guardianName': 'Người chơi dưới 18 tuổi: nhập họ tên cha mẹ hoặc người giám hộ.',
+	'auth.v.guardianEmail': 'Người chơi dưới 18 tuổi: nhập email của cha mẹ hoặc người giám hộ.',
 	'auth.v.rules': 'Bạn cần đồng ý với thể lệ.',
 
 	'auth.err.invalid_credentials': 'Email hoặc mật khẩu không đúng.',
@@ -49,6 +53,13 @@ export const authVi = {
 	'auth.err.wrong_password': 'Mật khẩu hiện tại không đúng.',
 	'auth.err.same_email': 'Đây đã là email đăng nhập của bạn.',
 	'auth.err.email_taken': 'Địa chỉ này đã gắn với một tài khoản khác.',
+	'auth.err.guardian_self':
+		'Nhập email của chính cha mẹ hoặc người giám hộ, không phải email của bạn.',
+	'auth.err.guardian_own_address':
+		'Địa chỉ này là của chính người chơi nên không thể thay người giám hộ đồng ý. Hãy nhờ người chơi liên hệ với chúng tôi.',
+	'auth.err.last_method':
+		'Google là cách đăng nhập duy nhất của tài khoản này, nên không thể gỡ liên kết.',
+	'auth.err.not_linked': 'Chưa có tài khoản Google nào được liên kết.',
 	'auth.err.no_password': 'Tài khoản này đăng nhập bằng Google và không có mật khẩu.',
 	'auth.err.session_gone': 'Phiên đăng nhập đã kết thúc. Hãy đăng nhập lại.',
 	'auth.err.unavailable': 'Dịch vụ tạm thời chưa khả dụng. Thử lại sau.',
@@ -86,6 +97,16 @@ export const authVi = {
 	'auth.verify.missing':
 		'Liên kết không đầy đủ. Hãy mở lại liên kết trong thư, hoặc yêu cầu thư mới từ trang tài khoản.',
 
+	'auth.guardian.title': 'Sự đồng ý của cha mẹ hoặc người giám hộ',
+	'auth.guardian.intro':
+		'Một người chơi dưới 18 tuổi đã cho biết bạn là cha, mẹ hoặc người giám hộ hợp pháp của họ. Hãy đọc nội dung dưới đây và chỉ xác nhận nếu đúng như vậy.',
+	'auth.guardian.consentText':
+		'Tôi là cha, mẹ hoặc người giám hộ hợp pháp của người chơi này. Tôi đồng ý cho người chơi tham gia Giải cờ vua Học Vui theo thể lệ chính thức, và mọi giải thưởng người chơi giành được sẽ được trả cho tôi.',
+	'auth.guardian.submit': 'Tôi đồng ý',
+	'auth.guardian.done': 'Cảm ơn bạn. Sự đồng ý của bạn đã được ghi nhận.',
+	'auth.guardian.missing':
+		'Liên kết không đầy đủ hoặc đã hết hạn. Hãy mở lại liên kết trong thư, hoặc nhờ người chơi gửi lại thư từ trang tài khoản.',
+
 	'auth.reset.title': 'Đặt lại mật khẩu',
 	'auth.reset.intro':
 		'Nhập email đăng nhập. Chúng tôi gửi một liên kết để đặt mật khẩu mới (hiệu lực 30 phút).',
@@ -113,6 +134,22 @@ export const authVi = {
 	'auth.me.googleLinked': 'Đã liên kết với {email}.',
 	'auth.me.googleNone': 'Chưa liên kết. Liên kết để đăng nhập bằng Google.',
 	'auth.me.googleLink': 'Liên kết Google',
+	'auth.me.reauthNote': 'Để liên kết Google, hãy nhập lại mật khẩu trước.',
+	'auth.me.reauthSubmit': 'Xác nhận mật khẩu',
+	'auth.me.reauthDone': 'Đã xác nhận mật khẩu. Hãy liên kết Google trong vòng 5 phút.',
+	'auth.me.googleUnlink': 'Gỡ liên kết Google',
+	'auth.me.googleUnlinkNote': 'Nhập mật khẩu để gỡ liên kết. Các thiết bị khác sẽ bị đăng xuất.',
+	'auth.me.googleUnlinked': 'Đã gỡ liên kết Google. Các thiết bị khác đã được đăng xuất.',
+	'auth.me.googleOnlyMethod':
+		'Google là cách đăng nhập duy nhất của tài khoản này, nên không thể gỡ liên kết.',
+	'auth.me.guardian': 'Cha mẹ hoặc người giám hộ',
+	'auth.me.guardianBadgePending': 'Đang chờ đồng ý',
+	'auth.me.guardianPending':
+		'Đang chờ {name} xác nhận đồng ý qua thư gửi tới {email}. Bạn cần sự đồng ý này trước khi tham gia mùa giải.',
+	'auth.me.guardianDone': '{name} đã xác nhận đồng ý.',
+	'auth.me.guardianResend': 'Gửi lại thư',
+	'auth.me.guardianSent':
+		'Nếu vẫn chưa có sự đồng ý, một liên kết mới đang được gửi tới {email}.',
 	'auth.me.googleOnly': 'Bạn đăng nhập bằng Google, tài khoản không có mật khẩu.',
 	'auth.me.sessions': 'Thiết bị đăng nhập',
 	'auth.me.sessionsNote':
@@ -144,6 +181,12 @@ export const authVi = {
 		'Tài khoản Google này đã đăng nhập vào một tài khoản khác, nên không thể liên kết.',
 	'auth.error.already_linked.title': 'Đã có tài khoản Google được liên kết',
 	'auth.error.already_linked.body': 'Mỗi tài khoản chỉ liên kết được một tài khoản Google.',
+	'auth.error.email_in_use.title': 'Email này đã có tài khoản',
+	'auth.error.email_in_use.body':
+		'Hãy đăng nhập bằng email và mật khẩu, rồi liên kết Google tại trang tài khoản.',
+	'auth.error.reauth_required.title': 'Hãy xác nhận mật khẩu trước',
+	'auth.error.reauth_required.body':
+		'Để liên kết Google, hãy nhập lại mật khẩu tại trang tài khoản, rồi liên kết trong vòng 5 phút.',
 	'auth.error.not_configured.title': 'Đăng nhập tạm thời chưa khả dụng',
 	'auth.error.not_configured.body': 'Hãy thử lại sau.'
 } as const;

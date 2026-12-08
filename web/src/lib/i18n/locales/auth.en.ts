@@ -16,12 +16,15 @@ export const authEn = {
 	'auth.f.newEmail': 'New email',
 	'auth.f.displayName': 'Display name',
 	'auth.f.displayNameHint':
-		'1 to 20 characters: letters, digits, spaces, _ - . This name is public in the standings and in games, and cannot be changed later.',
+		'1 to 20 characters: Latin letters (Vietnamese accents included), digits, spaces, _ - . This name is public in the standings and in games, and cannot be changed later. A name that looks like a taken one (Lê and Le, rn and m, 0 and o) counts as taken.',
 	'auth.f.passwordHint': 'At least 10 characters. A phrase of a few words is a good choice.',
 	'auth.f.birthDate': 'Date of birth',
 	'auth.f.birthDateHint': 'You must be 16 or older. Your date of birth is not shown publicly.',
-	'auth.f.guardian': 'My parent or guardian agrees that I take part',
-	'auth.f.guardianHint': 'Required for players under 18.',
+	'auth.f.guardianTitle': 'Parent or guardian',
+	'auth.f.guardianIntro':
+		'Only for players under 18. We email your parent or legal guardian a link to give their consent on the website; you need it before joining a season or receiving a prize.',
+	'auth.f.guardianName': "Parent's or guardian's name",
+	'auth.f.guardianEmail': "Parent's or guardian's email",
 	'auth.f.rules': 'I have read and accept the rules',
 	'auth.f.rulesLink': 'Read the rules',
 
@@ -31,10 +34,11 @@ export const authEn = {
 	'auth.v.passwordLong': 'The password can have at most 128 characters.',
 	'auth.v.mismatch': 'The two passwords differ.',
 	'auth.v.name':
-		'1 to 20 characters: letters, digits, _ - . and spaces (not at the start or end, never two in a row).',
+		'1 to 20 characters: Latin letters (Vietnamese accents included), digits, _ - . and spaces (not at the start or end, never two in a row).',
 	'auth.v.birthDate': 'Enter a valid date of birth.',
 	'auth.v.tooYoung': 'You must be 16 or older to take part.',
-	'auth.v.guardian': 'Players under 18 need the consent of a parent or guardian.',
+	'auth.v.guardianName': 'Players under 18: enter the name of a parent or guardian.',
+	'auth.v.guardianEmail': 'Players under 18: enter the email of a parent or guardian.',
 	'auth.v.rules': 'You need to accept the rules.',
 
 	'auth.err.invalid_credentials': 'The email or the password is wrong.',
@@ -49,6 +53,12 @@ export const authEn = {
 	'auth.err.wrong_password': 'The current password is wrong.',
 	'auth.err.same_email': 'This already is your sign-in email.',
 	'auth.err.email_taken': 'This address already belongs to another account.',
+	'auth.err.guardian_self': "Enter your parent's or guardian's own email, not yours.",
+	'auth.err.guardian_own_address':
+		"This address is one of the player's own, so it cannot give a guardian's consent. Ask the player to contact us.",
+	'auth.err.last_method':
+		'Google is the only way this account signs in, so it cannot be unlinked.',
+	'auth.err.not_linked': 'No Google account is linked.',
 	'auth.err.no_password': 'This account signs in with Google and has no password.',
 	'auth.err.session_gone': 'Your session has ended. Please sign in again.',
 	'auth.err.unavailable': 'The service is temporarily unavailable. Try again later.',
@@ -86,6 +96,16 @@ export const authEn = {
 	'auth.verify.missing':
 		'The link is incomplete. Open the link in the message again, or ask for a new message from your account page.',
 
+	'auth.guardian.title': 'Consent of a parent or guardian',
+	'auth.guardian.intro':
+		'A player under 18 named you as their parent or legal guardian. Read the text below and confirm only if it is true.',
+	'auth.guardian.consentText':
+		'I am the parent or legal guardian of this player. I agree that they take part in the Học Vui Chess Season under its official rules, and that any prize they win is paid to me.',
+	'auth.guardian.submit': 'I give my consent',
+	'auth.guardian.done': 'Thank you. Your consent was recorded.',
+	'auth.guardian.missing':
+		'The link is incomplete or has expired. Open the link in the message again, or ask the player to send a new one from their account page.',
+
 	'auth.reset.title': 'Reset your password',
 	'auth.reset.intro':
 		'Enter your sign-in email. We send you a link to choose a new password (valid for 30 minutes).',
@@ -114,6 +134,21 @@ export const authEn = {
 	'auth.me.googleLinked': 'Linked to {email}.',
 	'auth.me.googleNone': 'Not linked. Link it to sign in with Google.',
 	'auth.me.googleLink': 'Link Google',
+	'auth.me.reauthNote': 'To link Google, enter your password first.',
+	'auth.me.reauthSubmit': 'Confirm the password',
+	'auth.me.reauthDone': 'Password confirmed. Link Google within 5 minutes.',
+	'auth.me.googleUnlink': 'Unlink Google',
+	'auth.me.googleUnlinkNote': 'Enter your password to unlink. Your other devices are signed out.',
+	'auth.me.googleUnlinked': 'Google was unlinked. Your other devices were signed out.',
+	'auth.me.googleOnlyMethod':
+		'Google is the only way this account signs in, so it cannot be unlinked.',
+	'auth.me.guardian': 'Parent or guardian',
+	'auth.me.guardianBadgePending': 'Consent pending',
+	'auth.me.guardianPending':
+		'Waiting for {name} to confirm their consent from the email sent to {email}. You need it before joining a season.',
+	'auth.me.guardianDone': '{name} gave their consent.',
+	'auth.me.guardianResend': 'Send the email again',
+	'auth.me.guardianSent': 'If the consent is still missing, a new link is on its way to {email}.',
 	'auth.me.googleOnly': 'You sign in with Google; the account has no password.',
 	'auth.me.sessions': 'Signed-in devices',
 	'auth.me.sessionsNote': 'Sign out everywhere if you signed in on a device that is not yours.',
@@ -145,6 +180,12 @@ export const authEn = {
 		'This Google account already signs in to another account, so it cannot be linked.',
 	'auth.error.already_linked.title': 'A Google account is already linked',
 	'auth.error.already_linked.body': 'An account can link one Google account only.',
+	'auth.error.email_in_use.title': 'This email already has an account',
+	'auth.error.email_in_use.body':
+		'Sign in with your email and password, then link Google from your account page.',
+	'auth.error.reauth_required.title': 'Confirm your password first',
+	'auth.error.reauth_required.body':
+		'To link Google, enter your password again on your account page, then link within 5 minutes.',
 	'auth.error.not_configured.title': 'Sign-in is temporarily unavailable',
 	'auth.error.not_configured.body': 'Please try again later.'
 } as const satisfies Record<keyof typeof authVi, string>;

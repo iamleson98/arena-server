@@ -84,6 +84,11 @@ export default tseslint.config(
 			'no-console': 'off'
 		}
 	},
+	{
+		// k6 load scripts: run by k6 (its own modules and globals), never by Node
+		files: ['scripts/load/*.js'],
+		languageOptions: { globals: { __ENV: 'readonly', __ITER: 'readonly', __VU: 'readonly' } }
+	},
 
 	// Prettier compatibility must come last.
 	prettier

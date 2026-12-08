@@ -18,7 +18,8 @@ import {
 	requestSignup,
 	signIn,
 	signOutEverywhere,
-	type MailContext
+	type MailContext,
+	type Profile
 } from '../../src/lib/server/auth/accounts.ts';
 import { sha256Hex } from '../../src/lib/server/auth/crypto.ts';
 import type { IdTokenClaims } from '../../src/lib/server/auth/id-token.ts';
@@ -54,10 +55,10 @@ import { memoryDb } from './harness.ts';
 const NOW = 1_800_000_000_000; // 2027-01-15
 const ADMINS: ReadonlySet<number> = new Set([1]);
 const PASSWORD = 'correct horse battery';
-const PROFILE = {
+const PROFILE: Profile = {
 	displayName: 'Quân Hậu',
 	birthDate: '2000-05-01',
-	guardianConsent: false,
+	guardian: null,
 	rulesAccepted: true
 };
 
@@ -90,7 +91,8 @@ function tokenOf(kind: string): string {
 
 async function signUp(email = 'quan@example.org', profile = PROFILE, now = NOW) {
 	requestSignup(db, ctx, { email, now });
-	const result = await completeSignup(db, ADMINS, {
+	const result = await completeSignup(db, ADMINS, ctx, {
+		guardianMailAllowed: () => true,
 		...profile,
 		token: tokenOf('signup'),
 		password: PASSWORD,
@@ -182,7 +184,9 @@ describe('display names (arena PROTOCOL §5.2)', () => {
 		['Magnus', null],
 		['Quân Hậu', null],
 		['a_b-c.d 9', null],
-		['日本語', null],
+		['日本語', 'bad_char'],
+		['Сергей', 'bad_char'],
+		['Ｑuân', 'bad_char'],
 		['x'.repeat(20), null],
 		['', 'empty'],
 		['x'.repeat(21), 'too_long'],
@@ -204,6 +208,7 @@ describe('display names (arena PROTOCOL §5.2)', () => {
 		expect(normaliseName('  Quân  ')).toBe('Quân');
 		expect(normaliseName('Quên')).toBe('Quên');
 		expect(nameKey('Quân Hậu')).toBe(nameKey('QUÂN HẬU'));
+		expect(nameKey('Quân Hậu')).toBe('quan hau');
 	});
 });
 
@@ -229,9 +234,11 @@ describe('sign-up by email', () => {
 		expect(row).toMatchObject({
 			id: result.userId,
 			displayName: 'Quân Hậu',
-			nameKey: 'quân hậu',
+			nameKey: 'quan hau',
 			birthDate: '2000-05-01',
-			guardianConsent: false,
+			guardianName: null,
+			guardianEmail: null,
+			guardianConsentAt: null,
 			rulesAcceptedAt: NOW + 1
 		});
 		expect(db.select().from(identity).get()).toMatchObject({
@@ -242,11 +249,15 @@ describe('sign-up by email', () => {
 		expect(db.select().from(passwordCredential).get()?.hash).toMatch(/^scrypt\$/);
 		expect(audits().map((entry) => entry.action)).toEqual(['account.signup']);
 		expect(JSON.stringify(audits())).not.toMatch(/quan@example\.org|correct horse/);
-		expect(accountView(db, result.userId)).toMatchObject({
+		expect(
+			accountView(db, result.userId, sha256Hex(result.session.token), NOW + 2)
+		).toMatchObject({
 			displayName: 'Quân Hậu',
 			email: 'quan@example.org',
 			hasPassword: true,
-			google: null
+			google: null,
+			guardian: null,
+			reauthSeconds: 0
 		});
 	});
 
@@ -257,7 +268,8 @@ describe('sign-up by email', () => {
 		expect(row.id).toBe(sha256Hex(token));
 		expect(row.expiresAt).toBe(NOW + SIGNUP_TOKEN_TTL_MS);
 		const finish = (now: number, displayName = 'First') =>
-			completeSignup(db, ADMINS, {
+			completeSignup(db, ADMINS, ctx, {
+				guardianMailAllowed: () => true,
 				...PROFILE,
 				displayName,
 				token,
@@ -278,8 +290,9 @@ describe('sign-up by email', () => {
 		await signUp('first@example.org');
 		requestSignup(db, ctx, { email: 'second@example.org', now: NOW });
 		const token = tokenOf('signup');
-		const attempt = (profile: Partial<typeof PROFILE>, password = PASSWORD) =>
-			completeSignup(db, ADMINS, {
+		const attempt = (profile: Partial<Profile>, password = PASSWORD) =>
+			completeSignup(db, ADMINS, ctx, {
+				guardianMailAllowed: () => true,
 				...PROFILE,
 				...profile,
 				token,
@@ -315,15 +328,24 @@ describe('sign-up by email', () => {
 			ok: false,
 			reason: 'common'
 		});
+		expect(
+			await attempt({
+				displayName: 'Teen',
+				birthDate: '2010-01-01',
+				guardian: { name: 'Mẹ', email: 'Second@Example.org' }
+			})
+		).toEqual({ ok: false, reason: 'guardian_self' });
 		const teen = await attempt({
 			displayName: 'Teen',
 			birthDate: '2010-01-01',
-			guardianConsent: true
+			guardian: { name: ' Mẹ ', email: 'Me@Example.org' }
 		});
 		expect(teen.ok).toBe(true);
-		expect(
-			db.select().from(user).where(eq(user.displayName, 'Teen')).get()?.guardianConsent
-		).toBe(true);
+		expect(db.select().from(user).where(eq(user.displayName, 'Teen')).get()).toMatchObject({
+			guardianName: 'Mẹ',
+			guardianEmail: 'me@example.org',
+			guardianConsentAt: null
+		});
 	});
 
 	it('answers an address that already signs in exactly like a new one (no enumeration)', async () => {
@@ -421,7 +443,11 @@ describe('password reset', () => {
 			ok: false,
 			reason: 'token_invalid'
 		});
-		expect(await reset('a brand new passphrase', NOW + 20)).toEqual({ ok: true });
+		expect(await reset('a brand new passphrase', NOW + 20)).toEqual({
+			ok: true,
+			email: 'quan@example.org',
+			userId
+		});
 		expect(await reset('another new passphrase', NOW + 21)).toEqual({
 			ok: false,
 			reason: 'token_invalid'
@@ -507,7 +533,13 @@ describe('changes from /me', () => {
 	it('moves the sign-in email only once the new address confirms its link', async () => {
 		const { userId } = await signUp();
 		const request = (password: string, newEmail: string) =>
-			requestEmailChange(db, ctx, { userId, password, newEmail, now: NOW + 10 });
+			requestEmailChange(db, ctx, {
+				userId,
+				password,
+				newEmail,
+				now: NOW + 10,
+				mailAllowed: () => true
+			});
 		expect(await request('wrong password here', 'new@example.org')).toEqual({
 			ok: false,
 			reason: 'wrong_password'
@@ -524,14 +556,14 @@ describe('changes from /me', () => {
 		]);
 		expect(sent[0].message.text).toContain('https://chess.example.org/en/verify#');
 		// until confirmed, the old address still signs in
-		expect(accountView(db, userId)?.email).toBe('quan@example.org');
+		expect(accountView(db, userId, '', NOW)?.email).toBe('quan@example.org');
 		const token = tokenOf('change_email');
 		expect(confirmEmailChange(db, ctx, { token, now: NOW + 20 })).toEqual({ ok: true });
 		expect(confirmEmailChange(db, ctx, { token, now: NOW + 21 })).toEqual({
 			ok: false,
 			reason: 'token_invalid'
 		});
-		expect(accountView(db, userId)?.email).toBe('new@example.org');
+		expect(accountView(db, userId, '', NOW)?.email).toBe('new@example.org');
 		expect(sent.at(-1)).toMatchObject({
 			kind: 'email_changed',
 			message: { to: 'quan@example.org' }
@@ -561,7 +593,8 @@ describe('changes from /me', () => {
 				userId,
 				password: PASSWORD,
 				newEmail: 'other@example.org',
-				now: NOW + 10
+				now: NOW + 10,
+				mailAllowed: () => true
 			})
 		).toEqual({ ok: true });
 		expect(sent.map((entry) => entry.kind)).toEqual([
@@ -586,7 +619,8 @@ describe('Google accounts', () => {
 		expect(googleSignupPending(db, started.pendingToken, NOW + 1)).toBe(true);
 		expect(db.select().from(user).all()).toEqual([]);
 		const finish = (displayName: string, now = NOW + 5) =>
-			completeGoogleSignup(db, ADMINS, {
+			completeGoogleSignup(db, ADMINS, ctx, {
+				guardianMailAllowed: () => true,
 				...PROFILE,
 				displayName,
 				token: started.pendingToken,
@@ -600,7 +634,7 @@ describe('Google accounts', () => {
 		const created = finish('Quân Google');
 		if (!created.ok) throw new Error(created.reason);
 		expect(finish('Again')).toEqual({ ok: false, reason: 'token_invalid' });
-		expect(accountView(db, created.userId)).toMatchObject({
+		expect(accountView(db, created.userId, '', NOW)).toMatchObject({
 			displayName: 'Quân Google',
 			email: null,
 			hasPassword: false,
@@ -613,22 +647,31 @@ describe('Google accounts', () => {
 		});
 		expect(again.kind).toBe('signed_in');
 		expect(
-			completeGoogleSignup(db, ADMINS, { ...PROFILE, token: null, userAgent: null, now: NOW })
+			completeGoogleSignup(db, ADMINS, ctx, {
+				guardianMailAllowed: () => true,
+				...PROFILE,
+				token: null,
+				userAgent: null,
+				now: NOW
+			})
 		).toEqual({
 			ok: false,
 			reason: 'token_invalid'
 		});
 	});
 
-	it('never links by email: the same address on Google starts a separate sign-up', async () => {
+	it('never links by email: a Google account whose address is taken is refused, not linked', async () => {
 		await signUp('quan@gmail.com');
 		const result = googleSignIn(db, ADMINS, {
-			claims: claims(),
+			claims: claims({ email: 'Quan@Gmail.com' }),
 			userAgent: null,
 			now: NOW + 10
 		});
-		expect(result.kind).toBe('signup');
+		expect(result).toEqual({ kind: 'refused', reason: 'email_in_use' });
 		expect(db.select().from(identity).where(eq(identity.provider, 'google')).all()).toEqual([]);
+		expect(
+			db.select().from(accountToken).where(eq(accountToken.purpose, 'google_signup')).all()
+		).toEqual([]);
 	});
 
 	it('refuses an unverified Google address and a disabled account', () => {
@@ -647,7 +690,7 @@ describe('Google accounts', () => {
 		expect(linkGoogle(db, ctx, { userId, claims: claims(), now: NOW + 10 })).toEqual({
 			ok: true
 		});
-		expect(accountView(db, userId)?.google).toEqual({ email: 'quan@gmail.com' });
+		expect(accountView(db, userId, '', NOW)?.google).toEqual({ email: 'quan@gmail.com' });
 		expect(sent.at(-1)?.kind).toBe('google_linked');
 		expect(audits().map((entry) => entry.action)).toContain('account.google_linked');
 		expect(

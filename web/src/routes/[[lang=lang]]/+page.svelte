@@ -13,6 +13,7 @@
 	import StickyCta from '#lib/components/site/StickyCta.svelte';
 	import TournamentCard from '#lib/components/site/TournamentCard.svelte';
 	import { useMe } from '#lib/features/me.svelte.js';
+	import { useDataAge } from '#lib/features/season-status.svelte.js';
 	import { breadcrumbs, seasonEvent } from '#lib/features/seo.js';
 	import { useI18n } from '#lib/i18n/index.js';
 
@@ -21,12 +22,12 @@
 	const { t, locale, localized } = useI18n();
 	const me = useMe();
 
-	const season = $derived(home.banner.season);
+	const season = $derived(data.shell.banner.season);
 	const next = $derived(home.nextTournaments[0] ?? null);
 	const upcoming = $derived(home.nextTournaments.slice(1));
 	const hasSponsors = $derived(Object.values(home.sponsors).some((list) => list.length > 0));
 	const liveAt = $derived(home.data.liveComputedAt ?? home.data.standingsComputedAt);
-	const ageMs = $derived(liveAt === null ? null : Math.max(0, home.serverNow - liveAt));
+	const age = useDataAge(() => liveAt);
 	const joined = $derived(me?.participation === 'active');
 	const jsonLd = $derived([
 		...(season
@@ -53,7 +54,7 @@
 		class="grid grid-cols-1 gap-7 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)] lg:gap-x-6 lg:gap-y-8"
 	>
 		<div class="lg:col-span-2">
-			<SeasonHero banner={home.banner} {next} />
+			<SeasonHero banner={data.shell.banner} {next} />
 		</div>
 
 		<Card labelledby="home-podium" class="lg:col-start-1">
@@ -81,7 +82,7 @@
 					>{t('site.viewAll')} ›</a
 				>
 			</SectionHeader>
-			<LiveStandings initial={home.topRows} {ageMs} stale={home.data.stale} />
+			<LiveStandings initial={home.topRows} ageMs={age.ms} stale={home.data.stale} />
 		</Card>
 
 		<Card

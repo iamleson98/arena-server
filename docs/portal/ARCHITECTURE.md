@@ -49,10 +49,13 @@ of `season/scoring.ts`, the mock Lichess e2e.
 
 ## 3. Data model (SQLite, Drizzle; snake_case; times UTC ms)
 
-- `user`: integer id, never reused, `1..=2^53-1` (the ticket `sub`); display name (NFC),
-  role, rules version accepted, age declaration, guardian consent, status. `identity(provider,
-  subject)` with provider `google` or `password`; `password_hash` (scrypt, parameters stored);
-  `email_token` (purpose, hash, expiry, used). Slice 1a.
+- `user`: integer id, never reused, `1..=2^53-1` (the ticket `sub`); display name (NFC, Latin
+  script only, unique by its Latin skeleton `name_key` so look-alikes collide), role, rules
+  version accepted, age declaration, under 18 the guardian's name and email and their consent
+  (time and text version, given from an emailed link), status. `identity(provider, subject)` with
+  provider `google` or `password` (a verified email belongs to one account only, D-58);
+  `password_hash` (scrypt, parameters stored); `email_token` (purpose, hash, expiry, used);
+  `session.reauth_at` (password entered again, needed to link Google). Slice 1a.
 - Kept: `session`, `admin_totp`, `audit_log` (hash chained), `outbox`, `sync_job`,
   `sync_state`, `sync_run`, `rules_version`, `appeal`, `announcement`, `trophy`, `podium_watch`,
   `flag_report`, `evidence_snapshot`, `session_net_hash`, sponsor tables.

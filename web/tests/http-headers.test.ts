@@ -5,6 +5,7 @@ import {
 	checkOrigin,
 	PUBLIC_CACHE_CONTROL
 } from '../src/lib/server/http/headers.ts';
+import { preloadAsset } from '../src/lib/server/http/preload.ts';
 
 const ORIGIN = 'https://chess.example.org';
 const post = (headers: Record<string, string>, method = 'POST') =>
@@ -169,6 +170,75 @@ describe('applyCacheRules', () => {
 		});
 	});
 
+	describe('page data (__data.json)', () => {
+		// SvelteKit gives the hook the page's own path and marks the data `private, no-store`
+		const data = () =>
+			new Headers({
+				'content-type': 'application/json',
+				'cache-control': 'private, no-store'
+			});
+
+		it('caches an anonymous GET 200 like the HTML page and strips Set-Cookie', () => {
+			for (const path of ['/', '/standings', '/en/players/an']) {
+				const headers = data();
+				headers.set('set-cookie', 'a=b');
+				run(path, { headers, dataRequest: true });
+				expect(headers.get('cache-control')).toBe(PUBLIC_CACHE_CONTROL);
+				expect(headers.has('set-cookie')).toBe(false);
+			}
+		});
+
+		it('is no-store with a session, on errors, on other methods and under /admin', () => {
+			for (const extra of [{ hasSession: true }, { status: 404 }, { method: 'POST' }])
+				expect(
+					run('/standings', { headers: data(), dataRequest: true, ...extra }).get(
+						'cache-control'
+					)
+				).toBe('no-store');
+			expect(
+				run('/admin/seasons', { headers: data(), dataRequest: true }).get('cache-control')
+			).toBe('no-store');
+		});
+
+		it("keeps SvelteKit's own header on JSON that is not page data", () => {
+			expect(run('/standings', { headers: data() }).get('cache-control')).toBe(
+				'private, no-store'
+			);
+		});
+	});
+
+	describe('cache tags', () => {
+		it('tags public pages, their data and the public API by what they show', () => {
+			expect(run('/').get('cache-tag')).toBe('season,standings,sponsors');
+			expect(run('/en/standings').get('cache-tag')).toBe('season,standings');
+			expect(
+				run('/standings', { dataRequest: true }, 'application/json').get('cache-tag')
+			).toBe('season,standings');
+			expect(run('/players/L%C3%AA_An').get('cache-tag')).toBe(
+				'season,standings,player:le_an'
+			);
+			expect(
+				run('/en/tournaments/hv01', { dataRequest: true }, 'application/json').get(
+					'cache-tag'
+				)
+			).toBe('season,standings,tournament:hv01');
+			expect(run('/rules').get('cache-tag')).toBe('season');
+			const live = new Headers({
+				'content-type': 'application/json',
+				'cache-control': 'public, s-maxage=5'
+			});
+			expect(run('/api/live/standings', { headers: live }).get('cache-tag')).toBe(
+				'season,standings'
+			);
+		});
+
+		it('never tags a private response', () => {
+			expect(run('/', { hasSession: true }).has('cache-tag')).toBe(false);
+			expect(run('/admin').has('cache-tag')).toBe(false);
+			expect(run('/api/me', {}, 'application/json').has('cache-tag')).toBe(false);
+		});
+	});
+
 	it('marks errors and state-changing methods no-store', () => {
 		expect(run('/nope', { status: 404 }).get('cache-control')).toBe('no-store');
 		expect(run('/x', { method: 'POST' }).get('cache-control')).toBe('no-store');
@@ -179,5 +249,28 @@ describe('applyCacheRules', () => {
 		const own = new Headers({ 'content-type': 'image/webp', 'cache-control': 'max-age=60' });
 		run('/media/a.webp', { headers: own });
 		expect(own.get('cache-control')).toBe('max-age=60');
+	});
+});
+
+describe('preloadAsset', () => {
+	it('keeps the default scripts and styles and adds the Latin and Vietnamese Inter faces', () => {
+		expect(preloadAsset({ type: 'js', path: '/_app/immutable/entry/start.js' })).toBe(true);
+		expect(preloadAsset({ type: 'css', path: '/_app/immutable/assets/0.css' })).toBe(true);
+		for (const face of ['latin', 'vietnamese'])
+			expect(
+				preloadAsset({
+					type: 'font',
+					path: `/_app/immutable/assets/inter-${face}-wght-normal.CBcvBZtf.woff2`
+				})
+			).toBe(true);
+		expect(
+			preloadAsset({
+				type: 'font',
+				path: '/_app/immutable/assets/inter-cyrillic-wght-normal.x.woff2'
+			})
+		).toBe(false);
+		expect(preloadAsset({ type: 'asset', path: '/_app/immutable/assets/logo.svg' })).toBe(
+			false
+		);
 	});
 });

@@ -9,7 +9,12 @@ import {
 	verifyDecoded,
 	type ClaimCheck
 } from '../../src/lib/server/auth/id-token.ts';
-import { JwksCache, REFETCH_INTERVAL_MS, cacheTtlMs } from '../../src/lib/server/auth/jwks.ts';
+import {
+	JwksCache,
+	MAX_STALE_MS,
+	REFETCH_INTERVAL_MS,
+	cacheTtlMs
+} from '../../src/lib/server/auth/jwks.ts';
 import {
 	MAX_IN_FLIGHT,
 	OAUTH_STATE_TTL_MS,
@@ -187,6 +192,69 @@ describe('JWKS cache', () => {
 		expect(fetches).toBe(2);
 		expect(await cache.key(KID, NOW + 3_600_000 + REFETCH_INTERVAL_MS + 2)).not.toBeNull();
 		expect(fetches).toBe(3);
+	});
+
+	it('keeps serving the cached keys for up to 24 hours while the provider fails', async () => {
+		let fetches = 0;
+		let failing = false;
+		const cache = new JwksCache(
+			CLIENT.jwksUri,
+			() =>
+				(async () => {
+					fetches += 1;
+					if (failing) throw new TypeError('fetch failed');
+					return new Response(JSON.stringify(JWKS), {
+						headers: {
+							'content-type': 'application/json',
+							'cache-control': 'max-age=3600'
+						}
+					});
+				}) as typeof fetch
+		);
+		expect(await cache.key(KID, NOW)).not.toBeNull();
+		failing = true;
+		const expired = NOW + 3_600_000;
+		expect(await cache.key(KID, expired)).not.toBeNull();
+		expect(fetches).toBe(2);
+		// the next attempt waits a minute
+		expect(await cache.key(KID, expired + 1000)).not.toBeNull();
+		expect(fetches).toBe(2);
+		expect(await cache.key(KID, expired + REFETCH_INTERVAL_MS)).not.toBeNull();
+		expect(fetches).toBe(3);
+		// past the bound, the failure is the caller's again
+		await expect(cache.key(KID, expired + MAX_STALE_MS + 1)).rejects.toThrow();
+		failing = false;
+		expect(await cache.key(KID, expired + MAX_STALE_MS + 2)).not.toBeNull();
+	});
+
+	it('never replaces the cached keys with a set that has no usable key', async () => {
+		let set: unknown = JWKS;
+		const cache = new JwksCache(
+			CLIENT.jwksUri,
+			() =>
+				(async () =>
+					new Response(JSON.stringify(set), {
+						headers: {
+							'content-type': 'application/json',
+							'cache-control': 'max-age=3600'
+						}
+					})) as typeof fetch
+		);
+		expect(await cache.key(KID, NOW)).not.toBeNull();
+		// a rotation lookup meets an empty set: the provider's failure, and the keys stay
+		set = { keys: [] };
+		await expect(cache.key('rotated', NOW + REFETCH_INTERVAL_MS)).rejects.toThrow();
+		expect(await cache.key(KID, NOW + REFETCH_INTERVAL_MS + 1)).not.toBeNull();
+		// after expiry, every unusable answer leaves the cached keys serving
+		const expired = NOW + 3_600_000;
+		for (const [index, unusable] of [
+			{ keys: [] },
+			{ keys: [{ ...jwkOf(SIGNING.publicKey), use: 'enc' }] },
+			{ nothing: true }
+		].entries()) {
+			set = unusable;
+			expect(await cache.key(KID, expired + index * REFETCH_INTERVAL_MS)).not.toBeNull();
+		}
 	});
 
 	it('shares one request between concurrent callers', async () => {

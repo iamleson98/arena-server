@@ -31,6 +31,7 @@ import { adminSecretKey } from '../src/lib/server/auth/stepup/config.ts';
 import { base32Encode } from '../src/lib/server/auth/stepup/base32.ts';
 import { recomputeSeason, refreshLive } from '../src/lib/server/standings/recompute.ts';
 import { addFinalSnapshot, addResults, shuffled } from '../tests/standings/world.ts';
+import { nameKey } from '../src/lib/schemas/profile.ts';
 
 // Deterministic demo database for the public pages, screenshots and Playwright. Everything is
 // fake and generated from fixed seeds; the only moving part is "now". It writes rows only:
@@ -168,7 +169,7 @@ const insertUser = (id: number, name: string) => {
 		.values({
 			id,
 			displayName: name,
-			nameKey: name.toLowerCase(),
+			nameKey: nameKey(name),
 			birthDate: `${between(1975, 2008)}-0${between(1, 9)}-1${between(0, 9)}`,
 			rulesVersion: '1.0',
 			rulesAcceptedAt: createdAt,

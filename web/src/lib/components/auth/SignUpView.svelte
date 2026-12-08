@@ -29,7 +29,8 @@
 		initialValues: {
 			displayName: '',
 			birthDate: '',
-			guardianConsent: false,
+			guardianName: '',
+			guardianEmail: '',
 			acceptRules: false,
 			password: '',
 			confirm: ''
@@ -67,7 +68,8 @@
 			<ProfileFields
 				displayName={finishForm.fields.displayName}
 				birthDate={finishForm.fields.birthDate}
-				guardianConsent={finishForm.fields.guardianConsent}
+				guardianName={finishForm.fields.guardianName}
+				guardianEmail={finishForm.fields.guardianEmail}
 				acceptRules={finishForm.fields.acceptRules}
 			/>
 			<SuiInput

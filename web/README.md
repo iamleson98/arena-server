@@ -53,23 +53,28 @@ public pages (375, 768, 1280 wide, both themes) to the gitignored `tests/e2e/scr
 The play pages (`/play`, `/c`, `/game/<id>`, `/watch`) talk to arena-server directly from the
 browser. `scripts/arena-dev.ts` runs one built from the Rust workspace at the repository root
 (`..` from `web/`, or `ARENA_SERVER_DIR` for another checkout) with a dev configuration in `data/arena-dev/`: a
-self-signed certificate, a resume key and an Ed25519 ticket key whose public half is in the
-arena keyring; the portal origins are on its Origin allow list.
+self-signed certificate, a resume key, the portal's device hash key and an Ed25519 ticket key
+whose public half is in the arena keyring under the kid `portal-dev`; the portal origins are on
+its Origin allow list.
 
 ```bash
 bun run arena:dev -- --build          # cargo build --release -p arena-server (at ..), then start it
 # (--fresh wipes its database, --memory uses --dev-memory-journal, --port 4190 by default)
 
-PUBLIC_ARENA_URL=/__arena ARENA_DEV_PROXY=https://127.0.0.1:4190 ARENA_DEV_TICKETS=true \
-ARENA_DEV_KEY_FILE=data/arena-dev/ticket-ed25519.pem bun run dev
+AUTH_INSECURE_DEV_COOKIES=true PUBLIC_ARENA_URL=/__arena ARENA_DEV_PROXY=https://127.0.0.1:4190 \
+ARENA_TICKET_KID=portal-dev ARENA_TICKET_KEY_FILE=data/arena-dev/ticket-ed25519.pem \
+DEVICE_HASH_KEY_FILE=data/arena-dev/device-hash.key bun run dev
 ```
 
-Open `http://localhost:3003/play?u=1` in one window and `/play?u=2` in another (a private
-window, or another browser profile: `?u=` picks the dev user of a tab), pick 5+3 in both, and
-watch from a third window without `?u=` at `/watch`. The dev server proxies `/__arena` to the
-arena's TLS port, so the browser never meets the self-signed certificate. Tickets come from the
-DEV-ONLY route `POST /api/dev/ticket` (404 in production builds and without
-`ARENA_DEV_TICKETS=true`); slice 1b replaces it with `POST /api/play/ticket`.
+Sign in at `http://localhost:3003/signin` with two accounts whose email is verified, one per
+browser profile (or a private window): `bun run seed:demo` makes `demo_player@demo.test`
+(password `demo-password-2026`), and a second account signs up at `/signup` (with the default
+`MAIL_TRANSPORT=file` the confirmation link lands in `data/outbox/`). Pick 5+3 on `/play` in
+both and watch from a third window, signed out, at `/watch`. The dev server proxies `/__arena`
+to the arena's TLS port, so the browser never meets the self-signed certificate. Each player
+socket fetches its ticket from `POST /api/play/ticket` (session and same-origin, 30 s, about six
+a minute; refused with a reason for an unverified email, a disabled account or rules not
+accepted).
 
 `bun run test:e2e:arena` runs the same flow in Playwright against the real binary (it skips,
 saying how to build it, when `target/release/arena` is missing; `PLAYWRIGHT_CHANNEL=chrome` uses

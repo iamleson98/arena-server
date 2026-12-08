@@ -17,6 +17,7 @@ import {
 } from '../../src/lib/server/db/schema.ts';
 import { ORIGIN, makeEvent, stubAuthEnv } from '../auth/harness.ts';
 import { codeAt, enrolAdmin } from '../auth/stepup-fixture.ts';
+import { nameKey } from '../../src/lib/schemas/profile.ts';
 
 export const NOW = Date.UTC(2026, 10, 17, 12, 0, 0);
 export const DAY = 86_400_000;
@@ -211,7 +212,7 @@ export function addPlayer(
 		.values({
 			id,
 			displayName: name,
-			nameKey: name.toLowerCase(),
+			nameKey: nameKey(name),
 			birthDate: '2000-01-01',
 			rulesAcceptedAt: NOW - 100 * DAY,
 			createdAt: NOW - 100 * DAY,

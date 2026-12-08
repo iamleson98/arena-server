@@ -1,19 +1,21 @@
 <script lang="ts">
 	import { page } from '$app/state';
 	import ChartBarIcon from '@lucide/svelte/icons/chart-bar';
+	import EyeIcon from '@lucide/svelte/icons/eye';
 	import HouseIcon from '@lucide/svelte/icons/house';
-	import TrophyIcon from '@lucide/svelte/icons/trophy';
+	import SwordsIcon from '@lucide/svelte/icons/swords';
 	import UserIcon from '@lucide/svelte/icons/user';
 	import { useI18n } from '#lib/i18n/index.js';
 	import { splitLocalePath } from '#lib/i18n/locales.js';
-	import { NAV_ITEMS } from './nav.ts';
+	import { isActive, NAV_ITEMS } from './nav.ts';
 
 	const { t, localized } = useI18n();
 	const current = $derived(splitLocalePath(page.url.pathname).path);
 	const icons = {
 		'/': HouseIcon,
 		'/standings': ChartBarIcon,
-		'/tournaments': TrophyIcon,
+		'/play': SwordsIcon,
+		'/watch': EyeIcon,
 		'/me': UserIcon
 	};
 	const tabs = NAV_ITEMS.filter((item) => item.tab);
@@ -24,10 +26,10 @@
 	style="background: color-mix(in srgb, var(--bg) 94%, transparent); padding-bottom: env(safe-area-inset-bottom)"
 	aria-label={t('nav.tabs')}
 >
-	<ul class="mx-auto grid max-w-lg grid-cols-4">
+	<ul class="mx-auto grid max-w-lg grid-cols-5">
 		{#each tabs as item (item.path)}
 			{@const Icon = icons[item.path as keyof typeof icons]}
-			{@const active = current === item.path}
+			{@const active = isActive(item.path, current)}
 			<li>
 				<a
 					href={localized(item.path)}

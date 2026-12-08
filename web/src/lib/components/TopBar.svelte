@@ -7,7 +7,7 @@
 	import PlayerAvatar from './site/PlayerAvatar.svelte';
 	import SeasonChip from './site/SeasonChip.svelte';
 	import LanguageSwitch from './LanguageSwitch.svelte';
-	import { NAV_ITEMS } from './nav.ts';
+	import { isActive, NAV_ITEMS } from './nav.ts';
 	import ThemeToggle from './ThemeToggle.svelte';
 
 	const { t, localized } = useI18n();
@@ -33,14 +33,14 @@
 			class="ml-2 hidden items-center gap-0.5 md:flex lg:ml-6 lg:gap-1"
 			aria-label={t('nav.main')}
 		>
-			{#each NAV_ITEMS as item (item.path)}
+			{#each NAV_ITEMS.filter((item) => item.bar) as item (item.path)}
+				{@const active = isActive(item.path, current)}
 				<a
 					href={localized(item.path)}
-					class="hover:text-text rounded-full px-2 py-2 text-sm font-medium whitespace-nowrap lg:px-3 transition-colors {current ===
-					item.path
+					class="hover:text-text rounded-full px-2 py-2 text-sm font-medium whitespace-nowrap lg:px-3 transition-colors {active
 						? 'text-text bg-surface-2'
 						: 'text-text-muted'}"
-					aria-current={current === item.path ? 'page' : undefined}
+					aria-current={active ? 'page' : undefined}
 				>
 					{t(item.label)}
 				</a>

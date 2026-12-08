@@ -17,6 +17,7 @@ import { canonicalJson } from '../standings/audit.ts';
 import { getCurrentRules } from '../participation/rules.ts';
 import { DAY_MS, closingCapAt, type SeasonState } from '../season/index.ts';
 import { audit } from '../standings/audit.ts';
+import { enqueueSeasonPurge } from '../standings/purge.ts';
 import { effectiveConfig, mergeConfig, SeasonConfigPatch } from './config.ts';
 
 const PERF = z.string().regex(/^[A-Za-z0-9]{1,32}$/);
@@ -172,6 +173,8 @@ export function createSeason(
 				config: config.stored
 			}
 		});
+		// a new season can become the one every page's season chip shows
+		enqueueSeasonPurge(tx, `cf_purge:season:${seasonId}:create`, now);
 		return { ok: true, seasonId };
 	});
 }
@@ -295,6 +298,7 @@ export function updateSeason(
 				target: seasonId,
 				payload: { seasonId, status: row.status, changes }
 			});
+			enqueueSeasonPurge(tx, `cf_purge:season:${seasonId}:update:${now}`, now);
 			return { ok: true, changed: true, changes };
 		}
 	);

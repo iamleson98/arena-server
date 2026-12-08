@@ -13,6 +13,7 @@ import {
 	safeErrorMessage
 } from '#lib/server/auth/index.js';
 import { applyCacheRules, applySecurityHeaders } from '#lib/server/http/headers.js';
+import { preloadAsset } from '#lib/server/http/preload.js';
 import { db } from '#lib/server/db/index.js';
 import { logger } from '#lib/server/http/logger.js';
 
@@ -89,7 +90,8 @@ export const handle: Handle = async ({ event, resolve }) => {
 				isLocale(event.params.lang) ? event.params.lang : DEFAULT_LOCALE
 			).hreflang;
 			response = await resolve(event, {
-				transformPageChunk: ({ html }) => html.replace('%lang%', lang)
+				transformPageChunk: ({ html }) => html.replace('%lang%', lang),
+				preload: preloadAsset
 			});
 		}
 	}
@@ -99,7 +101,8 @@ export const handle: Handle = async ({ event, resolve }) => {
 		pathname: event.url.pathname,
 		status: response.status,
 		hasSession: event.locals.hasSession,
-		headers: response.headers
+		headers: response.headers,
+		dataRequest: event.isDataRequest
 	});
 	applySecurityHeaders(response.headers);
 	response.headers.set('X-Request-Id', requestId);

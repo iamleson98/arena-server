@@ -8,6 +8,8 @@ import {
 	seasonStanding,
 	trophy
 } from '../../src/lib/server/db/schema.ts';
+import { nameKey } from '../../src/lib/server/auth/names.ts';
+import { playerTag } from '../../src/lib/server/http/cache-tags.ts';
 import { GENESIS_HASH, audit } from '../../src/lib/server/standings/audit.ts';
 import {
 	disqualify,
@@ -22,6 +24,7 @@ import {
 	addFinalSnapshot,
 	addResults,
 	addTournament,
+	nameOf,
 	seedRace,
 	seedSeason,
 	tempDb,
@@ -112,13 +115,20 @@ describe('finaliseSeason', () => {
 			.all();
 		expect(entry).toHaveLength(1);
 		expect(entry[0]).toMatchObject({ actor: 'owner', target: SEASON_ID });
-		expect(
-			t.db
-				.select()
-				.from(outbox)
-				.where(eq(outbox.dedupeKey, `cf_purge:season:${SEASON_ID}:final`))
-				.all()
-		).toHaveLength(1);
+		const purge = t.db
+			.select()
+			.from(outbox)
+			.where(eq(outbox.dedupeKey, `cf_purge:season:${SEASON_ID}:final`))
+			.all();
+		expect(purge).toHaveLength(1);
+		// the standings, the season chip and every podium player's profile
+		expect((purge[0].payload as { tags: string[] }).tags.toSorted()).toEqual(
+			[
+				'season',
+				'standings',
+				...trophies().map((tr) => playerTag(nameKey(nameOf(tr.userId))))
+			].toSorted()
+		);
 
 		const again = finaliseSeason(t.db, SEASON_ID, 'owner', undefined, NOW + 1);
 		expect(again).toEqual({ kind: 'already_final' });
@@ -250,6 +260,16 @@ describe('disqualify', () => {
 		expect(
 			t.db.select().from(seasonStanding).where(eq(seasonStanding.userId, 1)).all()
 		).toHaveLength(0);
+		const purge = t.db
+			.select()
+			.from(outbox)
+			.where(eq(outbox.dedupeKey, `cf_purge:dq:${SEASON_ID}:1:${NOW}`))
+			.get()!;
+		expect((purge.payload as { tags: string[] }).tags).toEqual([
+			'season',
+			'standings',
+			playerTag(nameKey(nameOf(1)))
+		]);
 		expect(disqualify(t.db, SEASON_ID, 1, 'engine', 'owner', NOW)).toEqual({
 			ok: true,
 			changed: false

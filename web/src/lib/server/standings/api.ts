@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
-import { asc, count, eq, inArray, max } from 'drizzle-orm';
+import { and, asc, count, desc, eq, inArray, max, ne } from 'drizzle-orm';
 import { z } from 'zod';
 import type { Db } from '../db/connection.ts';
+import { memo } from '../portal/memo.ts';
 import { season, seasonLive, seasonStanding, user } from '../db/schema.ts';
 import { pointsDenominator } from '../season/index.ts';
 import { getSyncHealth } from '../sync/health.ts';
@@ -47,17 +48,41 @@ const seasonView = (row: SeasonRow): SeasonView => ({
 	reviewEndsAt: row.reviewEndsAt
 });
 
-/** The season the site is about: the newest one not final yet, else the newest. */
+const prepareSeasonQueries = (db: Db) => ({
+	open: db
+		.select()
+		.from(season)
+		.where(ne(season.status, 'final'))
+		.orderBy(desc(season.startsAt), desc(season.id))
+		.limit(1)
+		.prepare(),
+	newest: db
+		.select()
+		.from(season)
+		.orderBy(desc(season.startsAt), desc(season.id))
+		.limit(1)
+		.prepare()
+});
+const seasonQueries = new WeakMap<Db, ReturnType<typeof prepareSeasonQueries>>();
+
+/**
+ * The season the site is about: the newest one not final yet, else the newest. Two prepared
+ * one-row reads per database (every public request asks), never a scan and sort of every season.
+ */
 export function currentSeason(db: Db): SeasonRow | undefined {
-	const all = db.select().from(season).orderBy(asc(season.startsAt)).all().reverse();
-	return all.find((s) => s.status !== 'final') ?? all[0];
+	let queries = seasonQueries.get(db);
+	if (!queries) {
+		queries = prepareSeasonQueries(db);
+		seasonQueries.set(db, queries);
+	}
+	return queries.open.get() ?? queries.newest.get();
 }
 
-const memo = new WeakMap<Db, { at: number; value: SyncSummary }>();
+const syncMemo = new WeakMap<Db, { at: number; value: SyncSummary }>();
 
 /** Sync lag for the public endpoints, memoised for 2 s so polling clients never multiply the queries. */
 export function syncSummary(db: Db, now: number): SyncSummary {
-	const cached = memo.get(db);
+	const cached = syncMemo.get(db);
 	if (cached && now >= cached.at && now - cached.at < SYNC_MEMO_MS) return cached.value;
 	const health = getSyncHealth({ db, now });
 	const jobs = health.jobs.filter((j) => FRESHNESS_JOBS.has(j.name) && j.enabled);
@@ -66,7 +91,7 @@ export function syncSummary(db: Db, now: number): SyncSummary {
 		state: health.sync.state,
 		stale: !health.available || jobs.some((j) => j.stale)
 	};
-	memo.set(db, { at: now, value });
+	syncMemo.set(db, { at: now, value });
 	return value;
 }
 
@@ -96,42 +121,33 @@ const nameMap = (db: Db, ids: readonly number[]) =>
 					.map((u) => [u.id, u.name] as const)
 	);
 
-/**
- * `GET /api/live/standings`: the official top rows plus the live projection (provisional, never
- * official), one small cacheable body for every viewer: no cookies, no personal data.
- * Numerators are exact over `pointsDen`; ages are relative to `serverNow`.
- */
-export function liveStandingsResponse(
+/** The cacheable part of a live standings answer: the data, its ETag and when its ages count from. */
+interface LiveBody {
+	etag: string;
+	/** `JSON.stringify(data)`: `serverNow` and the ages are appended per request. */
+	json: string;
+	at: { official: number | null; live: number | null; liveSource: number | null };
+}
+
+/** Short enough that a display name change shows within one edge `s-maxage`. */
+export const LIVE_MEMO_TTL_MS = 5000;
+
+function buildLiveBody(
 	db: Db,
-	url: URL,
-	ifNoneMatch: string | null,
-	now: number
-): Response {
-	const query = PageQuery.safeParse(Object.fromEntries(url.searchParams));
-	if (!query.success) {
-		return respond(
-			{ error: 'invalid_query', issues: query.error.issues.map((i) => i.message) },
-			400,
-			{
-				'cache-control': 'no-store'
-			}
-		);
-	}
-	const { limit, page } = query.data;
+	row: SeasonRow | undefined,
+	stats: { total: number; at: number | null } | undefined,
+	liveAt: number | null,
+	sync: SyncSummary,
+	limit: number,
+	page: number
+): LiveBody {
 	const offset = (page - 1) * limit;
-	const row = currentSeason(db);
-	const sync = syncSummary(db, now);
+	const syncView = { available: sync.available, state: sync.state, stale: sync.stale };
 	let data: Record<string, unknown>;
-	let age: Record<string, number | null>;
+	let at: LiveBody['at'];
 	if (!row) {
-		data = {
-			season: null,
-			pointsDen: null,
-			official: null,
-			live: null,
-			sync: { available: sync.available, state: sync.state, stale: sync.stale }
-		};
-		age = { official: null, live: null, liveSource: null };
+		data = { season: null, pointsDen: null, official: null, live: null, sync: syncView };
+		at = { official: null, live: null, liveSource: null };
 	} else {
 		const official = db
 			.select({
@@ -146,16 +162,16 @@ export function liveStandingsResponse(
 			.limit(limit)
 			.offset(offset)
 			.all();
-		const stats = db
-			.select({ total: count(), at: max(seasonStanding.computedAt) })
-			.from(seasonStanding)
-			.where(eq(seasonStanding.seasonId, row.id))
-			.get();
-		const liveRow =
-			row.status === 'live' || row.status === 'closing'
-				? db.select().from(seasonLive).where(eq(seasonLive.seasonId, row.id)).get()
-				: undefined;
-		const live = liveRow?.payload as LivePayload | undefined;
+		const live =
+			liveAt === null
+				? undefined
+				: (db
+						.select({ payload: seasonLive.payload })
+						.from(seasonLive)
+						.where(
+							and(eq(seasonLive.seasonId, row.id), eq(seasonLive.computedAt, liveAt))
+						)
+						.get()?.payload as LivePayload | undefined);
 		const liveRows = live ? live.rows.slice(offset, offset + limit) : [];
 		const names = nameMap(db, [
 			...official.map((r) => r.userId),
@@ -191,19 +207,80 @@ export function liveStandingsResponse(
 						rows: liveRows.map(({ userId, ...r }) => ({ ...r, ...who(userId) }))
 					}
 				: null,
-			sync: { available: sync.available, state: sync.state, stale: sync.stale }
+			sync: syncView
 		};
-		age = {
-			official: ageOf(stats?.at ?? null, now),
-			live: ageOf(live?.computedAt ?? null, now),
-			liveSource: ageOf(live?.sourceAt ?? null, now)
+		at = {
+			official: stats?.at ?? null,
+			live: live?.computedAt ?? null,
+			liveSource: live?.sourceAt ?? null
 		};
 	}
+	const json = JSON.stringify(data);
 	// The ETag covers the data only: `serverNow` and the ages change every second.
-	const etag = `"${createHash('sha256').update(JSON.stringify(data)).digest('hex').slice(0, 32)}"`;
-	const headers = { 'cache-control': LIVE_CACHE_CONTROL, etag };
-	if (matches(ifNoneMatch, etag)) return new Response(null, { status: 304, headers });
-	return respond({ ...data, serverNow: now, age }, 200, headers);
+	const etag = `"${createHash('sha256').update(json).digest('hex').slice(0, 32)}"`;
+	return { etag, json, at };
+}
+
+/**
+ * `GET /api/live/standings`: the official top rows plus the live projection (provisional, never
+ * official), one small cacheable body for every viewer: no cookies, no personal data.
+ * Numerators are exact over `pointsDen`; ages are relative to `serverNow`. The body is memoised by
+ * what it is built from (page, season row, standings and projection `computed_at`, sync state), so
+ * a poll that changed nothing reads three small rows and answers 304 without building anything.
+ */
+export function liveStandingsResponse(
+	db: Db,
+	url: URL,
+	ifNoneMatch: string | null,
+	now: number
+): Response {
+	const query = PageQuery.safeParse(Object.fromEntries(url.searchParams));
+	if (!query.success) {
+		return respond(
+			{ error: 'invalid_query', issues: query.error.issues.map((i) => i.message) },
+			400,
+			{
+				'cache-control': 'no-store'
+			}
+		);
+	}
+	const { limit, page } = query.data;
+	const row = currentSeason(db);
+	const sync = syncSummary(db, now);
+	const stats = row
+		? db
+				.select({ total: count(), at: max(seasonStanding.computedAt) })
+				.from(seasonStanding)
+				.where(eq(seasonStanding.seasonId, row.id))
+				.get()
+		: undefined;
+	const liveAt =
+		row && (row.status === 'live' || row.status === 'closing')
+			? (db
+					.select({ at: seasonLive.computedAt })
+					.from(seasonLive)
+					.where(eq(seasonLive.seasonId, row.id))
+					.get()?.at ?? null)
+			: null;
+	const key = JSON.stringify([limit, page, row ?? null, stats ?? null, liveAt, sync]);
+	const body = memo(
+		db,
+		'live-standings',
+		key,
+		() => buildLiveBody(db, row, stats, liveAt, sync, limit, page),
+		{ now, ttlMs: LIVE_MEMO_TTL_MS }
+	);
+	const headers = { ...JSON_HEADERS, 'cache-control': LIVE_CACHE_CONTROL, etag: body.etag };
+	if (matches(ifNoneMatch, body.etag)) return new Response(null, { status: 304, headers });
+	const age = {
+		official: ageOf(body.at.official, now),
+		live: ageOf(body.at.live, now),
+		liveSource: ageOf(body.at.liveSource, now)
+	};
+	return new Response(
+		`${body.json.slice(0, -1)},"serverNow":${now},"age":${JSON.stringify(age)}}`,
+		{ status: 200, headers }
+	);
 }
 
 /** `GET /api/season/status`: the lifecycle state the countdown polls; never cached. */

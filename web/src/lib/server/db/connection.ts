@@ -10,6 +10,12 @@ import * as schema from './schema.ts';
 export type Db = BetterSQLite3Database<typeof schema> & { $client: Database.Database };
 
 const BUSY_TIMEOUT_MS = 5000;
+/** Page cache per connection: 32 MB (negative = KiB). */
+const CACHE_SIZE_KIB = 32_000;
+/** Reads through a 128 MB memory map instead of read() calls. */
+const MMAP_BYTES = 134_217_728;
+/** The WAL file is truncated back to 64 MB after a checkpoint. */
+const JOURNAL_LIMIT_BYTES = 67_108_864;
 export const DEFAULT_DATABASE_PATH = './data/arena.db';
 
 /** Opens a database file (or ':memory:') with the production pragmas. */
@@ -20,5 +26,9 @@ export function openDatabase(file: string): Db {
 	sqlite.pragma('synchronous = NORMAL');
 	sqlite.pragma('foreign_keys = ON');
 	sqlite.pragma(`busy_timeout = ${BUSY_TIMEOUT_MS}`);
+	sqlite.pragma(`cache_size = -${CACHE_SIZE_KIB}`);
+	sqlite.pragma('temp_store = MEMORY');
+	sqlite.pragma(`mmap_size = ${MMAP_BYTES}`);
+	sqlite.pragma(`journal_size_limit = ${JOURNAL_LIMIT_BYTES}`);
 	return drizzle({ client: sqlite, schema, casing: 'snake_case' });
 }

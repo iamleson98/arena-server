@@ -12,6 +12,7 @@ import {
 	tournamentResult,
 	user
 } from '../../src/lib/server/db/schema.ts';
+import { nameKey } from '../../src/lib/schemas/profile.ts';
 
 export const DAY = 86_400_000;
 export const T0 = Date.UTC(2026, 0, 5);
@@ -54,7 +55,7 @@ export function insertUser(db: Conn, id: number, name: string = nameOf(id)): voi
 		.values({
 			id,
 			displayName: name,
-			nameKey: name.toLowerCase(),
+			nameKey: nameKey(name),
 			birthDate: '2000-01-01',
 			rulesAcceptedAt: T0,
 			createdAt: T0

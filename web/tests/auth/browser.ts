@@ -1,5 +1,6 @@
 import { isActionFailure, isHttpError, isRedirect, type RequestEvent } from '@sveltejs/kit';
 import { handle } from '../../src/hooks.server.ts';
+import { actions as guardianActions } from '../../src/routes/[[lang=lang]]/guardian/+page.server.ts';
 import { actions as meActions } from '../../src/routes/[[lang=lang]]/me/+page.server.ts';
 import { actions as resetActions } from '../../src/routes/[[lang=lang]]/reset/+page.server.ts';
 import { actions as signinActions } from '../../src/routes/[[lang=lang]]/signin/+page.server.ts';
@@ -31,6 +32,7 @@ const PAGES: Record<string, { id: string; actions: Actions }> = {
 	'/signup': { id: '/[[lang=lang]]/signup', actions: signupActions },
 	'/signup/google': { id: '/[[lang=lang]]/signup/google', actions: googleSignupActions },
 	'/verify': { id: '/[[lang=lang]]/verify', actions: verifyActions },
+	'/guardian': { id: '/[[lang=lang]]/guardian', actions: guardianActions },
 	'/reset': { id: '/[[lang=lang]]/reset', actions: resetActions },
 	'/me': { id: '/[[lang=lang]]/me', actions: meActions }
 };

@@ -228,6 +228,22 @@ describe('player socket', () => {
 		expect(factory.sockets).toHaveLength(0);
 	});
 
+	it('stops at a refused ticket and keeps the reason', async () => {
+		const factory = socketFactory();
+		const socket = new ArenaSocket({
+			url: 'wss://arena.test/ws',
+			mode: 'player',
+			getTicket: async () => {
+				throw new TicketError('refused', 'email_unverified');
+			},
+			createSocket: factory.create
+		});
+		socket.start();
+		await flush(60_000);
+		expect(socket.status).toEqual({ kind: 'refused', refusal: 'email_unverified' });
+		expect(factory.sockets).toHaveLength(0);
+	});
+
 	it('retries an unavailable ticket endpoint with backoff', async () => {
 		const factory = socketFactory();
 		const getTicket = vi

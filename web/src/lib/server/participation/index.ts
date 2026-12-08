@@ -40,11 +40,13 @@ export {
 } from './join.ts';
 export {
 	PublishRulesInput,
+	acceptPlatformRules,
 	acceptRules,
 	getCurrentRules,
 	needsReacceptance,
 	publishRulesVersion,
 	versionNumber,
+	type AcceptPlatformRulesResult,
 	type AcceptRulesResult,
 	type PublishRulesResult,
 	type RulesRow

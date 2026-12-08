@@ -3,23 +3,34 @@ export { accessEmailPolicy, accessGate, resetAccessGate } from './access/gate.ts
 export { adminGate } from './admin-gate.ts';
 export { attachSession } from './attach.ts';
 export {
+	REAUTH_WINDOW_MS,
 	accountView,
 	changePasswordSafely,
 	completeGoogleSignup,
 	completePasswordReset,
 	completeSignup,
 	confirmEmailChange,
+	confirmGuardianConsent,
+	deviceAccountOf,
 	googleSignIn,
 	googleSignupPending,
+	guardianEmailOf,
 	linkGoogle,
 	normaliseEmail,
+	passwordAccountOf,
+	reauthenticate,
+	recentlyReauthenticated,
 	requestEmailChange,
 	requestPasswordReset,
 	requestSignup,
+	resendGuardianConsent,
 	signIn,
 	signOutEverywhere,
+	unlinkGoogle,
 	type AccountView,
+	type Guardian,
 	type MailContext,
+	type Profile,
 	type ProfileProblem
 } from './accounts.ts';
 export {
@@ -37,6 +48,13 @@ export {
 export { cookieOptions, readCookie } from './cookies.ts';
 export { checkRequestOrigin, verifySameOrigin } from './csrf.ts';
 export { clientKey, truncateUserAgent } from './ip.ts';
+export {
+	KNOWN_DEVICE_MAX_AGE_SECONDS,
+	issueKnownDevice,
+	knownDeviceKey,
+	knownDeviceOf,
+	type DeviceAccount
+} from './known-device.ts';
 export { nameError, nameKey, normaliseName, NAME_MAX_CHARS, type NameError } from './names.ts';
 export {
 	AUTH_FAILURES,
@@ -51,8 +69,11 @@ export {
 	GLOBAL,
 	addressKey,
 	authLimits,
+	forgetSigninFailures,
+	reentryKey,
 	serviceBusy,
 	signinBackoff,
+	signinPair,
 	takeAll,
 	tooManyRequests,
 	unknownClient

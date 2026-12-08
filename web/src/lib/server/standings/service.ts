@@ -18,7 +18,7 @@ import type { Conn } from '../sync/state.ts';
 import { userActor } from '../db/ids.ts';
 import { audit } from './audit.ts';
 import { countOpenAppeals, lifecycleFacts, loadSeason } from './loader.ts';
-import { enqueueSeasonPurge } from './purge.ts';
+import { enqueuePlayerPurge } from './purge.ts';
 import { recomputeSeason, seasonPodium } from './recompute.ts';
 import { storeStandings } from './writer.ts';
 
@@ -176,7 +176,12 @@ export function finaliseSeason(
 				standingsRows: standings.rows.length
 			}
 		});
-		enqueueSeasonPurge(tx, `cf_purge:season:${seasonId}:final`, now);
+		enqueuePlayerPurge(
+			tx,
+			awards.map((a) => a.userId),
+			`cf_purge:season:${seasonId}:final`,
+			now
+		);
 		return { kind: 'ok', trophies: awards };
 	});
 }
@@ -225,7 +230,7 @@ export function disqualify(
 		});
 		const recomputed = recomputeSeason(tx, seasonId, now, actor);
 		if (!recomputed.ok) throw new Error(`recompute failed: ${recomputed.error}`);
-		enqueueSeasonPurge(tx, `cf_purge:dq:${seasonId}:${userId}:${now}`, now);
+		enqueuePlayerPurge(tx, [userId], `cf_purge:dq:${seasonId}:${userId}:${now}`, now);
 		return { ok: true, changed: true };
 	});
 }
@@ -266,7 +271,7 @@ export function revokeTrophy(
 			target: userActor(userId),
 			payload: { seasonId, rank: held.rank, shared: held.shared, reason }
 		});
-		enqueueSeasonPurge(tx, `cf_purge:revoke:${seasonId}:${userId}:${now}`, now);
+		enqueuePlayerPurge(tx, [userId], `cf_purge:revoke:${seasonId}:${userId}:${now}`, now);
 		return { ok: true, rank: held.rank, shared: held.shared };
 	});
 }
@@ -328,7 +333,7 @@ export function reinstateParticipant(
 		});
 		const recomputed = recomputeSeason(tx, seasonId, now, actor);
 		if (!recomputed.ok) throw new Error(`recompute failed: ${recomputed.error}`);
-		enqueueSeasonPurge(tx, `cf_purge:reinstate:${seasonId}:${userId}:${now}`, now);
+		enqueuePlayerPurge(tx, [userId], `cf_purge:reinstate:${seasonId}:${userId}:${now}`, now);
 		return { ok: true, changed: true, previousStatus: participant.status };
 	});
 }
@@ -610,7 +615,12 @@ export function awardTrophy(
 				reason: input.reason
 			}
 		});
-		enqueueSeasonPurge(tx, `cf_purge:award:${input.seasonId}:${input.userId}:${now}`, now);
+		enqueuePlayerPurge(
+			tx,
+			[input.userId],
+			`cf_purge:award:${input.seasonId}:${input.userId}:${now}`,
+			now
+		);
 		return { ok: true, rank: input.rank, shared: input.shared };
 	});
 }

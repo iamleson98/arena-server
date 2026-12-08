@@ -1313,6 +1313,44 @@ mod tests {
         assert_eq!(id.rating_hint, 1733);
     }
 
+    /// A ticket the portal's TypeScript signer made (`web/src/lib/server/ticket`), checked in with
+    /// its public test key; the portal's own test re-signs the same claims to the same token.
+    #[test]
+    fn a_ticket_signed_by_the_portal_verifies() {
+        #[derive(Deserialize)]
+        struct Fixture {
+            kid: String,
+            public_key: String,
+            iat_ms: u64,
+            name: String,
+            dh: String,
+            ticket: String,
+        }
+        let f: Fixture =
+            serde_json::from_str(include_str!("../tests/fixtures/portal-ticket.json")).unwrap();
+        let auth = || {
+            let mut ring = Keyring::new();
+            ring.insert(&f.kid, &hex_decode(&f.public_key).unwrap())
+                .unwrap();
+            let resume = ResumeKeys::new(vec![7; 32], None).unwrap();
+            Auth::new(ring, resume, f.iat_ms - 60_000, &cfg())
+        };
+        let verifier = auth();
+        let id = verifier.verify_ticket(&f.ticket, f.iat_ms + 1_000).unwrap();
+        assert_eq!(id.user, 9_007_199_254_740_991);
+        assert_eq!(&*id.name, f.name);
+        assert_eq!(id.rating_hint, 1500);
+        assert_eq!(id.device.as_ref().map(Device::as_str), Some(f.dh.as_str()));
+        assert_eq!(
+            verifier.verify_ticket(&f.ticket, f.iat_ms + 2_000),
+            Err(Reject::Replay)
+        );
+        assert_eq!(
+            auth().verify_ticket(&f.ticket, f.iat_ms + 35_001),
+            Err(Reject::Expired)
+        );
+    }
+
     #[test]
     fn rating_hint_is_clamped_and_defaults() {
         let r = rig();

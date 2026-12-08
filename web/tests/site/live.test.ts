@@ -96,10 +96,19 @@ describe('live standings body', () => {
 
 describe('poll back-off', () => {
 	it('polls at the base interval and doubles with each failure up to the cap', () => {
-		expect(pollDelay(0)).toBe(POLL_BASE_MS);
-		expect(pollDelay(1)).toBe(POLL_BASE_MS * 2);
-		expect(pollDelay(2)).toBe(POLL_BASE_MS * 4);
-		expect(pollDelay(50)).toBe(POLL_MAX_MS);
+		const middle = () => 0.5;
+		expect(pollDelay(0, middle)).toBe(POLL_BASE_MS);
+		expect(pollDelay(1, middle)).toBe(POLL_BASE_MS * 2);
+		expect(pollDelay(2, middle)).toBe(POLL_BASE_MS * 4);
+		expect(pollDelay(50, middle)).toBe(POLL_MAX_MS);
+		// spread by ±20 %
+		expect(pollDelay(0, () => 0)).toBe(Math.round(POLL_BASE_MS * 0.8));
+		expect(pollDelay(0, () => 1)).toBe(Math.round(POLL_BASE_MS * 1.2));
+		for (let i = 0; i < 50; i++) {
+			const delay = pollDelay(0);
+			expect(delay).toBeGreaterThanOrEqual(POLL_BASE_MS * 0.8);
+			expect(delay).toBeLessThanOrEqual(POLL_BASE_MS * 1.2);
+		}
 		expect(POLL_BASE_MS).toBeGreaterThanOrEqual(10_000);
 		expect(POLL_BASE_MS).toBeLessThanOrEqual(15_000);
 	});

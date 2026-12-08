@@ -2,11 +2,16 @@
  * Which requests resolve a session. Public poll endpoints (`/api/live/standings`,
  * `/api/season/status`, `/api/time`), health checks, sponsor redirects and sponsor media
  * (`/media/*`) never do: they must stay cacheable and must never touch a session. `/api/me`,
- * `/api/me/participation`, `/api/me/account`, the pages (including the join, appeal and account
- * form actions), `/auth/*` and `/admin/**` do. A new session-aware endpoint under
- * `/api/` has to be added to `SESSION_API_PATHS`.
+ * `/api/me/participation`, `/api/me/account`, `/api/play/ticket`, the pages (including the join,
+ * appeal and account form actions), `/auth/*` and `/admin/**` do. A new session-aware endpoint
+ * under `/api/` has to be added to `SESSION_API_PATHS`.
  */
-const SESSION_API_PATHS = new Set(['/api/me', '/api/me/participation', '/api/me/account']);
+const SESSION_API_PATHS = new Set([
+	'/api/me',
+	'/api/me/participation',
+	'/api/me/account',
+	'/api/play/ticket'
+]);
 
 const ADMIN_PATH = /^(\/(en|vi))?\/admin(\/|$)/i;
 

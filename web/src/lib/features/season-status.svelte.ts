@@ -1,4 +1,4 @@
-import { getContext, setContext } from 'svelte';
+import { getContext, onMount, setContext } from 'svelte';
 import { invalidateAll } from '$app/navigation';
 import { serverNowAt, type Anchor } from './time.js';
 
@@ -9,6 +9,17 @@ import { serverNowAt, type Anchor } from './time.js';
 
 export const STATUS_POLL_MS = 30_000;
 export const ZERO_POLL_MS = 5_000;
+/** Every open tab reloads its data when the season changes: spread them over 3 s. */
+export const INVALIDATE_JITTER_MS = 3_000;
+
+/**
+ * `invalidateAll` after a random 0-3 s pause, so a season transition seen by thousands of tabs in
+ * the same poll window does not reach the origin as one burst.
+ */
+export async function invalidateAllSpread(random: () => number = Math.random): Promise<void> {
+	await new Promise((resolve) => setTimeout(resolve, random() * INVALIDATE_JITTER_MS));
+	await invalidateAll();
+}
 
 export interface StatusBody {
 	serverNow: number;
@@ -70,7 +81,7 @@ export class SeasonStatus {
 			const next = body.season?.status ?? null;
 			if (this.status !== null && next !== this.status) {
 				this.status = next;
-				await invalidateAll();
+				await invalidateAllSpread();
 			} else {
 				this.status = next;
 			}
@@ -119,3 +130,26 @@ export const setSeasonStatus = (store: SeasonStatus): SeasonStatus => {
 /** The shell's store; null outside the shell (tests, isolated components). */
 export const useSeasonStatus = (): SeasonStatus | null =>
 	getContext<SeasonStatus | undefined>(KEY) ?? null;
+
+/**
+ * The age of data computed at `at()` (UTC ms), ticking on the server clock. Undefined until the
+ * component is mounted in the shell: the HTML is cached at the edge, so an age computed from its
+ * `serverNow` would be wrong by the time anyone reads it. Call it during component init.
+ */
+export function useDataAge(at: () => number | null): { readonly ms: number | null | undefined } {
+	const status = useSeasonStatus();
+	let mounted = $state(false);
+	onMount(() => {
+		mounted = true;
+	});
+	const ms = $derived.by(() => {
+		if (!mounted || !status) return undefined;
+		const from = at();
+		return from === null ? null : Math.max(0, status.now() - from);
+	});
+	return {
+		get ms() {
+			return ms;
+		}
+	};
+}

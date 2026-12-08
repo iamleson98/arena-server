@@ -65,8 +65,35 @@ export const playVi = {
 	'play.resume.action': 'Quay lại ván cờ',
 	'play.signin.title': 'Đăng nhập để chơi',
 	'play.signin.body': 'Bạn cần đăng nhập để ghép cặp, thách đấu hoặc nhận lời thách đấu.',
-	'play.refused':
-		'Tài khoản của bạn chưa thể chơi: hãy chấp nhận luật thi, hoặc tài khoản đang bị tạm khóa.',
+	'play.refused': 'Tài khoản của bạn chưa thể chơi lúc này. Hãy xem trang tài khoản của bạn.',
+	'play.refused.account_disabled': 'Tài khoản này đang bị khóa nên không thể chơi.',
+	'play.refused.email_unverified':
+		'Hãy xác minh địa chỉ email (mở liên kết trong thư chúng tôi đã gửi) trước khi chơi.',
+	'play.refused.guardian_pending':
+		'Cha mẹ hoặc người giám hộ của bạn chưa xác nhận. Bạn có thể gửi lại thư xác nhận từ trang tài khoản.',
+	'play.refused.rules_not_accepted':
+		'Hãy đọc và chấp nhận luật chơi hiện hành (phiên bản mới nhất) trước khi chơi.',
+	'play.refused.rulesLink': 'Đọc và chấp nhận luật chơi',
+	'play.refused.accountLink': 'Mở trang tài khoản',
+	'play.rules.title': 'Chấp nhận luật chơi',
+	'play.rules.description': 'Đọc và chấp nhận luật chơi hiện hành để tiếp tục chơi cờ.',
+	'play.rules.intro':
+		'Luật chơi đã được cập nhật. Hãy đọc phiên bản hiện hành và chấp nhận để chơi tiếp.',
+	'play.rules.version': 'Phiên bản {version}, hiệu lực từ {date}.',
+	'play.rules.region': 'Nội dung luật chơi',
+	'play.rules.accept': 'Tôi đã đọc và đồng ý với luật chơi {version}',
+	'play.rules.acceptRequired': 'Cần đồng ý luật chơi để tiếp tục.',
+	'play.rules.submit': 'Chấp nhận và chơi tiếp',
+	'play.rules.done': 'Bạn đã chấp nhận luật chơi {version}.',
+	'play.rules.back': 'Quay lại chơi cờ',
+	'play.rules.empty': 'Hiện chưa có luật chơi nào được công bố: bạn có thể chơi ngay.',
+	'play.rules.err.not_current':
+		'Luật chơi vừa có phiên bản mới. Hãy tải lại trang để đọc phiên bản đó.',
+	'play.rules.err.unauthenticated': 'Hãy đăng nhập để chấp nhận luật chơi.',
+	'play.rules.err.rate_limited': 'Bạn thao tác quá nhanh. Hãy thử lại sau ít giây.',
+	'play.rules.err.invalid_input': 'Cần đồng ý luật chơi để tiếp tục.',
+	'play.refused.name_invalid':
+		'Tên hiển thị của bạn không còn hợp lệ trên máy chủ ván cờ: hãy liên hệ ban tổ chức.',
 	'play.conn.connecting': 'Đang kết nối máy chủ ván cờ…',
 	'play.conn.waiting': 'Mất kết nối. Thử lại sau {s} giây.',
 	'play.conn.retryNow': 'Thử lại ngay',

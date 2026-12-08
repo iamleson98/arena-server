@@ -5,13 +5,48 @@ import { pointsDenominator } from '../season/index.ts';
 import { seasonConfig, type SeasonRow } from '../standings/loader.ts';
 import type { LivePayload } from '../standings/writer.ts';
 import { displayNames, refOf } from './common.ts';
+import { memo } from './memo.ts';
 import type { ChampionSeason, PodiumPreview, RankedPlayer } from './types.ts';
 
-/** The live projection payload, only while it can be current (live or closing season). */
+/**
+ * The live projection payload, only while it can be current (live or closing season). The parsed
+ * payload is memoised by `(season, computed_at)`: a request reads one integer, a new projection
+ * (new `computed_at`) is parsed once.
+ */
 export function liveOf(db: Db, row: SeasonRow): LivePayload | undefined {
 	if (row.status !== 'live' && row.status !== 'closing') return undefined;
-	const stored = db.select().from(seasonLive).where(eq(seasonLive.seasonId, row.id)).get();
-	return stored?.payload as LivePayload | undefined;
+	const stored = db
+		.select({ at: seasonLive.computedAt })
+		.from(seasonLive)
+		.where(eq(seasonLive.seasonId, row.id))
+		.get();
+	if (!stored) return undefined;
+	return memo(
+		db,
+		'live',
+		`${row.id}:${stored.at}`,
+		() =>
+			db
+				.select({ payload: seasonLive.payload })
+				.from(seasonLive)
+				// the version keyed on: a projection written in between is read by the next request
+				.where(and(eq(seasonLive.seasonId, row.id), eq(seasonLive.computedAt, stored.at)))
+				.get()?.payload as LivePayload | undefined
+	);
+}
+
+/**
+ * What a memoised season read depends on: the season row (status, standings revision, bumped by
+ * every write of the official rows) and the live projection's `computed_at`. One indexed lookup.
+ */
+export function seasonVersion(db: Db, row: SeasonRow | undefined): string {
+	if (!row) return 'none';
+	const live = db
+		.select({ at: seasonLive.computedAt })
+		.from(seasonLive)
+		.where(eq(seasonLive.seasonId, row.id))
+		.get();
+	return `${row.id}:${row.status}:${row.standingsRev}:${live?.at ?? ''}`;
 }
 
 export const pointsDenOf = (row: SeasonRow, live: LivePayload | undefined): number =>

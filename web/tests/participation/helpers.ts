@@ -8,6 +8,7 @@ import {
 	tournament,
 	user
 } from '../../src/lib/server/db/schema.ts';
+import { nameKey } from '../../src/lib/schemas/profile.ts';
 
 export const DAY = 86_400_000;
 export const HOUR = 3_600_000;
@@ -36,7 +37,7 @@ export function addUser(db: Db, id: number, over: Partial<UserSeed> = {}): void 
 		.values({
 			id,
 			displayName: seed.name,
-			nameKey: seed.name.toLowerCase(),
+			nameKey: nameKey(seed.name),
 			birthDate: '2000-01-01',
 			rulesVersion: seed.rulesVersion,
 			rulesAcceptedAt: NOW - 200 * DAY,

@@ -13,7 +13,7 @@ import {
 	type Hello,
 	type ServerFrame
 } from './protocol.ts';
-import { TicketError, type TicketSource } from './ticket.ts';
+import { TicketError, type TicketRefusal, type TicketSource } from './ticket.ts';
 
 /** The part of the DOM `WebSocket` the client uses; tests pass a fake. */
 export type WebSocketLike = {
@@ -39,8 +39,8 @@ export type SocketStatus =
 	| { kind: 'waiting'; delayMs: number }
 	/** The portal has no signed-in user: no player socket until `restart()`. */
 	| { kind: 'signed-out' }
-	/** The portal refused a ticket (403). */
-	| { kind: 'refused' }
+	/** The portal refused a ticket (403), for `refusal` when it said why. */
+	| { kind: 'refused'; refusal: TicketRefusal | null }
 	/** 4409: another socket of the user took over; only `restart()` (a user action) reconnects. */
 	| { kind: 'displaced' }
 	/** 4403: the user is on the server's deny list; never reconnects. */
@@ -272,9 +272,11 @@ export class ArenaSocket {
 					ticket = await getTicket();
 				} catch (error) {
 					if (generation !== this.#generation) return;
-					const failure = error instanceof TicketError ? error.failure : 'unavailable';
-					if (failure === 'signed-out') this.#setStatus({ kind: 'signed-out' });
-					else if (failure === 'refused') this.#setStatus({ kind: 'refused' });
+					const failed =
+						error instanceof TicketError ? error : new TicketError('unavailable');
+					if (failed.failure === 'signed-out') this.#setStatus({ kind: 'signed-out' });
+					else if (failed.failure === 'refused')
+						this.#setStatus({ kind: 'refused', refusal: failed.refusal });
 					else this.#schedule(this.#nextBackoff());
 					return;
 				}

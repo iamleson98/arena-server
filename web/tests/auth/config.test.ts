@@ -31,7 +31,8 @@ describe('deployment', () => {
 			cookieNames: {
 				session: '__Host-session',
 				oauth: '__Host-oauth',
-				signup: '__Host-signup'
+				signup: '__Host-signup',
+				knownDevice: '__Host-known-device'
 			}
 		});
 		expect(cookieOptions(config, 600)).toEqual({
@@ -64,7 +65,8 @@ describe('deployment', () => {
 		expect(config.cookieNames).toEqual({
 			session: 'dev-session',
 			oauth: 'dev-oauth',
-			signup: 'dev-signup'
+			signup: 'dev-signup',
+			knownDevice: 'dev-known-device'
 		});
 		expect(cookieOptions(config)).toMatchObject({
 			secure: false,

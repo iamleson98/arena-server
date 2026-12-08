@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { AuthConfigError } from '../../src/lib/server/auth/config.ts';
 import { assertStartup } from '../../src/lib/server/auth/startup.ts';
+import { writeTicketKeys } from '../ticket/fixture.ts';
+
+const TICKET = writeTicketKeys();
+const OPEN_TICKET = writeTicketKeys(0o640);
 
 const GOOD = {
 	NODE_ENV: 'production',
@@ -13,7 +17,8 @@ const GOOD = {
 	MAIL_FROM: 'Chess Arena <no-reply@chess.example.org>',
 	ADMIN_SECRET_KEY: Buffer.alloc(32, 7).toString('base64'),
 	ACCESS_TEAM_DOMAIN: 'team.cloudflareaccess.com',
-	ACCESS_AUD: 'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90'
+	ACCESS_AUD: 'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90',
+	...TICKET.env
 };
 
 describe('assertStartup', () => {
@@ -65,6 +70,18 @@ describe('assertStartup', () => {
 			'a bad pending sign-in limit',
 			{ AUTH_MAX_PENDING_STATES: '0' },
 			'AUTH_MAX_PENDING_STATES'
+		],
+		['no ticket key id', { ARENA_TICKET_KID: undefined }, 'ARENA_TICKET_KID'],
+		['no ticket key file', { ARENA_TICKET_KEY_FILE: undefined }, 'ARENA_TICKET_KEY_FILE'],
+		[
+			'a ticket key open to the group',
+			{ ARENA_TICKET_KEY_FILE: OPEN_TICKET.env.ARENA_TICKET_KEY_FILE },
+			'ARENA_TICKET_KEY_FILE'
+		],
+		[
+			'a device key open to the group',
+			{ DEVICE_HASH_KEY_FILE: OPEN_TICKET.env.DEVICE_HASH_KEY_FILE },
+			'DEVICE_HASH_KEY_FILE'
 		],
 		[
 			'the insecure dev cookies',

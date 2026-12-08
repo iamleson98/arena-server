@@ -1,6 +1,6 @@
 import { db as openDb, closeDb } from '../db/index.ts';
 import { logger } from '../http/logger.ts';
-import { CF_PURGE_KIND, cfPurgeHandler } from '../standings/purge.ts';
+import { CF_PURGE_KIND, cfPurgeHandler, countPurgeEverything } from '../standings/purge.ts';
 import { readSyncConfig } from './config.ts';
 import { REGISTERED_JOBS } from './jobs.ts';
 import { LockHeldError, SyncLock } from './lock.ts';
@@ -25,7 +25,12 @@ export function createSyncRuntime(
 	const lock = SyncLock.acquire(config.lockPath);
 	try {
 		const outbox = new OutboxRunner(database);
-		outbox.register(CF_PURGE_KIND, cfPurgeHandler());
+		outbox.register(
+			CF_PURGE_KIND,
+			cfPurgeHandler(process.env, fetch, {
+				onPurgeEverything: () => countPurgeEverything(database, Date.now())
+			})
+		);
 		const scheduler = new Scheduler({
 			db: database,
 			jobs: REGISTERED_JOBS,

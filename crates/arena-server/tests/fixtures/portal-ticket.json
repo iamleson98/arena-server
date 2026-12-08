@@ -1,0 +1,14 @@
+{
+	"note": "A ticket the portal signer (web/src/lib/server/ticket) made with a PUBLIC TEST KEY: arena verifies it in auth.rs tests, the portal re-signs it in web/tests/ticket/arena-fixture.test.ts. Never use this key anywhere else.",
+	"kid": "portal-fixture",
+	"secret_key": "4ebf6dcad9c8116f773297c05fcfd61ffcd1cdc311118f491e3b47c0419ea333a8c97dab0773dda62c38fffdab74733d7f30cb9f766f6a04c8faab9d761bb75c",
+	"public_key": "a8c97dab0773dda62c38fffdab74733d7f30cb9f766f6a04c8faab9d761bb75c",
+	"device_key": "fixture-device-hash-key-0123456789abcdef",
+	"device_id": "AAECAwQFBgcICQoLDA0ODw",
+	"iat_ms": 1796781600123,
+	"sub": "9007199254740991",
+	"name": "Nguyễn Văn A",
+	"dh": "r9rEMEOTnoSVL3LK1-6x_EMaTc7C9pf5",
+	"jti": "0123456789abcdef0123456789abcdef",
+	"ticket": "v4.public.eyJzdWIiOiI5MDA3MTk5MjU0NzQwOTkxIiwibmFtZSI6Ik5ndXnhu4VuIFbEg24gQSIsImlhdCI6IjIwMjYtMTItMDlUMDI6MDA6MDAuMTIzWiIsImV4cCI6IjIwMjYtMTItMDlUMDI6MDA6MzAuMTIzWiIsImp0aSI6IjAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmIiwiYXVkIjoiYXJlbmEtd3MiLCJkaCI6InI5ckVNRU9Ubm9TVkwzTEsxLTZ4X0VNYVRjN0M5cGY1In1U7pNs0gK68amrZ-kVM1ri23le9YhlDmBwR9fbwwlH7eBFyfopwwBFB30qG2j0TrmBCR93hw0hw-QhKr3MqF0E.eyJraWQiOiJwb3J0YWwtZml4dHVyZSJ9"
+}

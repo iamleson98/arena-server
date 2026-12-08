@@ -196,6 +196,23 @@ describe('logs never carry secrets', () => {
 			expect(output).not.toContain(secret);
 		}
 	});
+
+	it('removes the same fields at the top level of a log object', () => {
+		logger.warn(
+			{
+				token: 'TOP-T0K3N',
+				ticket: 'v4.public.TOP-TICKET',
+				dh: 'TOP-DH',
+				deviceId: 'TOP-DEVICE',
+				dev_id: 'TOP-DEV-ID',
+				kept: 'visible'
+			},
+			'top level'
+		);
+		const line = captured.lines.at(-1) ?? '';
+		expect(line).toContain('visible');
+		expect(line).not.toMatch(/TOP-/);
+	});
 });
 
 describe('scrubSecrets', () => {

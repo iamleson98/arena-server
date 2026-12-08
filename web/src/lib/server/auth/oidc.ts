@@ -45,6 +45,8 @@ export const AUTH_FAILURES = [
 	'account_refused',
 	'identity_in_use',
 	'already_linked',
+	'email_in_use',
+	'reauth_required',
 	'not_configured'
 ] as const;
 export type AuthFailure = (typeof AUTH_FAILURES)[number];

@@ -18,7 +18,18 @@ export default defineConfig({
 		locale: 'vi-VN',
 		timezoneId: 'Asia/Ho_Chi_Minh'
 	},
-	projects: [{ name: 'chromium', use: { ...devices['Desktop Chrome'] } }],
+	// PLAYWRIGHT_CHANNEL=chrome runs the installed Chrome instead of Playwright's own build
+	projects: [
+		{
+			name: 'chromium',
+			use: {
+				...devices['Desktop Chrome'],
+				...(process.env.PLAYWRIGHT_CHANNEL
+					? { channel: process.env.PLAYWRIGHT_CHANNEL }
+					: {})
+			}
+		}
+	],
 	webServer: {
 		// The demo database (scripts/seed-demo.ts) is seeded fresh on every start: a live season,
 		// sponsors and sessions with known dev tokens (data/demo-cookies.json).

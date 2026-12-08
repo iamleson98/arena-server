@@ -9,6 +9,7 @@
 	import Seo from '#lib/components/site/Seo.svelte';
 	import { formatDate, formatPoints } from '#lib/features/format.js';
 	import { breadcrumbs } from '#lib/features/seo.js';
+	import { useDataAge } from '#lib/features/season-status.svelte.js';
 	import { useI18n } from '#lib/i18n/index.js';
 
 	let { data } = $props();
@@ -27,9 +28,7 @@
 				? reasons[reason as keyof typeof reasons]
 				: 'site.reason.other'
 		);
-	const ageMs = $derived(
-		season?.computedAt == null ? null : Math.max(0, player.serverNow - season.computedAt)
-	);
+	const age = useDataAge(() => season?.computedAt ?? null);
 	const path = $derived(`/players/${encodeURIComponent(player.name)}`);
 	const jsonLd = $derived([
 		breadcrumbs(page.url.origin, data.lang, [
@@ -76,7 +75,7 @@
 							<span class="text-text-muted text-sm">{t('site.pts')}</span>
 						</span>
 					</div>
-					<div class="mt-2"><DataAge {ageMs} /></div>
+					<div class="mt-2"><DataAge ageMs={age.ms} /></div>
 				</Card>
 			{/if}
 		</div>
@@ -91,10 +90,7 @@
 					{:else}
 						<ol class="divide-border divide-y" data-testid="timeline">
 							{#each season.results as r (r.tournamentId)}
-								<li
-									class="flex min-h-[3.75rem] items-center gap-3 py-2.5"
-									class:opacity-70={!r.counted}
-								>
+								<li class="flex min-h-[3.75rem] items-center gap-3 py-2.5">
 									<span
 										class="text-text-muted w-11 flex-none text-center text-[13px] font-bold"
 									>
@@ -116,7 +112,9 @@
 										</small>
 									</span>
 									<span class="flex flex-col items-end gap-1">
-										<b class="text-[17px] tabular-nums"
+										<b
+											class="text-[17px] tabular-nums"
+											class:text-text-muted={!r.counted}
 											>{formatPoints(r.points, locale)}</b
 										>
 										{#if r.counted}

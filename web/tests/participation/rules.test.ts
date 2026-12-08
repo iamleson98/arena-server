@@ -1,10 +1,12 @@
 import { eq } from 'drizzle-orm';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { Db } from '../../src/lib/server/db/connection.ts';
-import { rulesVersion, seasonParticipant } from '../../src/lib/server/db/schema.ts';
+import { auditLog, rulesVersion, seasonParticipant, user } from '../../src/lib/server/db/schema.ts';
 import {
+	acceptPlatformRules,
 	acceptRules,
 	getCurrentRules,
+	joinSeason,
 	needsReacceptance,
 	publishRulesVersion
 } from '../../src/lib/server/participation/index.ts';
@@ -28,6 +30,15 @@ beforeEach(() => {
 	addSeason(db);
 });
 afterEach(() => db.$client.close());
+
+const accountRules = (id: number) =>
+	db
+		.select({ rulesVersion: user.rulesVersion, rulesAcceptedAt: user.rulesAcceptedAt })
+		.from(user)
+		.where(eq(user.id, id))
+		.get();
+
+const lastAuditPayload = (): unknown => db.select().from(auditLog).all().at(-1)?.payload;
 
 const publish = (over: Record<string, unknown> = {}) =>
 	publishRulesVersion(
@@ -114,6 +125,77 @@ describe('current rules and re-acceptance', () => {
 		expect(row).toMatchObject({ rulesVersionAccepted: 'v2', rulesAcceptedAt: NOW });
 		expect(needsReacceptance(db, row!, NOW)).toBe(false);
 		expect(auditActions(db)).toEqual(['rules.accept']);
+	});
+
+	it('acceptRules records the version on the account as well, in the same transaction', () => {
+		addRules(db, 'v1', { effectiveAt: NOW - 10 * DAY });
+		addRules(db, 'v2', { effectiveAt: NOW - DAY, material: true });
+		addUser(db, ALICE, { rulesVersion: 'v1' });
+		addParticipant(db, ALICE);
+		expect(acceptRules(db, { seasonId: SEASON_ID, userId: ALICE, version: 'v2' }, NOW)).toEqual(
+			{
+				ok: true,
+				changed: true
+			}
+		);
+		expect(accountRules(ALICE)).toEqual({ rulesVersion: 'v2', rulesAcceptedAt: NOW });
+		expect(lastAuditPayload()).toEqual({
+			seasonId: SEASON_ID,
+			version: 'v2',
+			previous: null,
+			accountPrevious: 'v1'
+		});
+	});
+
+	it('acceptRules still brings a stale account up to date when the participant is current', () => {
+		addUser(db, ALICE, { rulesVersion: null });
+		addRules(db, 'v1');
+		db.insert(seasonParticipant)
+			.values({
+				seasonId: SEASON_ID,
+				userId: ALICE,
+				joinedAt: NOW - DAY,
+				status: 'active',
+				rulesVersionAccepted: 'v1',
+				rulesAcceptedAt: NOW - DAY
+			})
+			.run();
+		const accept = () =>
+			acceptRules(db, { seasonId: SEASON_ID, userId: ALICE, version: 'v1' }, NOW);
+		expect(accept()).toEqual({ ok: true, changed: true });
+		expect(accountRules(ALICE)?.rulesVersion).toBe('v1');
+		expect(accept()).toEqual({ ok: true, changed: false });
+		expect(auditActions(db)).toEqual(['rules.accept']);
+	});
+
+	it('acceptPlatformRules: the current version only, once, audited, outside any season', () => {
+		addRules(db, 'v1', { effectiveAt: NOW - 10 * DAY });
+		addRules(db, 'v2', { effectiveAt: NOW - DAY, material: true });
+		addUser(db, ALICE, { rulesVersion: 'v1' });
+		expect(acceptPlatformRules(db, ALICE, 'v1', NOW)).toEqual({
+			ok: false,
+			error: 'not_current'
+		});
+		expect(acceptPlatformRules(db, 99, 'v2', NOW)).toEqual({
+			ok: false,
+			error: 'unknown_user'
+		});
+		expect(auditActions(db)).toEqual([]);
+		expect(acceptPlatformRules(db, ALICE, 'v2', NOW)).toEqual({ ok: true, changed: true });
+		expect(acceptPlatformRules(db, ALICE, 'v2', NOW + 1)).toEqual({ ok: true, changed: false });
+		expect(accountRules(ALICE)).toEqual({ rulesVersion: 'v2', rulesAcceptedAt: NOW });
+		expect(auditActions(db)).toEqual(['rules.accept']);
+		expect(lastAuditPayload()).toEqual({ seasonId: null, version: 'v2', previous: 'v1' });
+		expect(needsReacceptance(db, { rulesVersionAccepted: 'v2' }, NOW)).toBe(false);
+	});
+
+	it('joining a season with the rules accepted records them on the account', () => {
+		addUser(db, ALICE, { rulesVersion: null });
+		addRules(db, 'v1');
+		expect(
+			joinSeason(db, { seasonId: SEASON_ID, userId: ALICE, acceptedRulesVersion: 'v1' }, NOW)
+		).toMatchObject({ ok: true });
+		expect(accountRules(ALICE)).toEqual({ rulesVersion: 'v1', rulesAcceptedAt: NOW });
 	});
 
 	it('only a pending or active participant can accept', () => {

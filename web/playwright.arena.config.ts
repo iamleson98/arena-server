@@ -3,11 +3,15 @@ import path from 'node:path';
 import { defineConfig, devices } from '@playwright/test';
 
 // Play end to end against the REAL arena-server binary (scripts/arena-dev.ts, fresh database)
-// and the portal's dev server (the dev-only ticket route signs tickets; it is compiled out of
-// production builds). Without the binary the tests skip and say how to build it.
+// and the portal's dev server (it proxies `/__arena` to arena's TLS port; `POST /api/play/ticket`
+// signs tickets with the key arena-dev.ts registers in arena's keyring). The specs sign players in
+// with sessions they write to the portal database. Without the binary the tests skip and say how
+// to build it.
 const PORT = 4183;
 const ARENA_PORT = 4190;
 const ARENA_DIR = 'data/arena-e2e';
+/** The portal database of the arena e2e: the specs add their own verified players to it. */
+export const ARENA_E2E_DB = './data/e2e-arena.db';
 export const ARENA_BINARY = path.resolve(
 	process.env.ARENA_SERVER_DIR ?? path.join(import.meta.dirname, '..'),
 	'target/release/arena'
@@ -52,12 +56,13 @@ export default defineConfig({
 					env: {
 						HOST: '127.0.0.1',
 						ORIGIN: `http://127.0.0.1:${PORT}`,
-						DATABASE_PATH: './data/e2e-arena.db',
+						DATABASE_PATH: ARENA_E2E_DB,
 						AUTH_INSECURE_DEV_COOKIES: 'true',
 						PUBLIC_ARENA_URL: '/__arena',
 						ARENA_DEV_PROXY: `https://127.0.0.1:${ARENA_PORT}`,
-						ARENA_DEV_TICKETS: 'true',
-						ARENA_DEV_KEY_FILE: `${ARENA_DIR}/ticket-ed25519.pem`
+						ARENA_TICKET_KID: 'portal-dev',
+						ARENA_TICKET_KEY_FILE: `${ARENA_DIR}/ticket-ed25519.pem`,
+						DEVICE_HASH_KEY_FILE: `${ARENA_DIR}/device-hash.key`
 					},
 					url: `http://127.0.0.1:${PORT}/healthz`,
 					reuseExistingServer: !process.env.CI,

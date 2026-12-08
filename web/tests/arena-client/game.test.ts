@@ -1,5 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { formatClock, remainingMs, ServerClock } from '../../src/lib/arena-client/clock.ts';
+import {
+	formatClock,
+	msUntilNextDigit,
+	remainingMs,
+	ServerClock
+} from '../../src/lib/arena-client/clock.ts';
 import {
 	GameStore,
 	initialGameState,
@@ -206,6 +211,18 @@ describe('clock math', () => {
 		expect(formatClock(3_909_000)).toBe('1:05:09');
 		expect(formatClock(9_450)).toBe('0:09.4');
 		expect(formatClock(-5)).toBe('0:00.0');
+	});
+
+	it('sleeps until the displayed digits change: next second above 10 s, next tenth below', () => {
+		for (const ms of [299_000, 298_999, 12_345, 10_500, 10_000, 9_999, 9_450, 101]) {
+			const wait = msUntilNextDigit(ms);
+			expect(formatClock(ms - wait)).not.toBe(formatClock(ms));
+			expect(formatClock(ms - wait + 1)).toBe(formatClock(ms));
+		}
+		expect(msUntilNextDigit(299_000)).toBe(1);
+		expect(msUntilNextDigit(299_999)).toBe(1000);
+		expect(msUntilNextDigit(9_450)).toBe(51);
+		expect(msUntilNextDigit(0)).toBe(1000);
 	});
 });
 

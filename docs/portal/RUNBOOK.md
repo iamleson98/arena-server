@@ -98,12 +98,25 @@ Do these in the dashboard (or with your own tooling); tick each one and write th
 
 **Cache rules** (Caching > Cache Rules; later rules override earlier ones, so keep this order)
 
-1. [ ] Whole hostname: _Eligible for cache_, Edge TTL "Use cache-control header if present, bypass cache if not". (The app marks anonymous public HTML `public, s-maxage=30, stale-while-revalidate=120` and everything else `no-store`.)
+1. [ ] Whole hostname: _Eligible for cache_, Edge TTL "Use cache-control header if present, bypass cache if not". (The app marks anonymous public HTML and its `__data.json` (client-side navigation) `public, s-maxage=30, stale-while-revalidate=120` and everything else `no-store`.)
+   - **Cache key** on the same rule: Query string > _Include specified query string parameters_: `page`, `tab`, `q`, `v`, `limit`, `x-sveltekit-invalidated`, `x-sveltekit-trailing-slash`. Every other parameter (`utm_*`, `fbclid`, `gclid`, a cache-buster) then maps to the same cached copy instead of a new origin miss. Test: `/?utm_source=x` right after `/` must show `cf-cache-status: HIT`.
+   - **Fallback** if the plan does not offer a custom cache key: Rules > Transform Rules > _Rewrite URL_, when `http.request.uri.query matches "(^|&)(utm_[a-z_]+|fbclid|gclid)="`, rewrite the query (dynamic) to `regex_replace(http.request.uri.query, "(^|&)(utm_[a-z_]+|fbclid|gclid)=[^&]*", "")`. The rewrite happens before the cache lookup, so the tracking parameters never reach the cache key or the origin (the app ignores them anyway). A leftover leading `&` is harmless. Check that `regex_replace` is available on the plan before relying on it.
 2. [ ] `/_app/immutable/*` and `/media/sponsors/*`: Eligible, Edge TTL 1 year, Browser TTL 1 year (content-hashed names).
 3. [ ] `starts_with(path, "/api/")` and not (`path eq "/api/live/standings"` or `path eq "/api/sponsors"`): **Bypass cache**. The two exceptions stay cacheable by their own `s-maxage` (5 s and 60 s).
 4. [ ] `starts_with(path, "/r/")`: Bypass cache (sponsor click counter).
 5. [ ] Also bypass `/admin*`, `/auth/*`, `/healthz` (they are `no-store` anyway; this is belt and braces).
-6. [ ] **Last rule**: `http.cookie contains "__Host-session"`: Bypass cache. No response built for a signed-in request may be stored at the edge. Test: a request with that cookie must show `cf-cache-status: BYPASS` (or `DYNAMIC`).
+6. [ ] **Last rule**, Bypass cache when the request carries a session and asks for a page or its data:
+
+   ```
+   http.cookie contains "__Host-session"
+   and not starts_with(http.request.uri.path, "/_app/immutable/")
+   and not starts_with(http.request.uri.path, "/media/")
+   and not http.request.uri.path in {"/api/live/standings" "/api/sponsors"}
+   ```
+
+   No HTML or `__data.json` built for a signed-in request may be stored at the edge. The excluded paths are identical for everyone and the origin never reads the session for them, so a signed-in visitor keeps hitting the cached copy (the live standings poll is most of the traffic). Test: a page request with that cookie must show `cf-cache-status: BYPASS` (or `DYNAMIC`); `/api/live/standings` with the cookie must show `HIT` after an anonymous request warmed it.
+
+**Cache tags and purge.** Every cacheable public response carries a `Cache-Tag` header (Cloudflare strips it before the visitor sees it): `season` on every page (the season chip), `standings` on home, standings, player and tournament pages and the live endpoint, `player:<name_key>` on a profile, `tournament:<id>` on a tournament page, `sponsors` on home, `/sponsors` and `/api/sponsors`. Changes purge by tag through the outbox (`server/standings/purge.ts`): a season transition, a season created or edited: `season,standings`; disqualify, reinstate, exit, approval, trophy award or revoke, finalise: `season,standings,player:<each player concerned>`; a sponsor change: `sponsors`. If the zone refuses a purge by tag (4xx), the handler purges everything instead and counts it in `sync_state` key `cf_purge_everything`; a non-zero count means tag purge is not available on the plan and every change empties the whole cache. Check after the staging dry run: `sqlite3 /var/lib/chess-arena/arena.db "select value from sync_state where key='cf_purge_everything'"`.
 
 - "Page Rules" are not used.
 
@@ -114,7 +127,7 @@ Do these in the dashboard (or with your own tooling); tick each one and write th
 - [ ] Bot Fight Mode on is fine; do not challenge `/api/*` or `/healthz` (the countdown and the live board poll them).
 - [ ] No Turnstile in v1 (`docs/portal/DECISIONS.md` D-34): the brakes are the rate rule above, the eligibility and accepted-rules checks and the per-user rate limit on join. Confirm the join limit in the staging dry run.
 
-**Purge token** (for the cache purge after a season transition and `release.sh --purge-edge`)
+**Purge token** (for the purge by tag after a change, see above, and `release.sh --purge-edge`)
 
 - [ ] API Tokens > Create custom token: permission **Zone > Cache Purge > Purge** only, resource = this zone only, no IP-less wildcard, an expiry date you will remember. Put it in `CLOUDFLARE_API_TOKEN` (server env) and the zone id in `CLOUDFLARE_ZONE_ID`. Unset, the app logs one warning and pages age out within 30 seconds anyway.
 

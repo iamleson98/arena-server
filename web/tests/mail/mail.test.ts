@@ -27,7 +27,9 @@ const KINDS: MailKind[] = [
 	'change_email',
 	'email_change_requested',
 	'email_changed',
-	'google_linked'
+	'google_linked',
+	'google_unlinked',
+	'guardian_consent'
 ];
 
 let dir = '';
@@ -46,7 +48,12 @@ describe('templates', () => {
 			locale,
 			origin: ORIGIN,
 			token: TOKEN,
-			email: 'new@example.org'
+			email: 'new@example.org',
+			name: 'Quân',
+			methods: [
+				{ provider: 'password', email: 'quan@example.org' },
+				{ provider: 'google', email: null }
+			]
 		});
 		expect(mail.to).toBe('quan@example.org');
 		expect(mail.subject.length).toBeGreaterThan(5);
@@ -56,6 +63,25 @@ describe('templates', () => {
 		const page = LINK_PAGES[kind as keyof typeof LINK_PAGES];
 		if (page) expect(mail.text).toContain(`${ORIGIN}${prefix}${page}#${TOKEN}`);
 		else expect(mail.text).not.toContain(TOKEN);
+	});
+
+	it('lists the sign-in methods in a password notice, in the language of the page', () => {
+		const methods = [
+			{ provider: 'password', email: 'quan@example.org' },
+			{ provider: 'google', email: 'quan@gmail.com' }
+		] as const;
+		const vi = renderMail('password_changed', {
+			to: 'a@b.co',
+			locale: 'vi',
+			origin: ORIGIN,
+			methods
+		});
+		expect(vi.text).toContain(
+			'- Email và mật khẩu (quan@example.org)\n- Google (quan@gmail.com)'
+		);
+		expect(vi.text).toContain(`${ORIGIN}/me`);
+		const bare = renderMail('password_changed', { to: 'a@b.co', locale: 'en', origin: ORIGIN });
+		expect(bare.text).not.toContain('signs in with');
 	});
 
 	it('differs between the two languages and refuses a link mail without its token', () => {

@@ -4,6 +4,7 @@ import { openDatabase, type Db } from '../../src/lib/server/db/connection.ts';
 import { readCookie } from '../../src/lib/server/auth/cookies.ts';
 import { migrateDb } from '../../src/lib/server/db/migrate.ts';
 import { user } from '../../src/lib/server/db/schema.ts';
+import { nameKey } from '../../src/lib/schemas/profile.ts';
 
 export const ORIGIN = 'https://chess.example.org';
 export const CLIENT_IP = '203.0.113.77';
@@ -47,7 +48,7 @@ export function seedUser(
 		.values({
 			id,
 			displayName,
-			nameKey: displayName.toLowerCase(),
+			nameKey: nameKey(displayName),
 			birthDate: '2000-01-01',
 			rulesAcceptedAt: 1,
 			createdAt: 1,

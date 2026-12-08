@@ -2,7 +2,13 @@ export { audit, GENESIS_HASH, type AuditEntry } from './audit.ts';
 export { applyDueTransitions, seasonClockJob } from './clock.ts';
 export { liveProjectionJob, standingsRecomputeJob, STANDINGS_JOBS } from './jobs.ts';
 export { loadSeason, seasonConfig, type LoadedSeason } from './loader.ts';
-export { CF_PURGE_KIND, cfPurgeHandler, enqueueSeasonPurge, SEASON_PURGE_PATHS } from './purge.ts';
+export {
+	CF_PURGE_KIND,
+	cfPurgeHandler,
+	enqueuePlayerPurge,
+	enqueueSeasonPurge,
+	SEASON_PURGE_TAGS
+} from './purge.ts';
 export { recomputeSeason, refreshLive, seasonPodium, type RecomputeResult } from './recompute.ts';
 export {
 	PODIUM_WATCH_DAYS,

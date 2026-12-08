@@ -44,7 +44,10 @@ test('the live standings poll shows a changed score without a reload', async ({ 
 			rows: { userId: string; pointsIfEndedNowNum: number; rank: number }[];
 		};
 		payload.rows[0]!.pointsIfEndedNowNum += 700;
-		db.prepare('UPDATE season_live SET payload = ?').run(JSON.stringify(payload));
+		// A real refresh always moves `computed_at`; the read model is memoised by it.
+		db.prepare('UPDATE season_live SET payload = ?, computed_at = computed_at + 1').run(
+			JSON.stringify(payload)
+		);
 		return payload.rows[0]!.userId;
 	});
 	await expect
@@ -138,18 +141,16 @@ test('tournament tabs list running, upcoming and finished events', async ({ page
 	await expect(page.getByTestId('tournament-card').first()).toBeVisible();
 });
 
-test('the tournament page links to the real Lichess tournament and shows points earned', async ({
-	page
-}) => {
+test('the tournament page links to the tournament and shows points earned', async ({ page }) => {
 	await gotoHydrated(page, '/tournaments/hv000001');
-	await expect(page.getByRole('link', { name: /Xem trên Lichess/ })).toHaveAttribute(
+	await expect(page.getByRole('link', { name: /Xem giải đấu/ })).toHaveAttribute(
 		'href',
 		'https://lichess.org/tournament/hv000001'
 	);
 	await expect(page.getByTestId('results-table').locator('caption')).toHaveCount(1);
 	await expect(page.getByTestId('conditions')).toContainText('14 ngày');
 	await gotoHydrated(page, '/tournaments/hv000009');
-	await expect(page.getByRole('link', { name: /Chơi trên Lichess/ })).toBeVisible();
+	await expect(page.getByRole('link', { name: /Chơi ngay/ })).toBeVisible();
 });
 
 test('the language switch keeps the page and the English copy is complete', async ({ page }) => {

@@ -6,7 +6,7 @@ import {
 	hueOf,
 	initials
 } from '../../src/lib/features/format.ts';
-import { participationOf } from '../../src/lib/features/me.ts';
+import { meFromResponse, participationOf } from '../../src/lib/features/me.ts';
 import { alternates, canonicalUrl, jsonLdText, breadcrumbs } from '../../src/lib/features/seo.ts';
 import { publicPaths, robotsTxt, sitemapXml } from '../../src/lib/server/site/sitemap.ts';
 import { tempDb } from '../standings/world.ts';
@@ -102,5 +102,22 @@ describe('own standing', () => {
 		expect(standingOf({ player: { season: null } })).toBeNull();
 		expect(standingOf({ player: null })).toBeNull();
 		expect(standingOf(null)).toBeNull();
+	});
+});
+
+describe('meFromResponse', () => {
+	const user = { displayName: 'An', emailVerified: true };
+
+	it('reads the user from a 200 and treats anything else as signed out', () => {
+		expect(meFromResponse(200, { user })).toEqual(user);
+		expect(meFromResponse(200, { user: null })).toBeNull();
+		expect(meFromResponse(200, { user: { displayName: 1 } })).toBeNull();
+		expect(meFromResponse(401, null)).toBeNull();
+		expect(meFromResponse(503, null)).toBeNull();
+		expect(meFromResponse(null, null)).toBeNull();
+	});
+
+	it('keeps the previous user on a 429 instead of signing them out', () => {
+		expect(meFromResponse(429, null)).toBe('keep');
 	});
 });

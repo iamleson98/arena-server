@@ -9,6 +9,23 @@ export interface MeUser {
 
 export type Participation = 'unknown' | 'none' | 'pending' | 'active';
 
+const isUser = (value: unknown): value is MeUser =>
+	typeof value === 'object' &&
+	value !== null &&
+	typeof (value as MeUser).displayName === 'string' &&
+	typeof (value as MeUser).emailVerified === 'boolean';
+
+/**
+ * What one `/api/me` answer says about the signed-in player: `'keep'` on a 429 (a busy limiter is
+ * not a sign-out: the previous user stays), else the user, or null for signed out or any failure.
+ */
+export function meFromResponse(status: number | null, body: unknown): MeUser | null | 'keep' {
+	if (status === 429) return 'keep';
+	if (status === null || status < 200 || status >= 300) return null;
+	const user = (body as { user?: unknown } | null)?.user;
+	return isUser(user) ? user : null;
+}
+
 /** Reads the participation status out of whatever shape `/api/me/participation` answers. */
 export function participationOf(body: unknown): Participation {
 	if (typeof body !== 'object' || body === null) return 'none';

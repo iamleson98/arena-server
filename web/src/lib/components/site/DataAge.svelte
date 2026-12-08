@@ -1,15 +1,19 @@
 <script lang="ts">
 	import { coarseAge } from '#lib/features/time.js';
 	import { useI18n } from '#lib/i18n/index.js';
+	import { SuiSkeleton } from '#lib/sui/skeleton/index.js';
 
+	// `ageMs` undefined: not known yet (server render and the first frame, before the page has the
+	// server clock); a cached page must never show the age it had when it was rendered.
 	let {
 		ageMs,
 		stale = false,
 		live = false
-	}: { ageMs: number | null; stale?: boolean; live?: boolean } = $props();
+	}: { ageMs: number | null | undefined; stale?: boolean; live?: boolean } = $props();
 	const { t } = useI18n();
 
 	const text = $derived.by(() => {
+		if (ageMs === undefined) return null;
 		if (ageMs === null) return t('site.age.none');
 		const { unit, count } = coarseAge(ageMs);
 		return t(`site.age.${unit}`, { n: count });
@@ -25,5 +29,9 @@
 			style="color: var(--warn-t); border-color: var(--warn)">{t('site.stale')}</span
 		>
 	{/if}
-	<span>{text}</span>
+	{#if text === null}
+		<SuiSkeleton class="h-4 w-28 rounded" />
+	{:else}
+		<span>{text}</span>
+	{/if}
 </p>

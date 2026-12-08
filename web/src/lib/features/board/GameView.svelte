@@ -59,7 +59,8 @@
 	let socket = $state<ArenaSocket | null>(null);
 	let status = $state<SocketStatus>({ kind: 'idle' });
 	// svelte-ignore state_referenced_locally
-	let game = $state<GameState>(initialGameState(id));
+	// replaced whole by the store on every change, never mutated: no deep proxy needed
+	let game = $state.raw<GameState>(initialGameState(id));
 	let store: GameStore | null = null;
 	/** The ply shown; null follows the game. */
 	let viewPly = $state<number | null>(null);

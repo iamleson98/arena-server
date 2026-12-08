@@ -5,6 +5,7 @@ import {
 	LINK_TOKEN,
 	changeEmailSchema,
 	changePasswordSchema,
+	currentPasswordSchema,
 	emailOnlySchema,
 	googleSignupSchema,
 	newPasswordSchema,
@@ -13,6 +14,8 @@ import {
 } from '#lib/schemas/auth.js';
 import {
 	GLOBAL,
+	KNOWN_DEVICE_MAX_AGE_SECONDS,
+	REAUTH_WINDOW_MS,
 	addressKey,
 	adminIds,
 	authLimits,
@@ -22,20 +25,34 @@ import {
 	completePasswordReset,
 	completeSignup,
 	confirmEmailChange,
+	confirmGuardianConsent,
 	cookieOptions,
 	deployment,
+	deviceAccountOf,
+	forgetSigninFailures,
+	guardianEmailOf,
+	issueKnownDevice,
+	knownDeviceKey,
+	knownDeviceOf,
 	normaliseEmail,
+	passwordAccountOf,
+	reauthenticate,
+	reentryKey,
 	requestEmailChange,
 	requestPasswordReset,
 	requestSignup,
+	resendGuardianConsent,
 	revokeSession,
 	safeReturnTo,
 	signIn,
 	signinBackoff,
+	signinPair,
 	takeAll,
 	truncateUserAgent,
+	unlinkGoogle,
 	type Deployment,
-	type MailContext
+	type MailContext,
+	type Profile
 } from '#lib/server/auth/index.js';
 import type { RateLimiter } from '#lib/server/auth/rate-limit.js';
 import { logConfigFailure } from '#lib/server/auth/route.js';
@@ -64,6 +81,8 @@ type Setup = {
 	now: number;
 	/** The caller's rate-limit key (an HMAC of its address, never the address). */
 	client: string;
+	/** The MAC key of known-device cookies. */
+	deviceKey: Buffer;
 };
 
 const localeOf = (event: Pick<Event, 'params'>): Locale =>
@@ -82,7 +101,9 @@ const REFUSALS: Record<AuthErrorCode, { field: string; key: TranslationKey; stat
 	name_taken: { field: 'displayName', key: 'auth.err.name_taken', status: 409 },
 	birth_date_invalid: { field: 'birthDate', key: 'auth.v.birthDate', status: 400 },
 	too_young: { field: 'birthDate', key: 'auth.v.tooYoung', status: 400 },
-	guardian_required: { field: 'guardianConsent', key: 'auth.v.guardian', status: 400 },
+	guardian_required: { field: 'guardianName', key: 'auth.v.guardianName', status: 400 },
+	guardian_self: { field: 'guardianEmail', key: 'auth.err.guardian_self', status: 400 },
+	guardian_own_address: { field: '', key: 'auth.err.guardian_own_address', status: 409 },
 	rules_required: { field: 'acceptRules', key: 'auth.v.rules', status: 400 },
 	too_short: { field: 'password', key: 'auth.v.passwordShort', status: 400 },
 	too_long: { field: 'password', key: 'auth.v.passwordLong', status: 400 },
@@ -92,6 +113,8 @@ const REFUSALS: Record<AuthErrorCode, { field: string; key: TranslationKey; stat
 	no_password: { field: '', key: 'auth.err.no_password', status: 409 },
 	same_email: { field: 'newEmail', key: 'auth.err.same_email', status: 400 },
 	email_taken: { field: '', key: 'auth.err.email_taken', status: 409 },
+	last_method: { field: '', key: 'auth.err.last_method', status: 409 },
+	not_linked: { field: '', key: 'auth.err.not_linked', status: 409 },
 	session_gone: { field: '', key: 'auth.err.session_gone', status: 401 }
 };
 
@@ -123,17 +146,19 @@ function setup(event: Event): Setup | Failure {
 	let config: Deployment;
 	let admins: ReadonlySet<number>;
 	let mail: MailContext;
+	let deviceKey: Buffer;
 	try {
 		config = deployment();
 		admins = adminIds();
 		mail = { mailer: mailer(), origin: config.origin, locale };
+		deviceKey = knownDeviceKey();
 	} catch (cause) {
 		logConfigFailure(event.locals.requestId, cause);
 		return refuse(locale, 'unavailable');
 	}
 	const client = clientKey(event, config.secureCookies);
 	if (client === null) return refuse(locale, 'unavailable');
-	return { config, admins, mail, locale, now: Date.now(), client };
+	return { config, admins, mail, locale, now: Date.now(), client, deviceKey };
 }
 
 const isFailure = (value: Setup | Failure): value is Failure => !('config' in value);
@@ -155,11 +180,16 @@ function takeToken(form: FormData): string | null {
 
 const PASSWORDS = { passwordFields: ['password', 'confirm', 'currentPassword'] };
 
-/** Opens the new session in this browser: the session it had (if any) is revoked first. */
+/**
+ * Opens the new session in this browser: the session it had (if any) is revoked first, and the
+ * browser becomes a known device of the account (a fresh cookie on every sign-in) when the
+ * account has a password.
+ */
 function startSession(
 	event: Event,
 	setup: Setup,
-	session: { token: string; maxAgeSeconds: number }
+	session: { token: string; maxAgeSeconds: number },
+	userId: number
 ): void {
 	if (event.locals.session) revokeSession(db(), event.locals.session.id);
 	event.cookies.set(
@@ -167,16 +197,54 @@ function startSession(
 		session.token,
 		cookieOptions(setup.config, session.maxAgeSeconds)
 	);
+	rememberDevice(event, setup, userId);
 }
+
+/** Makes this browser a known device of the account under its current password, if it has one. */
+function rememberDevice(event: Event, setup: Setup, userId: number): void {
+	const account = deviceAccountOf(db(), userId);
+	if (account === null) return;
+	event.cookies.set(
+		setup.config.cookieNames.knownDevice,
+		issueKnownDevice(setup.deviceKey, account),
+		cookieOptions(setup.config, KNOWN_DEVICE_MAX_AGE_SECONDS)
+	);
+}
+
+/** What the sign-up forms capture besides the sign-in, as the account service takes it. */
+const profileOf = (data: {
+	displayName: string;
+	birthDate: string;
+	guardianName: string;
+	guardianEmail: string;
+	acceptRules: boolean;
+}): Profile => ({
+	displayName: data.displayName,
+	birthDate: data.birthDate,
+	guardian:
+		data.guardianName === '' && data.guardianEmail === ''
+			? null
+			: { name: data.guardianName, email: data.guardianEmail },
+	rulesAccepted: data.acceptRules
+});
 
 const userAgent = (event: Event): string | null =>
 	truncateUserAgent(event.request.headers.get('user-agent'));
+
+/** The per-address mail limit, taken for a guardian's address when a sign-up mails it. */
+const guardianMailAllowed =
+	(s: Setup) =>
+	(email: string): boolean =>
+		authLimits.mailAddress.take(addressKey(email), s.now).ok;
 
 // ---- sign-in ----------------------------------------------------------------------------------
 
 /**
  * Email + password. A wrong password and an unknown address are the same answer; every
- * address, known or not, counts failures towards the same lockout backoff.
+ * address, known or not, counts failures towards the same lockout backoff. Failures count per
+ * (address, client): a browser holding a known-device cookie of that account is its own client
+ * with limiters of its own, so failures from anywhere else never lock it out; every other caller
+ * is its network address and also shares the loose per-address ceiling.
  */
 export async function signin(event: Event) {
 	const s = setup(event);
@@ -187,13 +255,28 @@ export async function signin(event: Event) {
 	if (!parsed.ok) return invalid(parsed.errors);
 	const email = normaliseEmail(parsed.data.email);
 	const address = addressKey(email);
-	const limited = limit(s, [
-		[authLimits.signinIp, s.client],
-		[authLimits.signinAddress, address],
-		[authLimits.signinGlobal, GLOBAL]
-	]);
+	const cookie = event.cookies.get(s.config.cookieNames.knownDevice);
+	const device = cookie
+		? knownDeviceOf(s.deviceKey, cookie, passwordAccountOf(db(), email))
+		: null;
+	const pair = signinPair(address, device === null ? `ip:${s.client}` : `device:${device}`);
+	const limited = limit(
+		s,
+		device === null
+			? [
+					[authLimits.signinIp, s.client],
+					[authLimits.signinGlobal, GLOBAL],
+					[authLimits.signinClient, pair],
+					[authLimits.signinAddress, address]
+				]
+			: [
+					[authLimits.signinDeviceIp, s.client],
+					[authLimits.signinDeviceGlobal, GLOBAL],
+					[authLimits.signinDevice, pair]
+				]
+	);
 	if (limited) return limited;
-	const locked = signinBackoff.check(address, s.now);
+	const locked = signinBackoff.check(pair, s.now);
 	if (!locked.ok) {
 		return refuse(s.locale, 'locked', { retryAfterSeconds: locked.retryAfterSeconds });
 	}
@@ -205,13 +288,13 @@ export async function signin(event: Event) {
 	});
 	if (!result.ok) {
 		if (result.reason === 'invalid') {
-			signinBackoff.fail(address, s.now);
+			signinBackoff.fail(pair, s.now);
 			return refuse(s.locale, 'invalid_credentials');
 		}
 		return refuse(s.locale, 'disabled');
 	}
-	signinBackoff.succeed(address);
-	startSession(event, s, result.session);
+	signinBackoff.succeed(pair);
+	startSession(event, s, result.session, result.userId);
 	redirect(303, safeReturnTo(returnTo));
 }
 
@@ -257,18 +340,16 @@ export async function finishSignup(event: Event) {
 	const limited = limit(s, [[authLimits.tokenIp, s.client]]);
 	if (limited) return limited;
 	if (token === null) return refuse(s.locale, 'token_invalid');
-	const result = await completeSignup(db(), s.admins, {
+	const result = await completeSignup(db(), s.admins, s.mail, {
+		...profileOf(parsed.data),
 		token,
 		password: parsed.data.password,
-		displayName: parsed.data.displayName,
-		birthDate: parsed.data.birthDate,
-		guardianConsent: parsed.data.guardianConsent,
-		rulesAccepted: parsed.data.acceptRules,
 		userAgent: userAgent(event),
-		now: s.now
+		now: s.now,
+		guardianMailAllowed: guardianMailAllowed(s)
 	});
 	if (!result.ok) return refuse(s.locale, result.reason);
-	startSession(event, s, result.session);
+	startSession(event, s, result.session, result.userId);
 	redirect(303, localePath('/me', s.locale));
 }
 
@@ -284,14 +365,12 @@ export async function finishGoogleSignup(event: Event) {
 	const limited = limit(s, [[authLimits.tokenIp, s.client]]);
 	if (limited) return limited;
 	const cookie = s.config.cookieNames.signup;
-	const result = completeGoogleSignup(db(), s.admins, {
+	const result = completeGoogleSignup(db(), s.admins, s.mail, {
+		...profileOf(parsed.data),
 		token: event.cookies.get(cookie) ?? null,
-		displayName: parsed.data.displayName,
-		birthDate: parsed.data.birthDate,
-		guardianConsent: parsed.data.guardianConsent,
-		rulesAccepted: parsed.data.acceptRules,
 		userAgent: userAgent(event),
-		now: s.now
+		now: s.now,
+		guardianMailAllowed: guardianMailAllowed(s)
 	});
 	if (!result.ok) {
 		if (result.reason !== 'token_invalid') return refuse(s.locale, result.reason);
@@ -299,7 +378,7 @@ export async function finishGoogleSignup(event: Event) {
 		return refuse(s.locale, 'token_invalid', { key: 'auth.signup.googleExpired' });
 	}
 	event.cookies.delete(cookie, cookieOptions(s.config));
-	startSession(event, s, result.session);
+	startSession(event, s, result.session, result.userId);
 	redirect(303, localePath('/me', s.locale));
 }
 
@@ -319,7 +398,10 @@ export async function requestResetLink(event: Event) {
 	return { sent: true as const };
 }
 
-/** A new password from the reset link; every session of the account ends, this browser's too. */
+/**
+ * A new password from the reset link; every session of the account ends, this browser's too, and
+ * the address's sign-in lockouts are forgotten (the owner just proved the mailbox).
+ */
 export async function finishReset(event: Event) {
 	const s = setup(event);
 	if (isFailure(s)) return s;
@@ -336,6 +418,7 @@ export async function finishReset(event: Event) {
 		now: s.now
 	});
 	if (!result.ok) return refuse(s.locale, result.reason);
+	forgetSigninFailures(addressKey(result.email), result.userId);
 	event.cookies.delete(s.config.cookieNames.session, cookieOptions(s.config));
 	return { reset: true as const };
 }
@@ -363,6 +446,23 @@ function signedIn(event: Event, s: Setup): { userId: number; sessionId: string }
 	return limited ?? { userId: user.id, sessionId: session.id };
 }
 
+/**
+ * Refuses while re-entering the current password on `/me` is locked for the account: a stolen
+ * session guesses the password no faster than the sign-in form allows (`reentryKey`).
+ */
+function reentryLocked(s: Setup, userId: number): Failure | null {
+	const locked = signinBackoff.check(reentryKey(userId), s.now);
+	return locked.ok
+		? null
+		: refuse(s.locale, 'locked', { retryAfterSeconds: locked.retryAfterSeconds });
+}
+
+/** Counts a wrong current password towards that lockout; a right one clears it. */
+function countReentry(s: Setup, userId: number, result: { ok: boolean; reason?: string }): void {
+	if (result.ok) signinBackoff.succeed(reentryKey(userId));
+	else if (result.reason === 'wrong_password') signinBackoff.fail(reentryKey(userId), s.now);
+}
+
 /** Changes the password; the other sessions end and this one gets a new cookie. */
 export async function changePassword(event: Event) {
 	const s = setup(event);
@@ -375,6 +475,8 @@ export async function changePassword(event: Event) {
 	if (!parsed.ok) return invalid(parsed.errors);
 	const account = signedIn(event, s);
 	if ('status' in account) return account;
+	const reentry = reentryLocked(s, account.userId);
+	if (reentry) return reentry;
 	const result = await changePasswordSafely(db(), s.mail, {
 		userId: account.userId,
 		sessionId: account.sessionId,
@@ -382,16 +484,21 @@ export async function changePassword(event: Event) {
 		next: parsed.data.password,
 		now: s.now
 	});
+	countReentry(s, account.userId, result);
 	if (!result.ok) return refuse(s.locale, result.reason);
 	event.cookies.set(
 		s.config.cookieNames.session,
 		result.session.token,
 		cookieOptions(s.config, result.session.maxAgeSeconds)
 	);
+	rememberDevice(event, s, account.userId);
 	return { passwordChanged: true as const };
 }
 
-/** Asks to move the sign-in email; the new address must confirm it from its link. */
+/**
+ * Asks to move the sign-in email; the new address must confirm it from its link. Over the
+ * per-address mail limit nothing is sent and the answer is the same, as for `mailAllowed`.
+ */
 export async function changeEmail(event: Event) {
 	const s = setup(event);
 	if (isFailure(s)) return s;
@@ -403,18 +510,103 @@ export async function changeEmail(event: Event) {
 	if (!parsed.ok) return invalid(parsed.errors);
 	const account = signedIn(event, s);
 	if ('status' in account) return account;
+	const reentry = reentryLocked(s, account.userId);
+	if (reentry) return reentry;
 	const email = normaliseEmail(parsed.data.newEmail);
-	const limited = limit(s, [
-		[authLimits.mailAddress, addressKey(email)],
-		[authLimits.mailGlobal, GLOBAL]
-	]);
+	const limited = limit(s, [[authLimits.mailGlobal, GLOBAL]]);
 	if (limited) return limited;
 	const result = await requestEmailChange(db(), s.mail, {
 		userId: account.userId,
 		password: parsed.data.currentPassword,
 		newEmail: email,
-		now: s.now
+		now: s.now,
+		mailAllowed: () => authLimits.mailAddress.take(addressKey(email), s.now).ok
 	});
+	countReentry(s, account.userId, result);
 	if (!result.ok) return refuse(s.locale, result.reason);
 	return { emailSent: true as const };
+}
+
+/**
+ * Enters the password again: for the next `REAUTH_WINDOW_MS` this session may start a Google
+ * link. The answer says how long, in seconds (the page counts down on its monotonic clock).
+ */
+export async function reauth(event: Event) {
+	const s = setup(event);
+	if (isFailure(s)) return s;
+	const parsed = suiParseFormData(
+		currentPasswordSchema(messages(s.locale)),
+		await event.request.formData(),
+		PASSWORDS
+	);
+	if (!parsed.ok) return invalid(parsed.errors);
+	const account = signedIn(event, s);
+	if ('status' in account) return account;
+	const reentry = reentryLocked(s, account.userId);
+	if (reentry) return reentry;
+	const result = await reauthenticate(db(), {
+		userId: account.userId,
+		sessionId: account.sessionId,
+		password: parsed.data.currentPassword,
+		now: s.now
+	});
+	countReentry(s, account.userId, result);
+	if (!result.ok) return refuse(s.locale, result.reason);
+	return { reauthSeconds: REAUTH_WINDOW_MS / 1000 };
+}
+
+/** Unlinks Google with the password; refused when Google is the account's only way in. */
+export async function unlinkGoogleAccount(event: Event) {
+	const s = setup(event);
+	if (isFailure(s)) return s;
+	const parsed = suiParseFormData(
+		currentPasswordSchema(messages(s.locale)),
+		await event.request.formData(),
+		PASSWORDS
+	);
+	if (!parsed.ok) return invalid(parsed.errors);
+	const account = signedIn(event, s);
+	if ('status' in account) return account;
+	const reentry = reentryLocked(s, account.userId);
+	if (reentry) return reentry;
+	const result = await unlinkGoogle(db(), s.mail, {
+		userId: account.userId,
+		sessionId: account.sessionId,
+		password: parsed.data.currentPassword,
+		now: s.now
+	});
+	countReentry(s, account.userId, result);
+	if (!result.ok) return refuse(s.locale, result.reason);
+	return { googleUnlinked: true as const };
+}
+
+/**
+ * Mails the guardian a new consent link. Over the guardian address's mail limit, or when no
+ * consent is missing, nothing is sent; the answer is the same.
+ */
+export async function resendGuardian(event: Event) {
+	const s = setup(event);
+	if (isFailure(s)) return s;
+	const account = signedIn(event, s);
+	if ('status' in account) return account;
+	const limited = limit(s, [[authLimits.mailGlobal, GLOBAL]]);
+	if (limited) return limited;
+	const guardian = guardianEmailOf(db(), account.userId);
+	if (guardian !== null && authLimits.mailAddress.take(addressKey(guardian), s.now).ok) {
+		resendGuardianConsent(db(), s.mail, { userId: account.userId, now: s.now });
+	}
+	return { guardianSent: true as const };
+}
+
+/** The guardian confirms their consent from the link mailed to them. */
+export async function confirmGuardian(event: Event) {
+	const s = setup(event);
+	if (isFailure(s)) return s;
+	const token = takeToken(await event.request.formData());
+	const limited = limit(s, [[authLimits.tokenIp, s.client]]);
+	if (limited) return limited;
+	if (token === null) return refuse(s.locale, 'token_invalid');
+	const result = confirmGuardianConsent(db(), { token, now: s.now });
+	if (!result.ok) return refuse(s.locale, result.reason);
+	return { consented: true as const };
 }

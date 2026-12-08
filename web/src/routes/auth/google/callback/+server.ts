@@ -2,15 +2,19 @@ import { redirect } from '@sveltejs/kit';
 import { localePath } from '#lib/i18n/locales.js';
 import {
 	GLOBAL,
+	KNOWN_DEVICE_MAX_AGE_SECONDS,
 	adminIds,
 	authLimits,
 	clientKey,
 	completeOidc,
 	cookieOptions,
 	deployment,
+	deviceAccountOf,
 	googleClient,
 	googleSignIn,
+	issueKnownDevice,
 	jwksFor,
+	knownDeviceKey,
 	linkGoogle,
 	readCookie,
 	revokeSession,
@@ -32,10 +36,12 @@ export const GET: RequestHandler = async (event) => {
 	let config: ReturnType<typeof deployment>;
 	let client: ReturnType<typeof googleClient>;
 	let admins: ReturnType<typeof adminIds>;
+	let deviceKey: Buffer;
 	try {
 		config = deployment();
 		client = googleClient();
 		admins = adminIds();
+		deviceKey = knownDeviceKey();
 	} catch (cause) {
 		configFailure(event.locals.requestId, cause);
 	}
@@ -109,5 +115,15 @@ export const GET: RequestHandler = async (event) => {
 		outcome.session.token,
 		cookieOptions(config, outcome.session.maxAgeSeconds)
 	);
+	// an account with a password: this browser is now a known device of it (password sign-ins
+	// from here have limits of their own); a Google-only account has no password to protect
+	const device = deviceAccountOf(db(), outcome.userId);
+	if (device !== null) {
+		event.cookies.set(
+			config.cookieNames.knownDevice,
+			issueKnownDevice(deviceKey, device),
+			cookieOptions(config, KNOWN_DEVICE_MAX_AGE_SECONDS)
+		);
+	}
 	redirect(303, result.redirectTo);
 };

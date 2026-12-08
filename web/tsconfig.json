@@ -24,5 +24,5 @@
 		"e2e",
 		"e2e-arena"
 	],
-	"exclude": ["node_modules", "vendor"]
+	"exclude": ["node_modules", "vendor", "scripts/load"]
 }

@@ -13,9 +13,26 @@ import type { RequestHandler } from './$types';
 
 const NO_STORE = { 'cache-control': 'no-store' };
 
+/** The answer for a request without a session: a constant, so it costs nothing to give. */
+const ANONYMOUS = JSON.stringify({
+	authenticated: false,
+	user: null,
+	roles: [],
+	permissions: [],
+	season: null,
+	session: null
+});
+
 // The signed-in player for client-side personal UI. Read-only (nothing a cross-site request
-// could change), no CORS headers (other origins cannot read it), never cached.
+// could change), no CORS headers (other origins cannot read it), never cached. Anonymous visitors
+// get the constant answer before any limiter: a crowd of them must never spend the global budget
+// that signed-in players need.
 export const GET: RequestHandler = ({ locals, getClientAddress }) => {
+	if (!locals.hasSession) {
+		return new Response(ANONYMOUS, {
+			headers: { ...NO_STORE, 'content-type': 'application/json' }
+		});
+	}
 	const now = Date.now();
 	let secure: boolean;
 	try {

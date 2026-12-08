@@ -1,8 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
+	addressKey,
 	authLimits,
 	createRateLimiter,
+	forgetSigninFailures,
+	reentryKey,
 	serviceBusy,
+	signinBackoff,
+	signinPair,
 	takeAll,
 	tooManyRequests,
 	unknownClient
@@ -116,5 +121,65 @@ describe('route classes', () => {
 		const busy = serviceBusy(30);
 		expect(busy.status).toBe(503);
 		expect(busy.headers.get('retry-after')).toBe('30');
+	});
+});
+
+describe('sign-in lockouts per (address, client)', () => {
+	it('keeps one client locked without touching another, and forgets an account on reset', () => {
+		signinBackoff.reset();
+		for (const limiter of Object.values(authLimits)) limiter.reset();
+		const address = addressKey('quan@example.org');
+		const attacker = signinPair(address, 'ip:attacker');
+		const owner = signinPair(address, 'device:owner-nonce');
+		const elsewhere = signinPair(addressKey('other@example.org'), 'ip:attacker');
+		for (let i = 0; i < 6; i++) {
+			signinBackoff.fail(attacker, 1000);
+			signinBackoff.fail(elsewhere, 1000);
+		}
+		expect(signinBackoff.check(attacker, 1001).ok).toBe(false);
+		expect(signinBackoff.check(owner, 1001).ok).toBe(true);
+		for (let i = 0; i < 10; i++) {
+			authLimits.signinClient.take(attacker, 1000);
+			authLimits.signinDevice.take(owner, 1000);
+		}
+		expect(authLimits.signinClient.take(attacker, 1000).ok).toBe(false);
+		expect(authLimits.signinDevice.take(owner, 1000).ok).toBe(false);
+		for (let i = 0; i < 30; i++) authLimits.signinAddress.take(address, 1000);
+		expect(authLimits.signinAddress.take(address, 1000).ok).toBe(false);
+		// password re-entry on /me, per account
+		for (const userId of [7, 8]) {
+			for (let i = 0; i < 6; i++) signinBackoff.fail(reentryKey(userId), 1000);
+		}
+		expect(signinBackoff.check(reentryKey(7), 1001).ok).toBe(false);
+
+		forgetSigninFailures(address, 7);
+		expect(signinBackoff.check(attacker, 1001).ok).toBe(true);
+		expect(authLimits.signinClient.take(attacker, 1000).ok).toBe(true);
+		expect(authLimits.signinDevice.take(owner, 1000).ok).toBe(true);
+		expect(authLimits.signinAddress.take(address, 1000).ok).toBe(true);
+		expect(signinBackoff.check(reentryKey(7), 1001).ok).toBe(true);
+		// another address and another account keep their lockouts
+		expect(signinBackoff.check(elsewhere, 1001).ok).toBe(false);
+		expect(signinBackoff.check(reentryKey(8), 1001).ok).toBe(false);
+		signinBackoff.reset();
+		for (const limiter of Object.values(authLimits)) limiter.reset();
+	});
+
+	it('sizes the global sign-in limits from the measured hashing rate (CAPACITY.md)', () => {
+		for (const [limiter, burst, perSecond] of [
+			[authLimits.signinGlobal, 100, 20],
+			[authLimits.signinDeviceGlobal, 25, 5]
+		] as const) {
+			limiter.reset();
+			const first = Array.from({ length: burst }, () => limiter.take('*', 0).ok);
+			expect(first.every(Boolean)).toBe(true);
+			expect(limiter.take('*', 0)).toEqual({ ok: false, retryAfterSeconds: 1 });
+			const refilled = Array.from(
+				{ length: perSecond + 1 },
+				() => limiter.take('*', 1000).ok
+			);
+			expect(refilled.filter(Boolean)).toHaveLength(perSecond);
+			limiter.reset();
+		}
 	});
 });

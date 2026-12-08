@@ -36,7 +36,8 @@ export const ACCOUNT_TOKEN_PURPOSES = [
 	'signup',
 	'google_signup',
 	'change_email',
-	'reset_password'
+	'reset_password',
+	'guardian_consent'
 ] as const;
 export type AccountTokenPurpose = (typeof ACCOUNT_TOKEN_PURPOSES)[number];
 export const OAUTH_PURPOSES = ['signin', 'link'] as const;
@@ -60,11 +61,17 @@ export const user = sqliteTable(
 		id: integer().primaryKey({ autoIncrement: true }),
 		/** Public name, chosen at sign-up (NFC, arena rules: `auth/names.ts`); never the Google name. */
 		displayName: text().notNull(),
-		/** `displayName` case-folded: names are unique without regard to case. */
+		/** The Latin skeleton of `displayName` (`nameKey`): look-alike names share one key. */
 		nameKey: text().notNull().unique(),
 		/** `YYYY-MM-DD` as declared at sign-up (16+; a guardian's consent under 18). */
 		birthDate: text().notNull(),
-		guardianConsent: bool('guardian_consent').notNull().default(false),
+		/** The parent or guardian named at sign-up by a player under 18 (`null` for adults). */
+		guardianName: text(),
+		guardianEmail: text(),
+		/** When the guardian confirmed from their emailed link; `null` while it is pending. */
+		guardianConsentAt: integer(),
+		/** The consent text the guardian confirmed (`GUARDIAN_CONSENT_VERSION`). */
+		guardianConsentVersion: text(),
 		/** The platform rules accepted at sign-up (`rules_version`), when any were published. */
 		rulesVersion: text().references(() => rulesVersion.version),
 		rulesAcceptedAt: integer().notNull(),
@@ -96,6 +103,7 @@ export const identity = sqliteTable(
 	(t) => [
 		primaryKey({ columns: [t.provider, t.subject] }),
 		uniqueIndex('identity_user_provider').on(t.userId, t.provider),
+		index('identity_email_idx').on(t.email),
 		check('identity_provider_check', inList('provider', IDENTITY_PROVIDERS))
 	]
 );
@@ -113,7 +121,8 @@ export const passwordCredential = sqliteTable('password_credential', {
  * Single-use tokens: only the SHA-256 of the token is stored. `signup` and `change_email` links
  * prove an address, `reset_password` sets a new password (all sessions revoked), and
  * `google_signup` holds a verified Google identity (from its own cookie) until the person
- * chooses a display name.
+ * chooses a display name, and `guardian_consent` is the link a minor's parent or guardian
+ * confirms their consent with.
  */
 export const accountToken = sqliteTable(
 	'account_token',
@@ -148,6 +157,7 @@ export const session = sqliteTable(
 		userAgent: text(),
 		adminVerifiedUntil: integer(),
 		adminActiveAt: integer(), // last /admin/** request; admin sessions are idle after 1 h without one
+		reauthAt: integer(), // last time the password was entered again on this session (`/me`)
 		sessionNetHash: text() // /24 hash with the season salt, purged after the appeal window
 	},
 	(t) => [index('session_user_idx').on(t.userId), index('session_expires_idx').on(t.expiresAt)]

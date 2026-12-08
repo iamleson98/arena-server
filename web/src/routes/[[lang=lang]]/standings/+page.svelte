@@ -13,6 +13,7 @@
 	import type { TableRow } from '#lib/components/site/StandingsTable.svelte';
 	import { useMe } from '#lib/features/me.svelte.js';
 	import { breadcrumbs } from '#lib/features/seo.js';
+	import { useDataAge } from '#lib/features/season-status.svelte.js';
 	import {
 		STANDINGS_TABS,
 		pageCount,
@@ -50,7 +51,7 @@
 		navigating.to !== null && navigating.to.url.pathname === page.url.pathname
 	);
 	const liveAt = $derived(model.data.liveComputedAt ?? model.data.standingsComputedAt);
-	const ageMs = $derived(liveAt === null ? null : Math.max(0, model.serverNow - liveAt));
+	const age = useDataAge(() => liveAt);
 	const pages = $derived(pageCount(model.paging.total, model.paging.pageSize));
 
 	// The desktop table (tanstack, virtual list) is a separate chunk that phones never download:
@@ -97,7 +98,7 @@
 			<h1 class="text-text">{t('nav.standings')}</h1>
 			{#if model.season}<p class="text-text-muted">{model.season.name}</p>{/if}
 		</div>
-		<DataAge {ageMs} stale={model.data.stale} live={model.live !== null} />
+		<DataAge ageMs={age.ms} stale={model.data.stale} live={model.live !== null} />
 	</div>
 
 	<div class="mb-3.5 flex flex-wrap gap-2.5">

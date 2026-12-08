@@ -1,3 +1,4 @@
+import { cacheTagsFor } from './cache-tags.ts';
 import { API_CSP } from './csp.ts';
 
 const FORM_CONTENT_TYPES = [
@@ -54,15 +55,21 @@ export type CacheInput = {
 	status: number;
 	hasSession: boolean;
 	headers: Headers;
+	/**
+	 * SvelteKit's `event.isDataRequest`: the page's `__data.json` (client-side navigation), whose
+	 * `pathname` is the page's own. SvelteKit marks it `private, no-store` by default.
+	 */
+	dataRequest?: boolean;
 };
 
 /**
- * Decides `Cache-Control`. Anonymous public HTML (200, GET/HEAD) is edge-cacheable; anything
- * with a session, under /api, /admin, /r, errors and every other method is `no-store`. A
- * handler's own header is kept unless the request is private. Anonymous HTML never sets cookies.
+ * Decides `Cache-Control`. Anonymous public HTML and its `__data.json` (200, GET/HEAD) are
+ * edge-cacheable alike; anything with a session, under /api, /admin, /r, errors and every other
+ * method is `no-store`. A handler's own header is kept unless the request is private. Anonymous
+ * cacheable responses never set cookies and carry their `Cache-Tag` for a targeted purge.
  */
 export function applyCacheRules(input: CacheInput): void {
-	const { method, pathname, status, hasSession, headers } = input;
+	const { method, pathname, status, hasSession, headers, dataRequest = false } = input;
 	const html = isHtml(headers);
 	const readOnly = method === 'GET' || method === 'HEAD';
 	const publicApi = PUBLIC_API_PATHS.has(pathname) && headers.has('cache-control');
@@ -75,11 +82,13 @@ export function applyCacheRules(input: CacheInput): void {
 	}
 	if (publicApi) {
 		headers.delete('Set-Cookie');
+		headers.set('Cache-Tag', cacheTagsFor(pathname).join(','));
 		return;
 	}
-	if (html) {
+	if (html || dataRequest) {
 		headers.delete('Set-Cookie');
 		headers.set('Cache-Control', PUBLIC_CACHE_CONTROL);
+		headers.set('Cache-Tag', cacheTagsFor(pathname).join(','));
 		return;
 	}
 	if (!headers.has('cache-control')) headers.set('Cache-Control', NO_STORE);

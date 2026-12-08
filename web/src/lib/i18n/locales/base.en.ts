@@ -6,6 +6,8 @@ export const baseEn = {
 	'nav.main': 'Main navigation',
 	'nav.tabs': 'Quick navigation',
 	'nav.home': 'Home',
+	'nav.play': 'Play',
+	'nav.watch': 'Watch',
 	'nav.standings': 'Standings',
 	'nav.tournaments': 'Tournaments',
 	'nav.me': 'Me',

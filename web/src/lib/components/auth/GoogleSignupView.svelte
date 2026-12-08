@@ -18,7 +18,8 @@
 		initialValues: {
 			displayName: '',
 			birthDate: '',
-			guardianConsent: false,
+			guardianName: '',
+			guardianEmail: '',
 			acceptRules: false
 		}
 	});
@@ -40,7 +41,8 @@
 		<ProfileFields
 			displayName={form.fields.displayName}
 			birthDate={form.fields.birthDate}
-			guardianConsent={form.fields.guardianConsent}
+			guardianName={form.fields.guardianName}
+			guardianEmail={form.fields.guardianEmail}
 			acceptRules={form.fields.acceptRules}
 		/>
 		<SuiButton type="submit" size="lg" class="min-h-11" loading={form.isSubmitting}>

@@ -148,7 +148,7 @@ review" until final.
 | 2 | Feed mirror, replay with PGN, profiles, leaderboards | portal | 1 | Opus (sync) |
 | 3 | Season rules (sessions, exact control, exclusions, void windows), ban persistence | arena | - | Opus |
 | 4 | Contest: join, rules acceptance, schedule, standings mirror, eligibility progress, admin | portal | 2, 3 | orchestrator |
-| 5 | Fair play: statistics, Stockfish CLI, reports, ban workflow | portal | 2 | Opus on disqualification |
+| 5 | Fair play: statistics, Stockfish CLI, reports, ban workflow; `grantTicket` refuses an active portal ban (`banned`) in the same read; device-hash sightings table | portal | 2 | Opus on disqualification |
 | 6 | Fixture API; round robin, tie-breaks (pure, property-tested), final console | both | 3, 4 | Opus |
 | 7 | KYC, payout records, podium | portal | 4 | Opus, xhigh |
 | 8 | Production VPS, load test, restore drill, one-week dry-run season | both | all | owner + Opus |

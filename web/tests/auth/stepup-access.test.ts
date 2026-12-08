@@ -22,6 +22,7 @@ import { migrateDb } from '../../src/lib/server/db/migrate.ts';
 import { actions as verifyActions } from '../../src/routes/admin/verify/+page.server.ts';
 import { ADMIN_KEY, ORIGIN, makeEvent, memoryDb, stubAuthEnv } from './harness.ts';
 import { T0, adminSession, auditRows, codeAt, enrolAdmin } from './stepup-fixture.ts';
+import { writeTicketKeys } from '../ticket/fixture.ts';
 
 const TEAM = 'team.cloudflareaccess.com';
 const AUD = 'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90';
@@ -497,7 +498,8 @@ describe('startup in production', () => {
 		MAIL_FROM: 'no-reply@chess.example.org',
 		ADMIN_SECRET_KEY: ADMIN_KEY,
 		ACCESS_TEAM_DOMAIN: TEAM,
-		ACCESS_AUD: AUD
+		ACCESS_AUD: AUD,
+		...writeTicketKeys().env
 	};
 	const refusal = (env: Record<string, string | undefined>) => {
 		try {

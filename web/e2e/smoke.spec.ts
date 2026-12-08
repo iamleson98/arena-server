@@ -17,7 +17,7 @@ test('Vietnamese home renders the shell with cacheable, cookie-free HTML', async
 	await expect(
 		page.getByRole('heading', { level: 1, name: 'Giải cờ vua Học Vui' })
 	).toBeVisible();
-	await expect(page.getByText('Sự kiện độc lập')).toBeVisible();
+	await expect(page.getByRole('contentinfo')).toBeVisible();
 	expect(violations).toEqual([]);
 });
 
@@ -25,7 +25,7 @@ test('English lives under /en and the switch keeps the page', async ({ page }) =
 	await page.goto('/en/standings');
 	await expect(page.locator('html')).toHaveAttribute('lang', 'en');
 	await expect(page.getByRole('heading', { level: 1, name: 'Standings' })).toBeVisible();
-	await expect(page.getByText('Independent event, not affiliated with')).toBeVisible();
+	await expect(page.getByRole('contentinfo')).toBeVisible();
 	await expect(page.getByRole('link', { name: 'Chuyển sang Tiếng Việt' })).toHaveAttribute(
 		'href',
 		'/standings'

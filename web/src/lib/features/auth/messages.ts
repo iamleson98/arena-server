@@ -11,6 +11,7 @@ export const authMessages = (t: (key: TranslationKey) => string): AuthMessages =
 	name: t('auth.v.name'),
 	birthDate: t('auth.v.birthDate'),
 	tooYoung: t('auth.v.tooYoung'),
-	guardian: t('auth.v.guardian'),
+	guardianName: t('auth.v.guardianName'),
+	guardianEmail: t('auth.v.guardianEmail'),
 	rules: t('auth.v.rules')
 });

@@ -6,6 +6,10 @@ export type AccountInfo = {
 	hasPassword: boolean;
 	/** The linked Google account's address, `null` when none is linked. */
 	google: { email: string | null } | null;
+	/** The guardian named at sign-up (under 18), and whether their consent is still missing. */
+	guardian: { name: string; email: string; pending: boolean } | null;
+	/** How long this session may still start a Google link, in seconds (0: enter the password). */
+	reauthSeconds: number;
 	createdAt: number;
 };
 
@@ -23,6 +27,8 @@ export type AuthErrorCode =
 	| 'birth_date_invalid'
 	| 'too_young'
 	| 'guardian_required'
+	| 'guardian_self'
+	| 'guardian_own_address'
 	| 'rules_required'
 	| 'too_short'
 	| 'too_long'
@@ -32,6 +38,8 @@ export type AuthErrorCode =
 	| 'no_password'
 	| 'same_email'
 	| 'email_taken'
+	| 'last_method'
+	| 'not_linked'
 	| 'session_gone';
 
 export type AuthFailureData = {

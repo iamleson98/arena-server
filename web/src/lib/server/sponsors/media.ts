@@ -8,6 +8,8 @@ import { sponsor } from '../db/schema.ts';
 // Decoding is the dangerous step: one image at a time, bounded in pixels and in time, and the
 // libvips operation cache is off so a hostile upload leaves nothing behind in memory.
 sharp.cache(false);
+// one libvips worker thread: an upload never takes more than one core from the request loop
+sharp.concurrency(1);
 
 export const MAX_UPLOAD_BYTES = 1024 * 1024;
 /** `limitInputPixels`: 2048 x 2048. */

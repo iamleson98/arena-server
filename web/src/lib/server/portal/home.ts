@@ -1,11 +1,18 @@
 import { and, eq, sql } from 'drizzle-orm';
 import type { Db } from '../db/connection.ts';
+import type { SeasonRow } from '../standings/loader.ts';
 import { seasonParticipant, tournament } from '../db/schema.ts';
-import { listActive } from '../participation/announcements.ts';
 import { listPublic } from '../sponsors/service.ts';
 import { dataAge, phaseOf, pickSeason } from './common.ts';
-import { championSeasons, liveOf, podiumPreview, pointsDenOf, topRanked } from './ranking.ts';
-import { getSeasonBanner } from './season.ts';
+import { memo } from './memo.ts';
+import {
+	championSeasons,
+	liveOf,
+	podiumPreview,
+	pointsDenOf,
+	seasonVersion,
+	topRanked
+} from './ranking.ts';
 import { nextTournaments } from './tournaments.ts';
 import type { HomeCounts, HomeModel } from './types.ts';
 
@@ -13,15 +20,26 @@ export const HOME_TOP_ROWS = 10;
 export const HOME_NEXT_TOURNAMENTS = 6;
 export const HOME_CHAMPION_SEASONS = 5;
 
-/** Everything the home page shows, from the mirror: no Lichess call, no session, no PII. */
+/** How long one home model serves every request: the origin builds it at most once a second. */
+export const HOME_MEMO_TTL_MS = 1000;
+
+/**
+ * Everything the home page shows, from the mirror: no Lichess call, no session, no PII. The season
+ * banner and the announcement come with the layout's shell. Memoised for a second and keyed by the
+ * season's version (status, standings revision, projection); `serverNow` is the request's own.
+ */
 export function getHome(db: Db, now: number = Date.now()): HomeModel {
 	const row = pickSeason(db);
-	const banner = getSeasonBanner(db, now);
+	const model = memo(db, 'home', seasonVersion(db, row), () => buildHome(db, row, now), {
+		now,
+		ttlMs: HOME_MEMO_TTL_MS
+	});
+	return { ...model, serverNow: now };
+}
+
+function buildHome(db: Db, row: SeasonRow | undefined, now: number): Omit<HomeModel, 'serverNow'> {
 	const base = {
-		serverNow: now,
-		banner,
 		sponsors: listPublic(db, now),
-		announcements: listActive(db, now),
 		champions: championSeasons(db, HOME_CHAMPION_SEASONS)
 	};
 	if (!row) {

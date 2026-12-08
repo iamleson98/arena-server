@@ -6,11 +6,11 @@ import { userActor } from '../db/ids.ts';
 import { joinEligibility, type JoinDenyReason, type SeasonState } from '../season/index.ts';
 import { effectiveConfig } from '../seasons/config.ts';
 import { hashInviteCode } from '../seasons/invites.ts';
-import { enqueueSeasonPurge } from '../standings/purge.ts';
+import { enqueuePlayerPurge } from '../standings/purge.ts';
 import { audit } from '../standings/audit.ts';
 import { recomputeSeason } from '../standings/recompute.ts';
 import type { Conn } from '../sync/state.ts';
-import { getCurrentRules, needsReacceptance } from './rules.ts';
+import { getCurrentRules, needsReacceptance, recordAccountAcceptance } from './rules.ts';
 
 // Participation: how a signed-in player enters a season and what their status means.
 //
@@ -60,6 +60,8 @@ function recordJoin(
 			inviteId: input.inviteId
 		})
 		.run();
+	// the rules accepted to join are the account's too (the play ticket checks the account)
+	if (input.version !== null) recordAccountAcceptance(tx, input.userId, input.version, now);
 	audit(tx, {
 		at: now,
 		actor: userActor(input.userId),
@@ -240,7 +242,12 @@ function exitSeason(
 			if (row.status !== 'scheduled') {
 				const recomputed = recomputeSeason(tx, args.seasonId, now, args.actor);
 				if (!recomputed.ok) throw new RecomputeFailed();
-				enqueueSeasonPurge(tx, `cf_purge:exit:${args.seasonId}:${args.userId}:${now}`, now);
+				enqueuePlayerPurge(
+					tx,
+					[args.userId],
+					`cf_purge:exit:${args.seasonId}:${args.userId}:${now}`,
+					now
+				);
 			}
 			return { ok: true, changed: true };
 		});
@@ -353,8 +360,9 @@ function approve(
 			// an active participant counts in the field and the standings: same as an exit
 			const recomputed = recomputeSeason(tx, input.seasonId, now, actor);
 			if (!recomputed.ok) throw new RecomputeFailed();
-			enqueueSeasonPurge(
+			enqueuePlayerPurge(
 				tx,
+				[input.userId],
 				`cf_purge:approve:${input.seasonId}:${input.userId}:${now}`,
 				now
 			);

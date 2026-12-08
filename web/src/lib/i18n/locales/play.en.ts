@@ -67,8 +67,35 @@ export const playEn = {
 	'play.resume.action': 'Back to the game',
 	'play.signin.title': 'Sign in to play',
 	'play.signin.body': 'Sign in to pair, challenge a friend or accept a challenge.',
-	'play.refused':
-		'Your account cannot play yet: accept the contest rules, or the account is suspended.',
+	'play.refused': 'Your account cannot play right now. Check your account page.',
+	'play.refused.account_disabled': 'This account is locked and cannot play.',
+	'play.refused.email_unverified':
+		'Verify your email address (open the link in the email we sent you) before you play.',
+	'play.refused.guardian_pending':
+		'Your parent or guardian has not confirmed yet. You can send the confirmation email again from your account page.',
+	'play.refused.rules_not_accepted':
+		'Read and accept the rules in force (the latest version) before you play.',
+	'play.refused.rulesLink': 'Read and accept the rules',
+	'play.refused.accountLink': 'Open your account page',
+	'play.rules.title': 'Accept the rules',
+	'play.rules.description': 'Read and accept the rules in force to keep playing.',
+	'play.rules.intro':
+		'The rules have been updated. Read the version in force and accept it to keep playing.',
+	'play.rules.version': 'Version {version}, in force since {date}.',
+	'play.rules.region': 'The rules',
+	'play.rules.accept': 'I have read and accept the rules {version}',
+	'play.rules.acceptRequired': 'Accept the rules to continue.',
+	'play.rules.submit': 'Accept and keep playing',
+	'play.rules.done': 'You have accepted the rules {version}.',
+	'play.rules.back': 'Back to play',
+	'play.rules.empty': 'No rules have been published yet: you can play right away.',
+	'play.rules.err.not_current':
+		'A newer version of the rules has just come into force. Reload the page to read it.',
+	'play.rules.err.unauthenticated': 'Sign in to accept the rules.',
+	'play.rules.err.rate_limited': 'Too many attempts. Try again in a few seconds.',
+	'play.rules.err.invalid_input': 'Accept the rules to continue.',
+	'play.refused.name_invalid':
+		'Your display name is no longer valid on the game server: contact the organisers.',
 	'play.conn.connecting': 'Connecting to the game server…',
 	'play.conn.waiting': 'Connection lost. Retrying in {s} seconds.',
 	'play.conn.retryNow': 'Retry now',

@@ -60,6 +60,17 @@ export function formatClock(ms: number): string {
 	return hours > 0 ? `${hours}:${String(mins).padStart(2, '0')}:${secs}` : `${mins}:${secs}`;
 }
 
+/**
+ * Milliseconds until `formatClock` shows another value for a clock counting down from `ms`: the next
+ * tenth under 10 s, the next whole second above. A ticking clock sleeps exactly that long (plus one
+ * millisecond, to land past the boundary) instead of polling every 100 ms.
+ */
+export function msUntilNextDigit(ms: number): number {
+	const total = Math.max(0, ms);
+	if (total === 0) return 1000;
+	return (total <= 10_000 ? total % 100 : total % 1000) + 1;
+}
+
 /** Time control from centiseconds: "5+3", "0.25+0" (15 s), "10+5". */
 export function formatControl(initCs: number, incCs: number): string {
 	const mins = initCs / 6000;

@@ -1,4 +1,3 @@
-import type { ActiveAnnouncement } from '../participation/announcements.ts';
 import type { FinalistStats, SessionOverlap, CommonOpponents } from '../season/index.ts';
 import type { SeasonOverview } from '../seasons/service.ts';
 import type { PublicSponsors } from '../sponsors/service.ts';
@@ -146,9 +145,9 @@ export interface ChampionSeason {
 	places: Champion[];
 }
 
+/** The home page's own data; the season banner and announcement come with the layout's shell. */
 export interface HomeModel {
 	serverNow: number;
-	banner: SeasonBanner;
 	pointsDen: number | null;
 	podiumPreview: PodiumPreview;
 	/** Top 10: the live projection while one runs, else the official rows. */
@@ -156,7 +155,6 @@ export interface HomeModel {
 	/** Running first, then upcoming; at most 6. */
 	nextTournaments: TournamentCard[];
 	sponsors: PublicSponsors;
-	announcements: ActiveAnnouncement[];
 	champions: ChampionSeason[];
 	counts: HomeCounts;
 	data: DataAge;

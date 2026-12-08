@@ -16,8 +16,11 @@ export type Deployment = {
 	/** `ORIGIN` normalised (scheme, host, port; no path, no trailing slash). */
 	origin: string;
 	secureCookies: boolean;
-	/** `oauth` binds a pending Google sign-in to the browser; `signup` holds a Google sign-up. */
-	cookieNames: { session: string; oauth: string; signup: string };
+	/**
+	 * `oauth` binds a pending Google sign-in to the browser; `signup` holds a Google sign-up;
+	 * `knownDevice` marks a browser that signed in to an account before (`known-device.ts`).
+	 */
+	cookieNames: { session: string; oauth: string; signup: string; knownDevice: string };
 };
 
 /**
@@ -43,14 +46,24 @@ export function deployment(env: Env = process.env): Deployment {
 		return {
 			origin: url.origin,
 			secureCookies: false,
-			cookieNames: { session: 'dev-session', oauth: 'dev-oauth', signup: 'dev-signup' }
+			cookieNames: {
+				session: 'dev-session',
+				oauth: 'dev-oauth',
+				signup: 'dev-signup',
+				knownDevice: 'dev-known-device'
+			}
 		};
 	}
 	if (url.protocol !== 'https:') throw new AuthConfigError('ORIGIN must be https');
 	return {
 		origin: url.origin,
 		secureCookies: true,
-		cookieNames: { session: '__Host-session', oauth: '__Host-oauth', signup: '__Host-signup' }
+		cookieNames: {
+			session: '__Host-session',
+			oauth: '__Host-oauth',
+			signup: '__Host-signup',
+			knownDevice: '__Host-known-device'
+		}
 	};
 }
 
