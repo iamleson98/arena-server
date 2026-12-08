@@ -18,6 +18,8 @@
 //! * **Leaderboards** (`/leaderboard/{perf}`) are read on request with the public filters
 //!   (`[pub]`); **season standings** (`/seasons/{id}/standings`) come from the season fold's
 //!   snapshot (`crate::season_task`), unranked players included with what they miss.
+//! * **Bans** (`/revoke`) take effect in memory at once (the deny list, sockets closed) and are
+//!   then stored through the journal driver's writer (D-63); the answer comes after the commit.
 //! * **Errors** are `{"code","message"}` JSON with a matching status; no internal detail.
 
 use std::sync::Arc;
@@ -28,7 +30,8 @@ use arena_core::codec::{Outcome, Status};
 use arena_core::glicko2::RatingChange;
 use arena_core::ids::GameId;
 use arena_store::{
-    ArchivedGame, ErrorClass, GameCursor, GameSummary, MAX_PAGE, RatingOutcome, Reader, StoreError,
+    ArchivedGame, BanOp, ErrorClass, GameCursor, GameSummary, MAX_PAGE, RatingOutcome, Reader,
+    StoreError,
 };
 use axum::Router;
 use axum::body::Bytes;
@@ -40,13 +43,14 @@ use hmac::{Hmac, KeyInit, Mac};
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-use tokio::sync::{Semaphore, SemaphorePermit};
-use tokio::time::timeout;
+use tokio::sync::{Semaphore, SemaphorePermit, oneshot};
+use tokio::time::{timeout, timeout_at};
 
 use crate::auth::AuthError;
 use crate::bucket::TokenBucket;
 use crate::config::{ApiSection, is_season_id};
 use crate::conn::{ConnCtx, unix_ms};
+use crate::driver::{BanQueue, BanWrite};
 use crate::lobby::{LiveSet, LobbyStats, Perf};
 use crate::public::BoardRules;
 use crate::season_task::{SeasonBoard, Seasons};
@@ -146,6 +150,8 @@ pub struct RestDeps {
     pub seasons: Arc<Seasons>,
     /// The leaderboard filters (`[pub]`).
     pub board: BoardRules,
+    /// The deny list's way to the store (`Running::bans`).
+    pub bans: BanQueue,
 }
 
 struct Api {
@@ -158,6 +164,10 @@ struct Api {
     reads: Semaphore,
     seasons: Arc<Seasons>,
     board: BoardRules,
+    bans: BanQueue,
+    /// Held from a deny-list change in memory until it is queued for the store, so the store
+    /// sees the changes in the order the list did.
+    ban_order: tokio::sync::Mutex<()>,
     ok: Mutex<TokenBucket>,
     bad: Mutex<TokenBucket>,
     started: Instant,
@@ -180,6 +190,8 @@ pub fn router(deps: RestDeps) -> Router {
         reads: Semaphore::new(permits.max(1)),
         seasons: deps.seasons,
         board: deps.board,
+        bans: deps.bans,
+        ban_order: tokio::sync::Mutex::new(()),
         ok: Mutex::new(TokenBucket::new(
             deps.cfg.rate_per_s,
             deps.cfg.rate_burst,
@@ -943,7 +955,7 @@ async fn standings(
         "warming",
         "the season is still being read from the archive, retry",
     ))?;
-    json(&snapshot.admin_json(board.rules(), limit))
+    json(&snapshot.admin_json(limit, board.generation()))
 }
 
 // ---- revocation -----------------------------------------------------------------------
@@ -963,9 +975,85 @@ struct RevokedJson {
     closed: usize,
 }
 
+/// Longest an API ban change waits for its place in line and room in the driver's queue.
+const BAN_QUEUE_WAIT: Duration = Duration::from_secs(2);
+/// Longest an API ban change waits for its commit once queued.
+const BAN_COMMIT_WAIT: Duration = Duration::from_secs(5);
+
+fn not_stored() -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "not-stored",
+        "the change is in force but not stored yet, so a restart before it is would undo it: send the same call again",
+    )
+}
+
+/// Applies a deny-list change in memory (`apply`: in force at once, it returns what it did and
+/// the matching store operation), queues it for the store and waits for the commit (D-63).
+///
+/// Runs as its own task, so a caller that goes away cannot leave the memory and the store apart
+/// halfway, and the changes reach the store in the order they were applied (`ban_order` is
+/// held until the change is queued). Bounded: no place in line within [`BAN_QUEUE_WAIT`] is
+/// `503 busy` with nothing changed; no room in the queue by then, or no commit within
+/// [`BAN_COMMIT_WAIT`], is `503 not-stored`, and the change still reaches the driver, which
+/// keeps writing it until it lands.
+async fn change_ban<T: Send + 'static>(
+    api: &Arc<Api>,
+    apply: impl FnOnce(&ConnCtx, u64) -> Result<(T, BanOp), ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
+    let api = Arc::clone(api);
+    let (reply, answer) = oneshot::channel();
+    tokio::spawn(async move {
+        let deadline = tokio::time::Instant::now() + BAN_QUEUE_WAIT;
+        let Ok(order) = timeout_at(deadline, api.ban_order.lock()).await else {
+            let _ = reply.send(Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "busy",
+                "earlier deny-list changes are still waiting for the store; nothing changed, retry",
+            )));
+            return;
+        };
+        let (done, op) = match apply(&api.ctx, unix_ms()) {
+            Ok(applied) => applied,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        let (tx, committed) = oneshot::channel();
+        let write = BanWrite { op, done: tx };
+        match timeout_at(deadline, api.bans.reserve()).await {
+            Ok(Ok(permit)) => permit.send(write),
+            Ok(Err(_)) => {
+                let _ = reply.send(Err(not_stored()));
+                return;
+            }
+            Err(_) => {
+                // The queue is full (the store is failing): answer now, but keep the place in
+                // line until the change is queued, so it still lands, in order.
+                let _ = reply.send(Err(not_stored()));
+                if let Ok(permit) = api.bans.reserve().await {
+                    permit.send(write);
+                }
+                return;
+            }
+        }
+        drop(order);
+        let stored = matches!(timeout(BAN_COMMIT_WAIT, committed).await, Ok(Ok(true)));
+        let _ = reply.send(if stored { Ok(done) } else { Err(not_stored()) });
+    });
+    answer.await.unwrap_or_else(|_| {
+        Err(ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "the change failed",
+        ))
+    })
+}
+
 /// `POST /api/v1/revoke {"user":"<id>","until_ms":<unix ms>}`: deny the user's tickets and
-/// resume tokens until then and close their sockets with 4403. Memory only: a restart forgets
-/// it, so the portal must stop issuing tickets as well (`docs/RUNBOOK.md` §9).
+/// resume tokens until then and close their sockets with 4403. In force at once; stored before
+/// the answer, so it survives a restart (D-63).
 async fn revoke(State(api): State<Arc<Api>>, headers: HeaderMap, body: Bytes) -> ApiResult {
     api.authorize(&headers)?;
     let body: RevokeBody = serde_json::from_slice(&body).map_err(|_| {
@@ -981,13 +1069,23 @@ async fn revoke(State(api): State<Arc<Api>>, headers: HeaderMap, body: Bytes) ->
             "until_ms must be in the future (DELETE /revoke/{user} lifts a ban)",
         ));
     }
-    let closed = api.ctx.revoke_user(user, body.until_ms).map_err(|_| {
-        ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "full",
-            "the deny list is full",
-        )
-    })?;
+    let until_ms = body.until_ms;
+    let closed = change_ban(&api, move |ctx, now| {
+        let closed = ctx.revoke_user(user, until_ms).map_err(|_| {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "full",
+                "the deny list is full",
+            )
+        })?;
+        let op = BanOp::Set {
+            user,
+            until_ms,
+            created_ms: now,
+        };
+        Ok((closed, op))
+    })
+    .await?;
     tracing::warn!(
         user,
         until_ms = body.until_ms,
@@ -1007,7 +1105,8 @@ struct ClearedJson {
     cleared: bool,
 }
 
-/// `DELETE /api/v1/revoke/{user}`: lifts the ban; whether there was one.
+/// `DELETE /api/v1/revoke/{user}`: lifts the ban, in memory and in the store; whether there was
+/// one.
 async fn unrevoke(
     State(api): State<Arc<Api>>,
     headers: HeaderMap,
@@ -1015,7 +1114,10 @@ async fn unrevoke(
 ) -> ApiResult {
     api.authorize(&headers)?;
     let user = user_id(&user)?;
-    let cleared = api.ctx.clear_revocation(user);
+    let cleared = change_ban(&api, move |ctx, _| {
+        Ok((ctx.clear_revocation(user), BanOp::Lift { user }))
+    })
+    .await?;
     tracing::warn!(user, cleared, "revocation lifted through the API");
     json(&ClearedJson {
         user: user.to_string(),

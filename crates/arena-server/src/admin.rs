@@ -32,8 +32,8 @@ pub fn router(admission: Arc<Admission>) -> Router {
 pub fn app(running: &Running, config: &Config, key: Option<ApiKey>) -> Router {
     let base = router(Arc::clone(&running.server.ctx.admission))
         .merge(metrics_router(running.metrics_renderer()));
-    match (key, running.reader.clone()) {
-        (Some(key), Some(reader)) => base.merge(rest::router(RestDeps {
+    match (key, running.reader.clone(), running.bans.clone()) {
+        (Some(key), Some(reader), Some(bans)) => base.merge(rest::router(RestDeps {
             ctx: Arc::clone(&running.server.ctx),
             reader,
             live: Arc::clone(&running.live),
@@ -52,6 +52,7 @@ pub fn app(running: &Running, config: &Config, key: Option<ApiKey>) -> Router {
                 .public()
                 .map_or_else(|| Arc::new(Seasons::default()), |p| Arc::clone(p.seasons())),
             board: BoardRules::from_config(&config.public),
+            bans,
         })),
         _ => base,
     }

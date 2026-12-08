@@ -61,7 +61,7 @@ async fn a_version_1_database_migrates_and_keeps_its_rows() {
             "SELECT value FROM meta WHERE key = 'schema_version'"
         )
         .await,
-        2
+        i64::from(arena_store::SCHEMA_VERSION)
     );
     assert_eq!(count(&mut p, "SELECT COUNT(*) FROM player").await, 0);
     assert_eq!(
@@ -303,6 +303,8 @@ async fn season_rows_and_the_season_cursor_follow_commit_order() {
             rated: true,
             flags: FLAG_CHALLENGE,
             plies: 16,
+            initial_cs: 18_000,
+            increment_cs: 200,
             start_ms: 1_800_000_000_001,
             end_ms: T + 300,
             outcome: Outcome::White,

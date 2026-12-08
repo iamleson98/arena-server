@@ -81,7 +81,8 @@ const SELECT_LEADERBOARD: &str = "SELECT r.mu_display, r.rd, r.sigma, r.nb, r.la
     ORDER BY r.mu_display DESC, r.user_id LIMIT ?6";
 
 const SELECT_SEASON_ROWS: &str = "SELECT feed_seq, id, white, black, perf, rated, flags, plies, \
-    start_ms, end_ms, outcome FROM game WHERE feed_seq > ? ORDER BY feed_seq LIMIT ?";
+    start_ms, end_ms, outcome, initial_cs, increment_cs FROM game WHERE feed_seq > ? \
+    ORDER BY feed_seq LIMIT ?";
 
 /// The cursor before the first game that ended at or after `?`; with no such game, the newest
 /// feed sequence (every later game is archived after it). `INDEXED BY`: without it the planner
@@ -239,6 +240,8 @@ fn season_row(row: &SqliteRow) -> Result<SeasonRow, StoreError> {
         rated: row.try_get(5)?,
         flags: small(row.try_get(6)?, "flags")?,
         plies: small(row.try_get(7)?, "plies")?,
+        initial_cs: small(row.try_get(11)?, "initial_cs")?,
+        increment_cs: small(row.try_get(12)?, "increment_cs")?,
         start_ms: get(8, "start_ms")?,
         end_ms: get(9, "end_ms")?,
         outcome: outcome_from_i64(row.try_get(10)?)?,

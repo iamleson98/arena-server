@@ -70,6 +70,12 @@ pub struct StoreMetrics {
     /// Games rebuilt from the journal at start / archived by the repair of `needs_archive`.
     pub start_recovered_games: AtomicU64,
     pub start_repaired_games: AtomicU64,
+    /// Stored bans loaded at start beyond `auth.revocation_cap` (gauge; alert above 0: new bans
+    /// are refused until it is back to 0, D-63).
+    pub start_bans_over_cap: AtomicU64,
+    /// Ban changes in force in memory that the driver has not stored yet and keeps retrying
+    /// (gauge; alert above 0: a restart would undo them, D-63).
+    pub bans_unstored: AtomicU64,
     checkpoint: Arc<CheckpointStats>,
 }
 
@@ -109,6 +115,8 @@ impl StoreMetrics {
             checkpoint_stalled_periods: AtomicU64::new(0),
             start_recovered_games: AtomicU64::new(0),
             start_repaired_games: AtomicU64::new(0),
+            start_bans_over_cap: AtomicU64::new(0),
+            bans_unstored: AtomicU64::new(0),
             checkpoint,
         })
     }
@@ -209,6 +217,8 @@ impl StoreMetrics {
             ),
             ("arena_start_recovered_games", &self.start_recovered_games),
             ("arena_start_repaired_games", &self.start_repaired_games),
+            ("arena_start_bans_over_cap", &self.start_bans_over_cap),
+            ("arena_bans_unstored", &self.bans_unstored),
             ("arena_store_commit_us_total", &self.commit_us_sum),
         ];
         for &(name, counter) in series {

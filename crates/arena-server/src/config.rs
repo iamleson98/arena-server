@@ -8,17 +8,19 @@
 //! is read as a TOML scalar (integer, boolean) and falls back to a plain string. Arrays of
 //! tables (the keyring) come from the file only.
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use arena_core::season::SeasonRules;
+use arena_core::season::{Control, SeasonRules, VoidWindow, parse_sessions};
 use serde::Deserialize;
 use thiserror::Error;
 
+use crate::auth::MAX_USER_ID;
 use crate::conn::MAX_SUBS;
-use crate::lobby::Perf;
-use crate::season_task::SEASON_READERS;
+use crate::lobby::{Perf, TimeControl};
+use crate::season_task::{ConfiguredSeason, SEASON_READERS};
 use crate::wire::MAX_OUTBOUND_BYTES;
 
 /// Most `[[season]]` blocks.
@@ -37,6 +39,14 @@ const MAX_GAMES: u32 = 100_000;
 const MAX_SAFE_MS: u64 = 9_007_199_254_740_991;
 /// Largest local-day offset from UTC (UTC+14).
 const MAX_DAY_OFFSET_MS: i64 = 14 * 3_600_000;
+/// Most session windows of a season.
+const MAX_SESSIONS: usize = 64;
+/// Most disqualified users of a season.
+const MAX_EXCLUDE: usize = 10_000;
+/// Most void windows of a season.
+const MAX_VOIDS: usize = 256;
+/// Longest reason of a void window, in characters.
+const MAX_VOID_REASON: usize = 200;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -425,8 +435,10 @@ pub struct PubSection {
     pub game_cache: usize,
 }
 
-/// One `[[season]]` (D-56). The rules are frozen once the season has started
-/// (`docs/RUNBOOK.md`): changing them changes every standing retroactively.
+/// One `[[season]]` (D-56, D-62). The rules are frozen once the season has started
+/// (`docs/RUNBOOK.md`): changing them changes every standing retroactively. Only `exclude` and
+/// `void` may change while running: SIGHUP applies them and the season is folded again
+/// (`season_task::Seasons::reload`); a change of any other field is refused until a restart.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SeasonSection {
@@ -448,6 +460,30 @@ pub struct SeasonSection {
     pub min_plies: u32,
     /// Offset of the local day from UTC (UTC+7 is 25200000).
     pub day_offset_ms: i64,
+    /// Weekly windows of local time a counted game started in, `day HH:MM-HH:MM`
+    /// (`"sat 20:00-22:30"`, `"sat 23:00-01:00"` runs into Sunday), never overlapping. Empty: any
+    /// time.
+    pub sessions: Vec<String>,
+    /// The exact clock of counted games, `minutes+seconds` (`"5+3"`), of the season's perf.
+    /// Absent: any clock of the perf.
+    pub time_control: Option<String>,
+    /// Disqualified user ids: no game involving them counts. Amendable (SIGHUP).
+    pub exclude: Vec<u64>,
+    /// Spans whose games never count (`[[season.void]]`). Amendable (SIGHUP).
+    pub void: Vec<VoidSection>,
+    /// Lets a SIGHUP amend `exclude` and `void` once the standings are final (default off: a
+    /// final table changes only by a deliberate, announced correction). Read at every SIGHUP.
+    pub amend_final: bool,
+}
+
+/// One `[[season.void]]`: games started at or after `from_ms` and before `to_ms` never count.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VoidSection {
+    pub from_ms: u64,
+    pub to_ms: u64,
+    /// Why (published with the standings): 1..=200 characters, no control characters.
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -686,6 +722,11 @@ impl Default for SeasonSection {
             pair_day_cap: 2,
             min_plies: 10,
             day_offset_ms: 25_200_000,
+            sessions: Vec::new(),
+            time_control: None,
+            exclude: Vec::new(),
+            void: Vec::new(),
+            amend_final: false,
         }
     }
 }
@@ -1062,8 +1103,22 @@ impl Config {
                     "min_games must be 1..=100000, min_opponents 1..=1000, max_rd 1..=500, active_days 1..=3650, pair_day_cap 1..=1000, min_plies at most 1000 and day_offset_ms within 14 hours",
                 ));
             }
+            season.validate_contest().map_err(|why| bad(&why))?;
         }
         Ok(())
+    }
+
+    /// What SIGHUP hands to `Seasons::reload`: every season's rules and `amend_final`.
+    pub fn season_reload(&self) -> Vec<ConfiguredSeason> {
+        self.seasons
+            .iter()
+            .filter_map(|s| {
+                Some(ConfiguredSeason {
+                    rules: s.rules()?,
+                    amend_final: s.amend_final,
+                })
+            })
+            .collect()
     }
 
     /// The rules of every configured season, in file order (all valid after [`Config::load`]).
@@ -1076,7 +1131,54 @@ impl Config {
 }
 
 impl SeasonSection {
-    /// The fold's rules; `None` for an unknown perf (refused by `validate`).
+    /// The contest rules (D-62): sessions, time control, exclusions and void windows.
+    fn validate_contest(&self) -> Result<(), String> {
+        if self.sessions.len() > MAX_SESSIONS {
+            return Err(format!("at most {MAX_SESSIONS} sessions"));
+        }
+        parse_sessions(&self.sessions).map_err(|e| e.to_string())?;
+        if let Some(text) = &self.time_control {
+            let control = Control::parse(text).map_err(|e| e.to_string())?;
+            let of_perf = TimeControl::new(control.minutes * 60, control.increment_s)
+                .is_some_and(|tc| Perf::from_name(&self.perf) == Some(tc.perf()));
+            if !of_perf {
+                return Err(format!(
+                    "time_control `{text}` must be a lobby clock (15 s..=3 h, increment at most 180 s) of the season's perf {}",
+                    self.perf
+                ));
+            }
+        }
+        if self.exclude.len() > MAX_EXCLUDE {
+            return Err(format!("at most {MAX_EXCLUDE} excluded users"));
+        }
+        let mut seen = HashSet::with_capacity(self.exclude.len());
+        for user in &self.exclude {
+            if !(1..=MAX_USER_ID).contains(user) || !seen.insert(*user) {
+                return Err(format!(
+                    "exclude: {user} must be a user id in 1..=9007199254740991, listed once"
+                ));
+            }
+        }
+        if self.void.len() > MAX_VOIDS {
+            return Err(format!("at most {MAX_VOIDS} void windows"));
+        }
+        for v in &self.void {
+            let reason_chars = v.reason.chars().count();
+            if v.from_ms >= v.to_ms
+                || v.to_ms > MAX_SAFE_MS
+                || !(1..=MAX_VOID_REASON).contains(&reason_chars)
+                || v.reason.chars().any(char::is_control)
+            {
+                return Err(format!(
+                    "void window {}..{}: from_ms must be below to_ms (at most 9007199254740991) and the reason 1..={MAX_VOID_REASON} characters without control characters",
+                    v.from_ms, v.to_ms
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The fold's rules; `None` for a section `validate` refuses.
     pub fn rules(&self) -> Option<SeasonRules> {
         Some(SeasonRules {
             id: self.id.clone(),
@@ -1091,6 +1193,21 @@ impl SeasonSection {
             pair_day_cap: self.pair_day_cap,
             min_plies: self.min_plies,
             day_offset_ms: self.day_offset_ms,
+            sessions: parse_sessions(&self.sessions).ok()?,
+            time_control: match &self.time_control {
+                Some(text) => Some(Control::parse(text).ok()?),
+                None => None,
+            },
+            exclude: self.exclude.iter().copied().collect(),
+            void: self
+                .void
+                .iter()
+                .map(|v| VoidWindow {
+                    from_ms: v.from_ms,
+                    to_ms: v.to_ms,
+                    reason: v.reason.clone(),
+                })
+                .collect(),
         })
     }
 }
@@ -1570,6 +1687,107 @@ mod tests {
             .collect();
         assert!(matches!(with_seasons(&many), Err(ConfigError::Invalid(_))));
         assert!(is_season_id("A-z_0.9") && !is_season_id("é") && !is_season_id(""));
+    }
+
+    #[test]
+    fn contest_rules_are_read_and_checked() {
+        let text = format!(
+            r#"{SEASON}
+            sessions = ["tue 20:00-22:00", "thu 20:00-22:00", "sat 20:00-22:30", "sun 15:00-17:00"]
+            time_control = "5+3"
+            exclude = [42, 7]
+            [[season.void]]
+            from_ms = 1767300000000
+            to_ms = 1767303600000
+            reason = "server incident #1"
+            "#
+        );
+        let r = &with_seasons(&text).unwrap().season_rules()[0];
+        assert_eq!(
+            r.sessions
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            [
+                "tue 20:00-22:00",
+                "thu 20:00-22:00",
+                "sat 20:00-22:30",
+                "sun 15:00-17:00"
+            ]
+        );
+        assert_eq!(
+            r.time_control.map(|c| c.to_string()).as_deref(),
+            Some("5+3")
+        );
+        assert_eq!(r.exclude.iter().copied().collect::<Vec<_>>(), [7, 42]);
+        assert_eq!(r.void.len(), 1);
+        assert_eq!(r.void[0].reason, "server incident #1");
+        let reload = with_seasons(&format!("{SEASON}amend_final = true"))
+            .unwrap()
+            .season_reload();
+        assert!(reload[0].amend_final && reload[0].rules.id == "s1");
+        assert!(!with_seasons(SEASON).unwrap().season_reload()[0].amend_final);
+        // Absent: no restriction.
+        let plain = &with_seasons(SEASON).unwrap().season_rules()[0];
+        assert!(plain.sessions.is_empty() && plain.time_control.is_none());
+        assert!(plain.exclude.is_empty() && plain.void.is_empty());
+
+        let void = |from: &str, to: &str, reason: &str| {
+            format!(
+                "{SEASON}[[season.void]]\nfrom_ms = {from}\nto_ms = {to}\nreason = \"{reason}\"\n"
+            )
+        };
+        let cases = [
+            format!("{SEASON}sessions = [\"tue 20:00-22:00\", \"tue 21:00-23:00\"]"),
+            format!("{SEASON}sessions = [\"tue 20:00-20:00\"]"),
+            format!("{SEASON}sessions = [\"Tue 20:00-22:00\"]"),
+            format!("{SEASON}sessions = [\"sat 23:00-01:00\", \"sun 00:30-02:00\"]"),
+            format!("{SEASON}time_control = \"5 + 3\""),
+            format!("{SEASON}time_control = \"1+0\""),
+            format!("{SEASON}time_control = \"0+1\""),
+            format!("{SEASON}exclude = [0]"),
+            format!("{SEASON}exclude = [9007199254740992]"),
+            format!("{SEASON}exclude = [5, 5]"),
+            void("2", "2", "x"),
+            void("1", "9007199254740992", "x"),
+            void("1", "2", ""),
+            void("1", "2", "a\\u0007b"),
+            void("1", "2", &"x".repeat(201)),
+        ];
+        for case in &cases {
+            assert!(
+                matches!(with_seasons(case), Err(ConfigError::Invalid(_))),
+                "{case}"
+            );
+        }
+        let many = (0..=MAX_SESSIONS)
+            .map(|i| {
+                format!(
+                    "\"mon {:02}:{:02}-{:02}:{:02}\"",
+                    i / 3,
+                    (i % 3) * 20,
+                    i / 3,
+                    (i % 3) * 20 + 10
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(matches!(
+            with_seasons(&format!("{SEASON}sessions = [{many}]")),
+            Err(ConfigError::Invalid(why)) if why.contains("at most 64 sessions")
+        ));
+        assert!(
+            with_seasons(&format!(
+                "{SEASON}sessions = [\"sat 23:00-01:00\", \"sun 01:00-02:00\"]"
+            ))
+            .is_ok()
+        );
+        assert!(matches!(
+            with_seasons(&format!(
+                "{SEASON}[[season.void]]\nfrom_ms = 1\nto_ms = 2\n"
+            )),
+            Err(ConfigError::Parse(_))
+        ));
     }
 
     #[test]

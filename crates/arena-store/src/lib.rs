@@ -4,6 +4,7 @@
 //! [`EndedGame`] and drives [`Writer::write_batch`], the [`Rotator`] and [`Reader::recover`].
 
 mod archive;
+mod ban;
 mod checkpoint;
 mod config;
 mod conn;
@@ -18,6 +19,7 @@ mod types;
 mod validate;
 mod writer;
 
+pub use ban::BanOp;
 pub use checkpoint::{
     CheckpointHandle, CheckpointKind, CheckpointStats, Checkpointer, TruncatePause,
 };

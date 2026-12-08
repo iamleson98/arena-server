@@ -2,7 +2,7 @@
 //! tickets seek, get paired, play to mate and read the result back through the HTTP API on the
 //! admin listener; revocation, friend challenges, recovery of the live-game index and shedding.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -596,6 +596,107 @@ async fn a_revocation_closes_the_live_socket_and_blocks_the_next_ticket_until_li
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bans_and_their_lifting_survive_a_restart_and_expired_bans_are_pruned() {
+    let world = World::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db = db_path(&dir);
+    let revoke = |admin, user: u64, until: u64| async move {
+        let body = json!({"user": user.to_string(), "until_ms": until}).to_string();
+        let (status, answer) = http(admin, "POST", "/api/v1/revoke", Some(KEY), &body).await;
+        assert_eq!(status, 200, "{answer}");
+    };
+    let first_rt = server_runtime();
+    let first = world.start(&first_rt, &db).await;
+    let soon = unix_ms() + 1_500;
+    revoke(first.admin, 2101, u64::MAX).await;
+    revoke(first.admin, 2102, unix_ms() + 600_000).await;
+    revoke(first.admin, 2103, soon).await;
+    revoke(first.admin, 2104, u64::MAX).await;
+    let (status, lifted) = http(first.admin, "DELETE", "/api/v1/revoke/2104", Some(KEY), "").await;
+    assert_eq!(status, 200);
+    assert!(lifted.contains("\"cleared\":true"), "{lifted}");
+    first.running.shutdown().await;
+    while unix_ms() <= soon {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let second_rt = server_runtime();
+    let second = world.start(&second_rt, &db).await;
+    for user in [2101, 2102] {
+        let mut socket = world.connect(&second.running, user, "banned").await;
+        assert_eq!(socket.close_code().await, 4403, "{user} is still banned");
+    }
+    world.login(&second.running, 2103, "expired").await;
+    world.login(&second.running, 2104, "lifted").await;
+    let stored = second
+        .running
+        .reader
+        .as_ref()
+        .unwrap()
+        .bans(0)
+        .await
+        .unwrap();
+    assert_eq!(
+        stored.iter().map(|(user, _)| *user).collect::<Vec<_>>(),
+        [2101, 2102],
+        "the expired ban was deleted at start"
+    );
+    assert_eq!(stored[0].1, i64::MAX as u64, "for good");
+    let (status, _) = http(second.admin, "DELETE", "/api/v1/revoke/2101", Some(KEY), "").await;
+    assert_eq!(status, 200);
+    second.running.shutdown().await;
+
+    let third_rt = server_runtime();
+    let third = world.start(&third_rt, &db).await;
+    world.login(&third.running, 2101, "lifted").await;
+    let mut socket = world.connect(&third.running, 2102, "banned").await;
+    assert_eq!(socket.close_code().await, 4403);
+    third.running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn more_stored_bans_than_the_cap_are_all_enforced_at_start() {
+    let world = World::new();
+    let dir = tempfile::tempdir().unwrap();
+    let db = db_path(&dir);
+    let first_rt = server_runtime();
+    let first = world.start(&first_rt, &db).await;
+    for user in [2201, 2202, 2203] {
+        let body = json!({"user": user.to_string(), "until_ms": u64::MAX}).to_string();
+        let (status, answer) = http(first.admin, "POST", "/api/v1/revoke", Some(KEY), &body).await;
+        assert_eq!(status, 200, "{answer}");
+    }
+    first.running.shutdown().await;
+
+    let second_rt = server_runtime();
+    let second = world
+        .start_with(&second_rt, &db, |c| c.auth.revocation_cap = 2)
+        .await;
+    for user in [2201, 2202, 2203] {
+        let mut socket = world.connect(&second.running, user, "banned").await;
+        assert_eq!(socket.close_code().await, 4403, "{user} is still banned");
+    }
+    let metrics = second.running.store_metrics.as_ref().unwrap();
+    assert_eq!(
+        metrics
+            .start_bans_over_cap
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+    let (_, text) = http(second.admin, "GET", "/metrics", None, "").await;
+    assert!(text.contains("arena_start_bans_over_cap 1"), "{text}");
+    // A new user is refused while over the cap; replacing a stored ban still works.
+    let body = json!({"user": "2204", "until_ms": u64::MAX}).to_string();
+    let (status, answer) = http(second.admin, "POST", "/api/v1/revoke", Some(KEY), &body).await;
+    assert_eq!(status, 503, "{answer}");
+    assert!(answer.contains("full"));
+    let body = json!({"user": "2201", "until_ms": unix_ms() + 60_000}).to_string();
+    let (status, _) = http(second.admin, "POST", "/api/v1/revoke", Some(KEY), &body).await;
+    assert_eq!(status, 200);
+    second.running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_friend_challenge_link_starts_a_game_once() {
     let world = World::new();
     let dir = tempfile::tempdir().unwrap();
@@ -1133,6 +1234,10 @@ async fn rated_challenges_and_rematches_never_count_for_a_season() {
         pair_day_cap: 10,
         min_plies: 4,
         day_offset_ms: 0,
+        sessions: Vec::new(),
+        time_control: None,
+        exclude: BTreeSet::new(),
+        void: Vec::new(),
     });
     let mut seen = HashMap::new();
     for row in &rows {

@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use arena_core::codec::JournalRec;
 use arena_store::{
-    CommitInfo, EndedGame, RatedGame, RatedResult, RatedSide, RotationBegun, RotationFinished,
-    StoreError,
+    BanOp, CommitInfo, EndedGame, RatedGame, RatedResult, RatedSide, RotationBegun,
+    RotationFinished, StoreError,
 };
 
 use crate::driver::JournalStore;
@@ -40,6 +40,8 @@ pub struct Inner {
     pub finishes: AtomicU32,
     pub reopens: AtomicU32,
     pub pending: Mutex<bool>,
+    /// Ban writes that came back `Ok` (they follow the `writes` mode), one entry per call.
+    pub bans: Mutex<Vec<Vec<BanOp>>>,
 }
 
 /// The handle a test keeps; clones share the script.
@@ -176,5 +178,11 @@ impl JournalStore for Double {
             .pending
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    async fn write_bans(&mut self, ops: &[BanOp]) -> Result<(), StoreError> {
+        outcome(get(&self.0.write), || ()).await?;
+        self.0.bans.lock().unwrap().push(ops.to_vec());
+        Ok(())
     }
 }

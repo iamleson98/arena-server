@@ -51,6 +51,18 @@
 //! Rotation runs in the same task ([`crate::rotate`]); [`DriverHandle::enable_rotation`] turns
 //! it on once recovery is complete.
 //!
+//! # Deny list (D-63)
+//!
+//! The admin API's bans reach the store through the same writer: [`BanWrite`]s queue on a
+//! bounded channel ([`ban_queue`]) that the driver drains after each round of journal batches,
+//! writing at most [`BAN_BATCH`] of them in one transaction and answering each caller once it
+//! committed (or failed). A shard never waits on it, and a failed ban write is not a journal
+//! failure. Its callers are answered `false` at once (the change is in force in memory), but
+//! its operations stay at the head and are written again, before anything newer and with a
+//! doubling back-off, until they land (writes are idempotent); `arena_bans_unstored` counts
+//! them. Held operations and new ones together never exceed [`BAN_BATCH`]: while the head is
+//! full, the queue fills and the API's bounded wait answers `503 not-stored`.
+//!
 //! # Archive backlog
 //!
 //! [`ArchiveBacklog`] tells the season folds (`crate::season_task`) the end time of the oldest
@@ -66,12 +78,12 @@ use std::time::{Duration, Instant};
 use arena_core::codec::JournalRec;
 use arena_core::ids::GameId;
 use arena_store::{
-    CommitInfo, EndedGame, ErrorClass, RatedGame, RatedResult, RotationBegun, RotationFinished,
-    StoreError, Writer,
+    BanOp, CommitInfo, EndedGame, ErrorClass, RatedGame, RatedResult, RotationBegun,
+    RotationFinished, StoreError, Writer,
 };
 use bytes::{Bytes, BytesMut};
 use thiserror::Error;
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{MissedTickBehavior, interval, sleep};
 
@@ -109,6 +121,11 @@ pub trait JournalStore: Send + 'static {
     ) -> impl Future<Output = Result<RotationFinished, StoreError>> + Send + '_;
     /// [`Writer::rotation_pending`].
     fn rotation_pending(&self) -> bool;
+    /// [`Writer::write_bans`].
+    fn write_bans<'a>(
+        &'a mut self,
+        ops: &'a [BanOp],
+    ) -> impl Future<Output = Result<(), StoreError>> + Send + 'a;
 }
 
 impl JournalStore for Writer {
@@ -139,6 +156,33 @@ impl JournalStore for Writer {
     fn rotation_pending(&self) -> bool {
         Writer::rotation_pending(self)
     }
+
+    fn write_bans<'a>(
+        &'a mut self,
+        ops: &'a [BanOp],
+    ) -> impl Future<Output = Result<(), StoreError>> + Send + 'a {
+        Writer::write_bans(self, ops)
+    }
+}
+
+/// Most queued ban writes waiting for the driver; a caller beyond it waits for room.
+pub const BAN_QUEUE: usize = 64;
+/// Most ban writes in one transaction.
+pub const BAN_BATCH: usize = 64;
+
+/// One deny-list change for the store; `done` gets `true` once it committed, `false` if the
+/// write failed (nothing of it is stored). A dropped `done` means the driver stopped first.
+pub struct BanWrite {
+    pub op: BanOp,
+    pub done: oneshot::Sender<bool>,
+}
+
+/// The admin API's end of the deny-list queue.
+pub type BanQueue = mpsc::Sender<BanWrite>;
+
+/// A deny-list queue: the sender for the admin API, the receiver for [`DriverDeps::bans`].
+pub fn ban_queue() -> (BanQueue, mpsc::Receiver<BanWrite>) {
+    mpsc::channel(BAN_QUEUE)
 }
 
 #[derive(Debug, Clone)]
@@ -192,6 +236,8 @@ pub struct DriverDeps {
     pub registry: Arc<Registry>,
     /// Updated around every take and commit of ended games.
     pub backlog: Arc<ArchiveBacklog>,
+    /// Deny-list writes of the admin API ([`ban_queue`]).
+    pub bans: mpsc::Receiver<BanWrite>,
 }
 
 /// The ended games not archived yet, as the season folds see them: the shards' buffers plus
@@ -548,6 +594,11 @@ struct Driver<S: JournalStore> {
     marked_unready: bool,
     rotation_escalated: bool,
     shared: Arc<DriverShared>,
+    /// Ban operations whose write failed, in order: written again before newer ones.
+    unstored: Vec<BanOp>,
+    /// When the unstored bans may be written again, and the next wait after that.
+    ban_retry_at: Option<Instant>,
+    ban_backoff: Duration,
 }
 
 fn to_ended_game(e: Ended) -> EndedGame {
@@ -634,6 +685,9 @@ impl<S: JournalStore> Driver<S> {
             marked_unready: false,
             rotation_escalated: false,
             shared,
+            unstored: Vec::new(),
+            ban_retry_at: None,
+            ban_backoff: Duration::ZERO,
         }
     }
 
@@ -655,8 +709,68 @@ impl<S: JournalStore> Driver<S> {
                 }
                 tokio::task::yield_now().await;
             }
+            self.write_bans().await;
+        }
+        // One last attempt for the bans still unstored, whatever the back-off.
+        self.ban_retry_at = None;
+        self.write_bans().await;
+        if !self.unstored.is_empty() {
+            tracing::error!(
+                bans = self.unstored.len(),
+                "ban changes could not be stored before the stop: a restart undoes them, repeat \
+                 the API calls"
+            );
         }
         Ok(self.final_flush().await)
+    }
+
+    /// Writes the unstored ban operations and the queued ones (at most [`BAN_BATCH`] together)
+    /// in one transaction and answers the queued callers. A failure keeps every operation for
+    /// the next attempt, after the back-off.
+    async fn write_bans(&mut self) {
+        let now = Instant::now();
+        if self.ban_retry_at.is_some_and(|at| now < at) {
+            return;
+        }
+        let mut writes = Vec::new();
+        while self.unstored.len() + writes.len() < BAN_BATCH {
+            match self.deps.bans.try_recv() {
+                Ok(write) => writes.push(write),
+                Err(_) => break,
+            }
+        }
+        if self.unstored.is_empty() && writes.is_empty() {
+            return;
+        }
+        let mut ops = std::mem::take(&mut self.unstored);
+        ops.extend(writes.iter().map(|w| w.op));
+        let committed = match self.writer.write_bans(&ops).await {
+            Ok(()) => {
+                self.ban_retry_at = None;
+                self.ban_backoff = Duration::ZERO;
+                true
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    bans = ops.len(),
+                    "deny-list write failed; in force in memory, written again after a back-off"
+                );
+                self.ban_backoff = (self.ban_backoff * 2)
+                    .max(self.cfg.backoff_initial)
+                    .min(self.cfg.backoff_cap);
+                self.ban_retry_at = Some(Instant::now() + self.ban_backoff);
+                self.unstored = ops;
+                false
+            }
+        };
+        self.deps
+            .metrics
+            .bans_unstored
+            .store(self.unstored.len() as u64, Ordering::Relaxed);
+        for write in writes {
+            let _ = write.done.send(committed);
+        }
     }
 
     /// One iteration: write what the shards produced, advance the rotation. Returns whether
@@ -1082,6 +1196,15 @@ mod tests {
         }
 
         fn start(&self, cfg: DriverConfig, rotation_pending: bool) -> DriverHandle<Double> {
+            self.start_with_bans(cfg, rotation_pending, ban_queue().1)
+        }
+
+        fn start_with_bans(
+            &self,
+            cfg: DriverConfig,
+            rotation_pending: bool,
+            bans: mpsc::Receiver<BanWrite>,
+        ) -> DriverHandle<Double> {
             let (tx, _) = mpsc::channel(16);
             spawn(
                 self.script.store(rotation_pending),
@@ -1097,6 +1220,7 @@ mod tests {
                     supervisor: Supervisor::detached(),
                     registry: Arc::clone(&self.registry),
                     backlog: Arc::clone(&self.backlog),
+                    bans,
                 },
             )
         }
@@ -1171,6 +1295,71 @@ mod tests {
         rig.until("unready", || rig.admission.is_unready()).await;
         assert_eq!(rig.metrics.store_down.load(Ordering::Relaxed), 1);
         assert!(rig.admission.is_shedding(), "sockets are shed as well");
+    }
+
+    #[tokio::test]
+    async fn ban_writes_are_answered_after_their_commit_and_a_failure_is_reported() {
+        let rig = Rig::new();
+        let (queue, bans) = ban_queue();
+        let handle = rig.start_with_bans(cfg(), false, bans);
+        let ban = |op: BanOp| {
+            let (done, answer) = oneshot::channel();
+            (BanWrite { op, done }, answer)
+        };
+        let set = BanOp::Set {
+            user: 7,
+            until_ms: u64::MAX,
+            created_ms: 1,
+        };
+        let (first, first_done) = ban(set);
+        let (second, second_done) = ban(BanOp::Lift { user: 8 });
+        queue.send(first).await.unwrap();
+        queue.send(second).await.unwrap();
+        assert_eq!((first_done.await, second_done.await), (Ok(true), Ok(true)));
+        let written: Vec<BanOp> = rig.script.0.bans.lock().unwrap().concat();
+        assert_eq!(written, vec![set, BanOp::Lift { user: 8 }]);
+
+        // A failing store answers `false`, is not a journal failure, and the operation stays
+        // at the head: it is written again, before newer ones, once the store works.
+        let calls = rig.script.0.bans.lock().unwrap().len();
+        rig.script.writes(Mode::Busy);
+        let (third, third_done) = ban(BanOp::Lift { user: 7 });
+        queue.send(third).await.unwrap();
+        assert_eq!(third_done.await, Ok(false));
+        assert_eq!(rig.metrics.commit_failures_total.load(Ordering::Relaxed), 0);
+        assert_eq!(rig.script.0.bans.lock().unwrap().len(), calls);
+        assert_eq!(rig.metrics.bans_unstored.load(Ordering::Relaxed), 1);
+        rig.script.writes(Mode::Ok);
+        let (fourth, fourth_done) = ban(BanOp::Lift { user: 8 });
+        queue.send(fourth).await.unwrap();
+        assert_eq!(fourth_done.await, Ok(true));
+        let after: Vec<BanOp> = rig.script.0.bans.lock().unwrap()[calls..].concat();
+        assert_eq!(
+            after,
+            vec![BanOp::Lift { user: 7 }, BanOp::Lift { user: 8 }],
+            "the failed write lands first"
+        );
+        assert_eq!(rig.metrics.bans_unstored.load(Ordering::Relaxed), 0);
+
+        // Retried on its own as well, without a newer write to carry it.
+        rig.script.writes(Mode::Busy);
+        let (fifth, fifth_done) = ban(BanOp::Lift { user: 9 });
+        queue.send(fifth).await.unwrap();
+        assert_eq!(fifth_done.await, Ok(false));
+        rig.script.writes(Mode::Ok);
+        rig.until("retried", || {
+            rig.metrics.bans_unstored.load(Ordering::Relaxed) == 0
+        })
+        .await;
+        assert_eq!(
+            rig.script.0.bans.lock().unwrap().last(),
+            Some(&vec![BanOp::Lift { user: 9 }])
+        );
+
+        // A stopped driver drops what is still queued: the caller sees the channel closed.
+        handle.stop().await.unwrap();
+        let (late, late_done) = ban(set);
+        assert!(queue.send(late).await.is_err() || late_done.await.is_err());
     }
 
     #[test]

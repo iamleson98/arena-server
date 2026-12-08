@@ -2,7 +2,8 @@
 //! and validated first and swapped together, so a bad file never leaves the process with a new
 //! keyring and an old certificate (or the reverse). After they are installed, the one lobby
 //! setting that may change while running, `lobby.same_network_rated`, is applied
-//! ([`apply_lobby`]); every other setting needs a restart.
+//! ([`apply_lobby`]), then the seasons' `exclude` and `void` lists
+//! (`season_task::Seasons::reload`, D-62); every other setting needs a restart.
 
 use std::sync::atomic::Ordering::Relaxed;
 

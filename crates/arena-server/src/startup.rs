@@ -2,8 +2,10 @@
 //!
 //! # Start order ([`recover_and_start`])
 //!
-//! 1. lock and open the store (`Store::open`: one instance per database), read the journal
-//!    (`Reader::recover`);
+//! 1. lock and open the store (`Store::open`: one instance per database), delete the bans
+//!    that ended and load the others into the deny list (D-63; all of them, even past
+//!    `auth.revocation_cap`, which is then logged as an error and exported as
+//!    `arena_start_bans_over_cap`), read the journal (`Reader::recover`);
 //! 2. resume the game id generator past every id in the database;
 //! 3. start the shards (no listener yet) and give each its recoveries: `ExpectRecoveries { count }`,
 //!    then every `Recover`; wait until every outcome is known;
@@ -50,8 +52,8 @@ use crate::archive_answer::{self, ArchiveAnswer, ArchiveTask};
 use crate::auth::Auth;
 use crate::backup::{self, BackupHandle, BackupParams, StoreCopier};
 use crate::config::{Config, ConfigError};
-use crate::conn::LiveGames;
-use crate::driver::{self, DriverConfig, DriverDeps, DriverHandle};
+use crate::conn::{LiveGames, unix_ms};
+use crate::driver::{self, BanQueue, DriverConfig, DriverDeps, DriverHandle};
 use crate::expose;
 use crate::journal_double::{CommitDouble, commit_all};
 use crate::lobby::{self, LiveSet, LobbyDeps, LobbyStats, LobbyTask};
@@ -145,6 +147,8 @@ pub struct Running {
     pub reader: Option<Arc<Reader>>,
     /// Driver, rotation, backup and checkpoint series; `None` with the in-memory journal.
     pub store_metrics: Option<Arc<StoreMetrics>>,
+    /// The deny list's way to the store (D-63); `None` with the in-memory journal.
+    pub bans: Option<BanQueue>,
     failures: Failures,
     supervisor: Supervisor,
     journal: Journal,
@@ -344,6 +348,7 @@ pub fn start_memory(config: &Config, params: StartParams) -> Result<Running, Sta
         archive: None,
         reader: None,
         store_metrics: None,
+        bans: None,
         failures,
         supervisor,
         journal: Journal::Memory(double),
@@ -363,11 +368,13 @@ pub async fn recover_and_start(
     let (supervisor, failures) = Supervisor::new();
 
     let Store {
-        writer,
+        mut writer,
         reader,
         checkpointer,
     } = Store::open(&store_cfg).await?;
     let reader = Arc::new(reader);
+    let metrics = StoreMetrics::new(checkpointer.stats());
+    load_bans(&mut writer, &reader, &params.auth, &metrics).await?;
     let recovery = reader.recover().await?;
     let key = config.store.game_id_key;
     let id_gen = match recovery.max_game_id {
@@ -403,7 +410,6 @@ pub async fn recover_and_start(
     server.ctx.admission.set_unready(true);
     archive.attach(Arc::clone(&server.ctx.registry) as Arc<dyn archive_answer::Frames>);
 
-    let metrics = StoreMetrics::new(checkpointer.stats());
     let recovered = recovery.games.len();
     metrics
         .start_recovered_games
@@ -411,13 +417,13 @@ pub async fn recover_and_start(
     let sent = send_recoveries(&server, &reader, &live, recovery.games).await?;
     wait_outcomes(&server, &outcomes, sent).await?;
 
-    let mut writer = writer;
     let repaired = recovery.needs_archive.len();
     repair_needs_archive(&mut writer, &recovery.needs_archive).await?;
     metrics
         .start_repaired_games
         .store(repaired as u64, Ordering::Relaxed);
 
+    let (bans, ban_writes) = driver::ban_queue();
     let driver = driver::spawn(
         writer,
         DriverConfig::from_config(config),
@@ -436,6 +442,7 @@ pub async fn recover_and_start(
             supervisor: supervisor.clone(),
             registry: Arc::clone(&server.ctx.registry),
             backlog: Arc::clone(&server.backlog),
+            bans: ban_writes,
         },
     );
     wait_durable(&server).await?;
@@ -509,6 +516,7 @@ pub async fn recover_and_start(
         archive: Some(archive),
         reader: Some(reader),
         store_metrics: Some(metrics),
+        bans: Some(bans),
         failures,
         supervisor,
         journal: Journal::Store(Box::new(StoreRun {
@@ -522,6 +530,40 @@ pub async fn recover_and_start(
         lobby,
         archive_task: Some(archive_task),
     })
+}
+
+/// Deletes the stored bans that ended and puts the others on the deny list (D-63), before any
+/// socket is accepted. Every stored ban is loaded, even past `auth.revocation_cap`: a ban is
+/// never dropped; the excess is logged as an error and exported
+/// (`arena_start_bans_over_cap`), and new bans are refused until the list is below the cap.
+async fn load_bans(
+    writer: &mut Writer,
+    reader: &Reader,
+    auth: &Auth,
+    metrics: &StoreMetrics,
+) -> Result<(), StartError> {
+    let now = unix_ms();
+    let pruned = writer.prune_bans(now).await?;
+    let bans = reader.bans(now).await?;
+    let list = auth.revocations();
+    for &(user, until_ms) in &bans {
+        list.load(user, until_ms, now);
+    }
+    let over = list.len().saturating_sub(list.cap());
+    metrics
+        .start_bans_over_cap
+        .store(over as u64, Ordering::Relaxed);
+    if over > 0 {
+        tracing::error!(
+            loaded = bans.len(),
+            cap = list.cap(),
+            over,
+            "the store holds more bans in force than auth.revocation_cap: all of them are \
+             enforced, but new bans are refused until bans end or are lifted; raise the cap"
+        );
+    }
+    tracing::info!(loaded = bans.len(), pruned, "deny list read from the store");
+    Ok(())
 }
 
 /// Wraps the lobby's handler: every recovery outcome is counted before it is forwarded.

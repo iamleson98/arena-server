@@ -21,9 +21,17 @@
 //! * **Bounded memory.** The fold bounds itself per player (`arena_core::season`); the names of
 //!   at most [`NAME_CAP`] players are kept, refreshed every [`NAME_TTL`]; rows are pre-rendered
 //!   for the first [`MAX_STANDINGS`] of each list only.
+//! * **Amendments (D-62).** SIGHUP hands the configured seasons to [`Seasons::reload`]. A season
+//!   whose `exclude` or `void` changed (and nothing else) gets the new rules and its task folds
+//!   it again from the boot cursor with them; the previous snapshot is served until the new
+//!   fold has caught up, then replaced (a new `updated_ms` and `revision`, the count of
+//!   amendments). A change of any other field, an added or a removed season is refused and
+//!   logged: it needs a restart. So is an amendment of a season whose standings are already
+//!   final, unless its block sets `amend_final = true` (a deliberate, announced correction).
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use arc_swap::ArcSwapOption;
@@ -31,7 +39,7 @@ use arena_core::season::{Applied, Entry, Missing, SeasonRules, SeasonState, Skip
 use arena_store::{MAX_SEASON_PAGE, StoreError};
 use bytes::{BufMut, Bytes, BytesMut};
 use serde::Serialize;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::time::sleep;
 
 use crate::conn::unix_ms;
@@ -64,20 +72,87 @@ const NAME_BATCH: usize = 500;
 
 /// One configured season: its rules and its latest snapshot (`None` while warming).
 pub struct SeasonBoard {
-    rules: SeasonRules,
+    id: String,
+    /// The rules in force: the configured ones with the latest accepted amendment.
+    rules: Mutex<Arc<SeasonRules>>,
+    /// Bumped by every accepted amendment; the task folds again when it changes.
+    generation: AtomicU64,
+    /// Wakes the task for a replay without waiting for its tail interval.
+    amended: Notify,
     snapshot: ArcSwapOption<SeasonSnapshot>,
+}
+
+/// One configured season as SIGHUP hands it over (`Config::season_reload`).
+#[derive(Debug, Clone)]
+pub struct ConfiguredSeason {
+    pub rules: SeasonRules,
+    /// Amendments may change final standings (`amend_final` of the block).
+    pub amend_final: bool,
+}
+
+/// What [`Seasons::reload`] did with one season.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reload {
+    /// Same rules: nothing to do.
+    Unchanged,
+    /// `exclude` or `void` changed: the season is folded again with them.
+    Replay,
+    /// These frozen fields changed: nothing is applied until a restart.
+    Refused(Vec<&'static str>),
+    /// The standings are final and the block does not set `amend_final`: nothing is applied.
+    RefusedFinal,
+    /// In the configuration but not running: needs a restart.
+    Added,
+    /// Running but no longer in the configuration: keeps running until a restart.
+    Removed,
 }
 
 impl SeasonBoard {
     pub fn new(rules: SeasonRules) -> Self {
         Self {
-            rules,
+            id: rules.id.clone(),
+            rules: Mutex::new(Arc::new(rules)),
+            generation: AtomicU64::new(0),
+            amended: Notify::new(),
             snapshot: ArcSwapOption::empty(),
         }
     }
 
-    pub fn rules(&self) -> &SeasonRules {
-        &self.rules
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The rules in force.
+    pub fn rules(&self) -> Arc<SeasonRules> {
+        Arc::clone(&self.rules.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Takes `rules` if they differ from the rules in force in `exclude` or `void` only, and
+    /// has the task fold the season again with them. Final standings are only amended with
+    /// `amend_final` (a fold turning final right after this check is amended all the same,
+    /// and turns final again once caught up).
+    pub fn amend(&self, rules: SeasonRules, amend_final: bool) -> Reload {
+        let mut current = self.rules.lock().unwrap_or_else(PoisonError::into_inner);
+        let frozen = current.frozen_changes(&rules);
+        if !frozen.is_empty() {
+            return Reload::Refused(frozen);
+        }
+        if **current == rules {
+            return Reload::Unchanged;
+        }
+        if !amend_final && self.snapshot().is_some_and(|s| s.is_final) {
+            return Reload::RefusedFinal;
+        }
+        *current = Arc::new(rules);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        drop(current);
+        self.amended.notify_one();
+        Reload::Replay
+    }
+
+    /// Accepted amendments so far: the `revision` the standings will reach.
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
     }
 
     /// The latest snapshot; `None` until the fold first caught up.
@@ -112,7 +187,56 @@ impl Seasons {
 
     /// The season with this id (ids are unique, `Config::validate`).
     pub fn get(&self, id: &str) -> Option<&Arc<SeasonBoard>> {
-        self.boards.iter().find(|b| b.rules.id == id)
+        self.boards.iter().find(|b| b.id == id)
+    }
+
+    /// SIGHUP: applies the amendable rules of the configured seasons ([`SeasonBoard::amend`])
+    /// and logs what it did with each. Every season is handled on its own: a refused one
+    /// leaves the others' amendments in force.
+    pub fn reload(&self, seasons: Vec<ConfiguredSeason>) -> Vec<(String, Reload)> {
+        let mut report = Vec::new();
+        for board in &self.boards {
+            if !seasons.iter().any(|s| s.rules.id == board.id) {
+                report.push((board.id.clone(), Reload::Removed));
+            }
+        }
+        for season in seasons {
+            let id = season.rules.id.clone();
+            let outcome = match self.get(&id) {
+                Some(board) => board.amend(season.rules, season.amend_final),
+                None => Reload::Added,
+            };
+            report.push((id, outcome));
+        }
+        for (season, outcome) in &report {
+            match outcome {
+                Reload::Unchanged => {}
+                Reload::Replay => tracing::warn!(
+                    %season,
+                    "season exclusions or void windows changed; folding the season again"
+                ),
+                Reload::RefusedFinal => tracing::warn!(
+                    %season,
+                    "the season's standings are final; set amend_final = true in its block to \
+                     amend them, nothing was applied"
+                ),
+                Reload::Refused(fields) => tracing::warn!(
+                    %season,
+                    ?fields,
+                    "season rules are frozen while running; this change needs a restart and \
+                     nothing of it was applied"
+                ),
+                Reload::Added => tracing::warn!(
+                    %season,
+                    "a season was added to the configuration; it starts with the next restart"
+                ),
+                Reload::Removed => tracing::warn!(
+                    %season,
+                    "a season was removed from the configuration; it runs until the next restart"
+                ),
+            }
+        }
+        report
     }
 }
 
@@ -129,7 +253,13 @@ pub enum Place {
 pub struct SeasonSnapshot {
     pub updated_ms: u64,
     pub is_final: bool,
+    /// The amendments the standings were folded with (`SeasonBoard::generation` then).
+    pub revision: u64,
+    /// The rules the standings were folded with.
+    pub rules: Arc<SeasonRules>,
     pub standings: Standings,
+    /// Rows skipped per reason, every reason of `Skip::COUNTED` (zeros included).
+    pub skipped: Vec<(Skip, u64)>,
     names: HashMap<u64, Arc<str>>,
     places: HashMap<u64, Place>,
     /// The public standings up to `"eligible":[`.
@@ -148,22 +278,38 @@ struct SeasonJson<'a> {
 }
 
 #[derive(Serialize)]
-struct RulesJson {
+struct RulesJson<'a> {
     min_games: u32,
     min_opponents: u32,
     max_rd: u16,
     active_days: u32,
     pair_day_cap: u32,
     min_plies: u32,
+    /// Weekly windows of local time; empty: any time.
+    sessions: Vec<String>,
+    /// `"5+3"`; `null`: any clock of the perf.
+    time_control: Option<String>,
+    /// How many players are disqualified (their ids are not published).
+    excluded: usize,
+    /// Spans whose games never count.
+    void: Vec<VoidJson<'a>>,
+}
+
+#[derive(Serialize)]
+struct VoidJson<'a> {
+    from_ms: u64,
+    to_ms: u64,
+    reason: &'a str,
 }
 
 #[derive(Serialize)]
 struct HeadJson<'a> {
     season: SeasonJson<'a>,
-    rules: RulesJson,
+    rules: RulesJson<'a>,
     #[serde(rename = "final")]
     is_final: bool,
     updated_ms: u64,
+    revision: u64,
 }
 
 #[derive(Serialize)]
@@ -229,7 +375,7 @@ fn season_json(rules: &SeasonRules) -> SeasonJson<'_> {
     }
 }
 
-fn rules_json(rules: &SeasonRules) -> RulesJson {
+fn rules_json(rules: &SeasonRules) -> RulesJson<'_> {
     RulesJson {
         min_games: rules.min_games,
         min_opponents: rules.min_opponents,
@@ -237,18 +383,34 @@ fn rules_json(rules: &SeasonRules) -> RulesJson {
         active_days: rules.active_days,
         pair_day_cap: rules.pair_day_cap,
         min_plies: rules.min_plies,
+        sessions: rules.sessions.iter().map(ToString::to_string).collect(),
+        time_control: rules.time_control.map(|c| c.to_string()),
+        excluded: rules.exclude.len(),
+        void: rules
+            .void
+            .iter()
+            .map(|v| VoidJson {
+                from_ms: v.from_ms,
+                to_ms: v.to_ms,
+                reason: &v.reason,
+            })
+            .collect(),
     }
 }
 
 /// `GET /pub/v1/seasons`: every season with its final flag; `None` if it cannot be encoded.
 pub fn render_list(seasons: &Seasons) -> Option<Bytes> {
+    let boards: Vec<(Arc<SeasonRules>, bool)> = seasons
+        .boards
+        .iter()
+        .map(|b| (b.rules(), b.snapshot().is_some_and(|s| s.is_final)))
+        .collect();
     encode(&SeasonListJson {
-        seasons: seasons
-            .boards
+        seasons: boards
             .iter()
-            .map(|b| SeasonListItem {
-                season: season_json(&b.rules),
-                is_final: b.snapshot().is_some_and(|s| s.is_final),
+            .map(|(rules, is_final)| SeasonListItem {
+                season: season_json(rules),
+                is_final: *is_final,
             })
             .collect(),
     })
@@ -258,11 +420,13 @@ impl SeasonSnapshot {
     /// Builds the snapshot and renders its public rows. `names` must hold every player that
     /// has one; the others are shown by id.
     pub fn build(
-        rules: &SeasonRules,
+        rules: Arc<SeasonRules>,
         standings: Standings,
+        skipped: Vec<(Skip, u64)>,
         names: HashMap<u64, Arc<str>>,
         updated_ms: u64,
         is_final: bool,
+        revision: u64,
     ) -> Self {
         let mut places =
             HashMap::with_capacity(standings.eligible.len() + standings.ineligible.len());
@@ -275,14 +439,17 @@ impl SeasonSnapshot {
         let mut snapshot = Self {
             updated_ms,
             is_final,
+            revision,
+            rules,
             standings,
+            skipped,
             names,
             places,
             head: Bytes::new(),
             eligible_rows: Vec::new(),
             progress_rows: Vec::new(),
         };
-        snapshot.head = snapshot.render_head(rules);
+        snapshot.head = snapshot.render_head();
         snapshot.eligible_rows = snapshot
             .standings
             .eligible
@@ -324,12 +491,13 @@ impl SeasonSnapshot {
         snapshot
     }
 
-    fn render_head(&self, rules: &SeasonRules) -> Bytes {
+    fn render_head(&self) -> Bytes {
         let head = HeadJson {
-            season: season_json(rules),
-            rules: rules_json(rules),
+            season: season_json(&self.rules),
+            rules: rules_json(&self.rules),
             is_final: self.is_final,
             updated_ms: self.updated_ms,
+            revision: self.revision,
         };
         let Ok(mut text) = serde_json::to_vec(&head) else {
             return Bytes::new();
@@ -426,6 +594,10 @@ struct NameCache {
 /// [`Fold::step`] and [`Fold::snapshot`] so tests can run it by hand.
 pub struct Fold {
     state: SeasonState,
+    /// The rules of `state`, shared with the snapshots.
+    rules: Arc<SeasonRules>,
+    /// The board's generation these rules are of.
+    revision: u64,
     /// `None` until the boot cursor is read.
     after: Option<u64>,
     names: NameCache,
@@ -439,9 +611,11 @@ pub struct Fold {
 }
 
 impl Fold {
-    pub fn new(rules: SeasonRules) -> Self {
+    pub fn new(rules: Arc<SeasonRules>, revision: u64) -> Self {
         Self {
-            state: SeasonState::new(rules),
+            state: SeasonState::new(SeasonRules::clone(&rules)),
+            rules,
+            revision,
             after: None,
             names: NameCache {
                 names: HashMap::new(),
@@ -549,11 +723,13 @@ impl Fold {
             self.final_ms.get_or_insert(at_ms);
         }
         Ok(Some(SeasonSnapshot::build(
-            self.state.rules(),
+            Arc::clone(&self.rules),
             standings,
+            self.state.skipped().collect(),
             names,
             now_ms,
             is_final,
+            self.revision,
         )))
     }
 
@@ -602,8 +778,17 @@ pub async fn run<S: PubStore>(
     backlog: Arc<ArchiveBacklog>,
     mut stop: watch::Receiver<bool>,
 ) {
-    let mut fold = Fold::new(board.rules().clone());
+    let mut generation = board.generation();
+    let mut fold = Fold::new(board.rules(), generation);
     loop {
+        // An amendment: fold again from the start with the amended rules (D-62). The
+        // generation is read before the rules, so rules amended in between are folded twice,
+        // never missed.
+        let current = board.generation();
+        if current != generation {
+            generation = current;
+            fold = Fold::new(board.rules(), generation);
+        }
         let wait = tokio::select! {
             biased;
             _ = stop.wait_for(|s| *s) => return,
@@ -612,6 +797,7 @@ pub async fn run<S: PubStore>(
         tokio::select! {
             biased;
             _ = stop.wait_for(|s| *s) => return,
+            () = board.amended.notified() => {}
             () = sleep(wait) => {}
         }
     }
@@ -640,7 +826,7 @@ async fn advance<S: PubStore>(
         Ok(None) => {}
         Err(error) => {
             metrics::inc(&gate.metrics().refresh_failures_total);
-            tracing::warn!(%error, season = %board.rules().id, "season fold read failed; retrying");
+            tracing::warn!(%error, season = %board.id(), "season fold read failed; retrying");
         }
     }
     if fold.is_final() {
@@ -655,10 +841,15 @@ async fn advance<S: PubStore>(
 #[derive(Serialize)]
 pub struct AdminStandingsJson<'a> {
     season: SeasonJson<'a>,
-    rules: RulesJson,
+    rules: RulesJson<'a>,
     #[serde(rename = "final")]
     is_final: bool,
     updated_ms: u64,
+    revision: u64,
+    /// An accepted amendment is being folded: newer standings (`revision` + 1 or more) follow.
+    replaying: bool,
+    /// Archived games that did not count, per reason (every reason, zeros included).
+    skipped: BTreeMap<&'static str, u64>,
     eligible: Vec<AdminRowJson>,
     ineligible: Vec<AdminRowJson>,
 }
@@ -692,7 +883,9 @@ fn missing_names(m: Missing) -> Vec<&'static str> {
 
 impl SeasonSnapshot {
     /// The first `limit` of each list, the unranked ones with their missing conditions.
-    pub fn admin_json<'a>(&self, rules: &'a SeasonRules, limit: usize) -> AdminStandingsJson<'a> {
+    /// `generation`: the board's ([`SeasonBoard::generation`]); above `revision` while an
+    /// amendment is being folded.
+    pub fn admin_json(&self, limit: usize, generation: u64) -> AdminStandingsJson<'_> {
         let row = |rank: Option<usize>, e: &Entry, missing: Option<Missing>| AdminRowJson {
             rank,
             u: e.user.to_string(),
@@ -705,10 +898,13 @@ impl SeasonSnapshot {
             missing: missing.map(missing_names),
         };
         AdminStandingsJson {
-            season: season_json(rules),
-            rules: rules_json(rules),
+            season: season_json(&self.rules),
+            rules: rules_json(&self.rules),
             is_final: self.is_final,
             updated_ms: self.updated_ms,
+            revision: self.revision,
+            replaying: generation > self.revision,
+            skipped: self.skipped.iter().map(|(k, n)| (k.name(), *n)).collect(),
             eligible: self
                 .standings
                 .eligible
@@ -730,8 +926,10 @@ impl SeasonSnapshot {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use arena_core::codec::Outcome;
-    use arena_core::season::SeasonRow;
+    use arena_core::season::{Control, SeasonRow, VoidWindow};
     use serde_json::{Value, json};
 
     use super::*;
@@ -755,6 +953,10 @@ mod tests {
             pair_day_cap: 10,
             min_plies: 0,
             day_offset_ms: 0,
+            sessions: Vec::new(),
+            time_control: None,
+            exclude: BTreeSet::new(),
+            void: Vec::new(),
         }
     }
 
@@ -768,6 +970,8 @@ mod tests {
             rated: true,
             flags: 0,
             plies: 40,
+            initial_cs: 18_000,
+            increment_cs: 200,
             start_ms: END - 2 * HOUR + seq,
             end_ms: END - HOUR + seq,
             outcome: Outcome::White,
@@ -792,7 +996,7 @@ mod tests {
             .unwrap()
             .extend([row(1, 1, 2), row(2, 1, 2), row(3, 2, 3)]);
         let gate = gate(store);
-        let mut fold = Fold::new(rules());
+        let mut fold = Fold::new(Arc::new(rules()), 0);
         catch_up(&mut fold, &gate).await;
         let during = END - 30_000;
         let snapshot = fold.snapshot(&gate, during, true).await.unwrap().unwrap();
@@ -848,7 +1052,7 @@ mod tests {
             .extend([row(1, 1, 2), row(2, 1, 2)]);
         let store = Arc::new(store);
         let gate = StoreGate::new(Arc::clone(&store), 1, Arc::new(PubMetrics::default()));
-        let mut fold = Fold::new(rules());
+        let mut fold = Fold::new(Arc::new(rules()), 0);
         catch_up(&mut fold, &gate).await;
         let after = END + FINAL_AFTER_MS;
         let last = fold.snapshot(&gate, after, true).await.unwrap().unwrap();
@@ -901,7 +1105,7 @@ mod tests {
         let gate = gate(FakeStore::open());
         let board = SeasonBoard::new(past);
         let backlog = ArchiveBacklog::new(Vec::new());
-        let mut fold = Fold::new(board.rules().clone());
+        let mut fold = Fold::new(board.rules(), 0);
         // A game that ended before the season's end is still being written.
         backlog.begin_take();
         backlog.end_take(Some(end_ms - 1));
@@ -950,6 +1154,178 @@ mod tests {
         task.await.unwrap();
     }
 
+    fn configured(rules: SeasonRules) -> ConfiguredSeason {
+        ConfiguredSeason {
+            rules,
+            amend_final: false,
+        }
+    }
+
+    #[test]
+    fn a_reload_amends_exclusions_and_void_windows_only() {
+        let seasons = Seasons::new(vec![rules()]);
+        let board = Arc::clone(&seasons.boards()[0]);
+        let s1 = |outcome| vec![("s1".to_owned(), outcome)];
+        assert_eq!(
+            seasons.reload(vec![configured(rules())]),
+            s1(Reload::Unchanged)
+        );
+        let mut amended = rules();
+        amended.exclude.insert(9);
+        amended.void.push(VoidWindow {
+            from_ms: END - 3 * HOUR,
+            to_ms: END - 2 * HOUR,
+            reason: "server incident".to_owned(),
+        });
+        assert_eq!(
+            seasons.reload(vec![configured(amended.clone())]),
+            s1(Reload::Replay)
+        );
+        assert_eq!((board.rules().as_ref(), board.generation()), (&amended, 1));
+        assert_eq!(
+            seasons.reload(vec![configured(amended.clone())]),
+            s1(Reload::Unchanged)
+        );
+
+        // A frozen field refuses the season's whole change, its amendments included.
+        let mut frozen = amended.clone();
+        frozen.exclude.clear();
+        frozen.min_games = 5;
+        frozen.time_control = Some(Control::parse("3+2").unwrap());
+        assert_eq!(
+            seasons.reload(vec![configured(frozen)]),
+            s1(Reload::Refused(vec!["min_games", "time_control"]))
+        );
+        assert_eq!((board.rules().as_ref(), board.generation()), (&amended, 1));
+
+        // Added and removed seasons wait for a restart.
+        let mut other = rules();
+        other.id = "s2".to_owned();
+        assert_eq!(
+            seasons.reload(vec![configured(other)]),
+            vec![
+                ("s1".to_owned(), Reload::Removed),
+                ("s2".to_owned(), Reload::Added)
+            ]
+        );
+        assert!(seasons.get("s2").is_none() && seasons.get("s1").is_some());
+    }
+
+    #[test]
+    fn final_standings_are_amended_only_with_amend_final() {
+        let board = SeasonBoard::new(rules());
+        let state = SeasonState::new(rules());
+        board.publish(SeasonSnapshot::build(
+            board.rules(),
+            state.standings(END),
+            Vec::new(),
+            HashMap::new(),
+            END + FINAL_AFTER_MS,
+            true,
+            0,
+        ));
+        let mut amended = rules();
+        amended.exclude.insert(9);
+        assert_eq!(board.amend(amended.clone(), false), Reload::RefusedFinal);
+        assert_eq!((board.rules().as_ref(), board.generation()), (&rules(), 0));
+        // A frozen field is still refused first, and an unchanged block is not an amendment.
+        let mut frozen = amended.clone();
+        frozen.max_rd = 100;
+        assert_eq!(board.amend(frozen, true), Reload::Refused(vec!["max_rd"]));
+        assert_eq!(board.amend(rules(), false), Reload::Unchanged);
+        assert_eq!(board.amend(amended.clone(), true), Reload::Replay);
+        assert_eq!((board.rules().as_ref(), board.generation()), (&amended, 1));
+        let admin = serde_json::to_value(board.snapshot().unwrap().admin_json(1, 1)).unwrap();
+        assert_eq!(
+            (admin["revision"].clone(), admin["replaying"].clone()),
+            (json!(0), json!(true))
+        );
+    }
+
+    /// The board's snapshot once `want` holds for it (5 s at most).
+    async fn published(
+        board: &SeasonBoard,
+        want: impl Fn(&SeasonSnapshot) -> bool,
+    ) -> Arc<SeasonSnapshot> {
+        for _ in 0..1_000 {
+            if let Some(snapshot) = board.snapshot().filter(|s| want(s)) {
+                return snapshot;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+        panic!("no such snapshot was published");
+    }
+
+    #[tokio::test]
+    async fn an_amended_season_is_folded_again_and_equals_a_fresh_fold() {
+        let rows = vec![
+            row(1, 1, 2),
+            row(2, 1, 9),
+            row(3, 9, 2),
+            row(4, 3, 1),
+            row(5, 2, 3),
+            row(6, 1, 3),
+        ];
+        let store = FakeStore::open();
+        store.rows.lock().unwrap().extend(rows.clone());
+        let store_gate = Arc::new(gate(store));
+        let board = Arc::new(SeasonBoard::new(rules()));
+        let (stop, stopped) = watch::channel(false);
+        let task = tokio::spawn(run(
+            Arc::clone(&board),
+            Arc::clone(&store_gate),
+            Arc::new(ArchiveBacklog::new(Vec::new())),
+            stopped,
+        ));
+        let before = published(&board, |_| true).await;
+        assert!(before.place(9).is_some());
+
+        let mut amended = rules();
+        amended.exclude.insert(9);
+        amended.void.push(VoidWindow {
+            from_ms: rows[3].start_ms,
+            to_ms: rows[3].start_ms + 1,
+            reason: "server incident".to_owned(),
+        });
+        assert_eq!(board.amend(amended.clone(), false), Reload::Replay);
+        let after = published(&board, |s| !s.rules.exclude.is_empty()).await;
+        assert!(after.updated_ms >= before.updated_ms);
+        assert_eq!((before.revision, after.revision), (0, 1));
+        assert!(
+            after.place(9).is_none(),
+            "a disqualified player leaves the table"
+        );
+
+        // The same rows folded from scratch with the amended rules.
+        let fresh_store = FakeStore::open();
+        fresh_store.rows.lock().unwrap().extend(rows);
+        let fresh_gate = gate(fresh_store);
+        let mut fresh = Fold::new(Arc::new(amended), 1);
+        catch_up(&mut fresh, &fresh_gate).await;
+        let expected = fresh
+            .snapshot(&fresh_gate, after.updated_ms, true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.standings, expected.standings);
+        assert_eq!(after.skipped, expected.skipped);
+        let skipped: HashMap<&str, u64> =
+            after.skipped.iter().map(|(k, n)| (k.name(), *n)).collect();
+        assert_eq!((skipped["excluded"], skipped["void"]), (2, 1));
+        let admin = serde_json::to_value(after.admin_json(10, board.generation())).unwrap();
+        assert_eq!(admin["skipped"]["excluded"], 2);
+        assert_eq!(admin["rules"]["excluded"], 1);
+        assert_eq!(admin["rules"]["void"][0]["reason"], "server incident");
+        assert_eq!(
+            (admin["revision"].clone(), admin["replaying"].clone()),
+            (json!(1), json!(false))
+        );
+        let public: Value = serde_json::from_slice(&after.standings_body(1)).unwrap();
+        assert_eq!(public["revision"], 1);
+        stop.send_replace(true);
+        task.await.unwrap();
+    }
+
     #[test]
     fn rendered_bodies_are_json_and_respect_the_limit() {
         let mut state = SeasonState::new(rules());
@@ -957,8 +1333,15 @@ mod tests {
             let _ = state.apply(&row(seq as u64 + 1, w, b));
         }
         let names = HashMap::from([(1, Arc::from("A \"1\""))]);
-        let snapshot =
-            SeasonSnapshot::build(&rules(), state.standings(END - HOUR), names, 7, false);
+        let snapshot = SeasonSnapshot::build(
+            Arc::new(rules()),
+            state.standings(END - HOUR),
+            state.skipped().collect(),
+            names,
+            7,
+            false,
+            0,
+        );
         for limit in [1, 2, MAX_STANDINGS] {
             let body: Value = serde_json::from_slice(&snapshot.standings_body(limit)).unwrap();
             assert!(body["eligible"].as_array().unwrap().len() <= limit);
@@ -980,13 +1363,39 @@ mod tests {
             serde_json::from_slice(&snapshot.player_body("s1", 4).unwrap()).unwrap();
         assert_eq!(pending["rank"], Value::Null);
         assert!(snapshot.player_body("s1", 99).is_none());
-        let admin = serde_json::to_value(snapshot.admin_json(&rules(), 100)).unwrap();
+        let admin = serde_json::to_value(snapshot.admin_json(100, 0)).unwrap();
         assert_eq!(admin["eligible"][0]["rank"], 1);
         assert!(admin["eligible"][0].get("missing").is_none());
         assert_eq!(admin["ineligible"][0]["missing"], json!(["games"]));
+        assert_eq!(
+            admin["skipped"].as_object().unwrap().len(),
+            Skip::COUNTED.len()
+        );
+        assert_eq!(admin["skipped"]["seen"], Value::Null);
+        let head: Value = serde_json::from_slice(&snapshot.standings_body(1)).unwrap();
+        assert_eq!(
+            head["rules"],
+            json!({
+                "min_games": 2, "min_opponents": 1, "max_rd": 500, "active_days": 14,
+                "pair_day_cap": 10, "min_plies": 0, "sessions": [], "time_control": null,
+                "excluded": 0, "void": []
+            })
+        );
+        assert!(
+            head.get("skipped").is_none(),
+            "the skip counts are for the organiser"
+        );
         let empty: Value = serde_json::from_slice(
-            &SeasonSnapshot::build(&rules(), Standings::default(), HashMap::new(), 0, true)
-                .standings_body(10),
+            &SeasonSnapshot::build(
+                Arc::new(rules()),
+                Standings::default(),
+                Vec::new(),
+                HashMap::new(),
+                0,
+                true,
+                0,
+            )
+            .standings_body(10),
         )
         .unwrap();
         assert_eq!(

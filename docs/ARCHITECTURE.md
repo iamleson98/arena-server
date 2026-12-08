@@ -390,9 +390,11 @@ REST in section 6):
 - Shedding: while `journal_age` is high, new sockets get 4503 **except those of users who hold a
   live game** (`conn::LiveGames`, implemented by the lobby): the decision comes after the auth
   frame, so a resume reconnect to a game in progress still gets in. Draining refuses everyone.
-- Deny list: `ConnCtx::revoke_user(user, until_ms)` bans a user (memory only, bounded by
+- Deny list: `ConnCtx::revoke_user(user, until_ms)` bans a user (checked in memory, bounded by
   `auth.revocation_cap`, pruned by time): tickets and resume tokens are refused with 4403 and
-  every live socket of the user is closed with 4403; `clear_revocation` lifts it.
+  every live socket of the user is closed with 4403; `clear_revocation` lifts it. The admin API
+  persists both in the `ban` table (migration 0003) through the journal driver's writer and
+  answers after the commit; the start loads the live bans before the listener opens (D-63).
 - Per socket: at most 16 subscriptions (a 17th `sub` is `err capacity`), counted in the socket
   task; `unsub` goes by game id when the handle cache forgot the game, so a seat can always be
   given up.
@@ -477,7 +479,8 @@ REST in section 6):
 Every key can be overridden as `ARENA__<SECTION>__<KEY>=value` (`ARENA__LIMITS__MAX_SOCKETS=50000`).
 The file holds paths, never secrets. SIGHUP re-reads the certificate, key, keyring and resume key
 files, validates all of them first and swaps them together (a failure of any one keeps all the
-running ones), then applies `lobby.same_network_rated`; other keys need a restart. `arena --check`
+running ones), then applies `lobby.same_network_rated` and the seasons' `exclude` and `void`
+(D-62); other keys need a restart. `arena --check`
 validates the file and the key files and exits. Durations are in milliseconds (`_ms`).
 
 | key | default | meaning |
@@ -519,6 +522,9 @@ validates the file and the key files and exits. Durations are in milliseconds (`
 | `pub.max_http_conns`, `read_concurrency`, `game_cache`, `live_limit` | 2000, 1, 2048, 100 | open browser connections; store reads of cache misses; cached games; rows of `/pub/v1/live` |
 | `pub.lb_min_games`, `lb_max_rd`, `lb_active_days`, `lb_refresh_s` | 20, 110, 30, 60 | leaderboard filters and refresh |
 | `[[season]]` `id`, `name`, `perf`, `start_ms`, `end_ms`, `min_games`, `min_opponents`, `max_rd`, `active_days`, `pair_day_cap`, `min_plies`, `day_offset_ms` | -, -, -, -, -, 30, 10, 110, 14, 2, 10, 25200000 | a season ladder (D-56, PROTOCOL section 8); at most 16; frozen once started |
+| `[[season]]` `sessions`, `time_control` | `[]`, absent | contest rules (D-62): weekly windows of local time `day HH:MM-HH:MM` (at most 64, no overlap; empty: any time) and the exact clock `"M+S"` of the season's perf (absent: any clock); frozen once started |
+| `[[season]]` `exclude`, `[[season.void]]` `from_ms`, `to_ms`, `reason` | `[]`, none | disqualified user ids (at most 10,000) and void windows (at most 256, reason 1..=200 characters); the only season fields SIGHUP applies, by folding the season again (D-62, RUNBOOK section 12) |
+| `[[season]]` `amend_final` | false | lets SIGHUP amend `exclude`/`void` once the standings are final (read at every SIGHUP) |
 | `log.level` | `info` | JSON logs on stdout |
 | `store.path` | required | database file (`<path>.lock`, `-wal`, `-shm` beside it; directory created 0700) |
 | `store.readers`, `rotation_period_ms` | 4, 20000 | read pool size, journal rotation period (D-17b; at least 1000) |
@@ -576,8 +582,8 @@ oversight.
    does.)
 4. **The per-socket handle cache holds 32 handles.** Beyond that the oldest is forgotten: a
    command for it is answered `err gone` and the client resubscribes; leaving never needs it.
-5. **Revocations are memory only.** A restart forgets them; the admin route repeats them. Persist
-   them in the store if bans must survive.
+5. **Revocations made in code are memory only.** `ConnCtx::revoke_user` called directly is not
+   stored; only the admin API's route persists a ban (D-63).
 6. **`Input::ExpectRecoveries` trusts the driver's count.** Announcing more recoveries than are
    sent holds rotation back for good (the journal grows, nothing is lost); there is no timeout.
 7. **A game with an invalid id that cannot be recovered is not archived** (it has no address);

@@ -1,7 +1,8 @@
 //! The `arena` binary: loads the configuration, opens the store, recovers every live game,
 //! starts the shards and the WebSocket listener and runs until SIGTERM or SIGINT. SIGHUP
-//! re-reads the certificate, the key files and the keyring, all or nothing. `arena --check`
-//! validates the configuration and key files and exits.
+//! re-reads the certificate, the key files and the keyring, all or nothing, then applies the
+//! seasons' exclusions and void windows (D-62). `arena --check` validates the configuration and
+//! key files and exits.
 //!
 //! Games are persisted in SQLite (`store.path`). The in-memory journal double exists for
 //! development only: it is used **only** with `--dev-memory-journal` (or
@@ -22,6 +23,7 @@ use arena_server::lobby::LobbyStats;
 use arena_server::registry::NoticeHandler;
 use arena_server::reload::{apply_lobby, reload_keys};
 use arena_server::rest::ApiKey;
+use arena_server::season_task::Seasons;
 use arena_server::startup::{JournalMode, StartParams, recover_and_start, start_memory};
 use arena_server::tls::TlsState;
 use tikv_jemallocator::Jemalloc;
@@ -131,9 +133,16 @@ fn load_keys(config: &Config, boot_ms: u64) -> Result<Keys, BoxError> {
 }
 
 /// SIGHUP: certificate, key, keyring and resume key files again, then
-/// `lobby.same_network_rated`. Everything is validated first and swapped together; a failure of
-/// any one keeps all that is running.
-fn reload(args: &Args, auth: &Auth, tls: &TlsState, lobby: &LobbyStats) -> Result<(), BoxError> {
+/// `lobby.same_network_rated`, then the seasons' `exclude` and `void` (each season on its own,
+/// `Seasons::reload` logs what it applied or refused). The configuration and the key files are
+/// validated first and swapped together; a failure of any one keeps all that is running.
+fn reload(
+    args: &Args,
+    auth: &Auth,
+    tls: &TlsState,
+    lobby: &LobbyStats,
+    seasons: Option<&Seasons>,
+) -> Result<(), BoxError> {
     let config = Config::load(args.config.as_deref(), env_pairs())?;
     reload_keys(&config, auth, tls)?;
     if apply_lobby(&config, lobby) {
@@ -141,6 +150,9 @@ fn reload(args: &Args, auth: &Auth, tls: &TlsState, lobby: &LobbyStats) -> Resul
             same_network_rated = config.lobby.same_network_rated,
             "lobby.same_network_rated changed"
         );
+    }
+    if let Some(seasons) = seasons {
+        seasons.reload(config.season_reload());
     }
     Ok(())
 }
@@ -221,8 +233,14 @@ async fn serve(config: Config, args: Args) -> Result<(), BoxError> {
     let mut int = signal(SignalKind::interrupt())?;
     loop {
         tokio::select! {
-            _ = hup.recv() => match reload(&args, &auth, &tls, &running.lobby_stats) {
-                Ok(()) => tracing::info!("reloaded certificate, key, keyring, resume keys and lobby.same_network_rated"),
+            _ = hup.recv() => match reload(
+                &args,
+                &auth,
+                &tls,
+                &running.lobby_stats,
+                running.server.public().map(|p| p.seasons().as_ref()),
+            ) {
+                Ok(()) => tracing::info!("reloaded certificate, key, keyring, resume keys, lobby.same_network_rated and season amendments"),
                 Err(error) => tracing::warn!(%error, "reload failed, nothing was changed"),
             },
             _ = term.recv() => break,

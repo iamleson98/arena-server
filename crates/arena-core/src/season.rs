@@ -10,8 +10,19 @@
 //!
 //! Memory per player is bounded: the distinct-opponent set stops growing at `min_opponents`,
 //! and per-pair game counts are kept only for the newest two local days.
+//!
+//! Contest rules (D-62): weekly session windows of local time ([`Session`]), one exact clock
+//! ([`Control`]), disqualified players ([`SeasonRules::exclude`]) and void windows
+//! ([`VoidWindow`]). The last two may be amended after the start; the caller then folds the
+//! season again from scratch with the amended rules ([`SeasonRules::frozen_changes`]).
 
-use std::{cmp::Ordering, collections::HashMap};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeSet, HashMap},
+    fmt,
+};
+
+use thiserror::Error;
 
 use crate::{
     codec::{FLAG_CHALLENGE, FLAG_REMATCH, Outcome},
@@ -20,9 +31,205 @@ use crate::{
 
 /// One day in milliseconds.
 pub const DAY_MS: u64 = 86_400_000;
+/// One week in milliseconds.
+pub const WEEK_MS: u64 = 7 * DAY_MS;
+/// Minutes in a day.
+const DAY_MIN: u32 = 1_440;
+/// Minutes in a week.
+const WEEK_MIN: u32 = 7 * DAY_MIN;
+/// Days from a Monday to 1970-01-01, a Thursday.
+const EPOCH_WEEKDAY: u64 = 3;
+/// Day names of a [`Session`], Monday first.
+const DAYS: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+/// Longest initial time of a [`Control`], in minutes.
+const MAX_CONTROL_MIN: u32 = 180;
+/// Longest increment of a [`Control`], in seconds.
+const MAX_CONTROL_INC_S: u32 = 180;
 
-/// The rules of one season. Frozen once the season has started: changing them changes every
-/// standing retroactively.
+/// A contest rule that cannot be read.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum RuleError {
+    #[error(
+        "session `{0}`: expected `day HH:MM-HH:MM` with day mon, tue, wed, thu, fri, sat or sun, \
+         hours 00..=23 and minutes 00..=59 (an end not after the start is on the next day)"
+    )]
+    Session(String),
+    #[error("session `{0}` is empty: its start and end are the same time")]
+    EmptySession(String),
+    #[error("sessions `{0}` and `{1}` overlap")]
+    Overlap(String, String),
+    #[error(
+        "time control `{0}`: expected `minutes+seconds` such as `5+3`, minutes 0..=180, \
+         seconds 0..=180, plain decimal numbers"
+    )]
+    Control(String),
+}
+
+/// A weekly window of local time (`day_offset_ms` from UTC, no daylight saving) in which a
+/// counted game must start: `"sat 20:00-22:30"`. The start is inclusive, the end exclusive. An
+/// end at or before the start is on the next day (`"sat 23:00-01:00"` runs into Sunday,
+/// `"sun 22:00-00:00"` ends at Monday midnight), so a window is 1 minute to 23 h 59 min long.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Session {
+    /// Minutes from local Monday 00:00 to the start.
+    start_min: u32,
+    /// Length in minutes, `1..DAY_MIN`.
+    len_min: u32,
+}
+
+/// `HH:MM` with two digits each, hours `00..=23`, minutes `00..=59`: minutes since midnight.
+fn clock_minutes(text: &str) -> Option<u32> {
+    let (hours, minutes) = text.split_once(':')?;
+    let two = |part: &str| {
+        (part.len() == 2 && part.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| part.parse::<u32>().ok())
+            .flatten()
+    };
+    let (h, m) = (two(hours)?, two(minutes)?);
+    (h < 24 && m < 60).then_some(h * 60 + m)
+}
+
+/// The milliseconds since local Monday 00:00 of a UTC time.
+fn week_ms(utc_ms: u64, day_offset_ms: i64) -> u64 {
+    let local = i128::from(utc_ms) + i128::from(day_offset_ms) + i128::from(EPOCH_WEEKDAY * DAY_MS);
+    // rem_euclid of a positive modulus is in 0..WEEK_MS.
+    u64::try_from(local.rem_euclid(i128::from(WEEK_MS))).unwrap_or(0)
+}
+
+impl Session {
+    /// Reads `day HH:MM-HH:MM` exactly (lower-case day, one space, no seconds).
+    pub fn parse(text: &str) -> Result<Self, RuleError> {
+        let bad = || RuleError::Session(text.to_owned());
+        let (day, times) = text.split_once(' ').ok_or_else(bad)?;
+        let day = DAYS.iter().position(|d| *d == day).ok_or_else(bad)?;
+        let (from, to) = times.split_once('-').ok_or_else(bad)?;
+        let (from, to) = (
+            clock_minutes(from).ok_or_else(bad)?,
+            clock_minutes(to).ok_or_else(bad)?,
+        );
+        if from == to {
+            return Err(RuleError::EmptySession(text.to_owned()));
+        }
+        let day = u32::try_from(day).map_err(|_| bad())?;
+        Ok(Self {
+            start_min: day * DAY_MIN + from,
+            len_min: (to + DAY_MIN - from) % DAY_MIN,
+        })
+    }
+
+    /// Does the window hold this UTC time?
+    pub fn contains(&self, utc_ms: u64, day_offset_ms: i64) -> bool {
+        let start = u64::from(self.start_min) * 60_000;
+        (week_ms(utc_ms, day_offset_ms) + WEEK_MS - start) % WEEK_MS
+            < u64::from(self.len_min) * 60_000
+    }
+
+    /// Do two windows share a minute (a window may run past Sunday into Monday)?
+    pub fn overlaps(&self, other: &Session) -> bool {
+        let after = |a: &Session, b: &Session| (b.start_min + WEEK_MIN - a.start_min) % WEEK_MIN;
+        after(self, other) < self.len_min || after(other, self) < other.len_min
+    }
+}
+
+/// The canonical text, as [`Session::parse`] reads it.
+impl fmt::Display for Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let day = DAYS
+            .get(usize::try_from(self.start_min / DAY_MIN).unwrap_or(0))
+            .copied()
+            .unwrap_or("mon");
+        let from = self.start_min % DAY_MIN;
+        let to = (from + self.len_min) % DAY_MIN;
+        write!(
+            f,
+            "{day} {:02}:{:02}-{:02}:{:02}",
+            from / 60,
+            from % 60,
+            to / 60,
+            to % 60
+        )
+    }
+}
+
+/// Reads every session and refuses overlapping ones. An empty list means no restriction.
+pub fn parse_sessions<S: AsRef<str>>(texts: &[S]) -> Result<Vec<Session>, RuleError> {
+    let mut out: Vec<Session> = Vec::with_capacity(texts.len());
+    for text in texts {
+        let session = Session::parse(text.as_ref())?;
+        if let Some(earlier) = out.iter().find(|s| s.overlaps(&session)) {
+            return Err(RuleError::Overlap(earlier.to_string(), session.to_string()));
+        }
+        out.push(session);
+    }
+    Ok(out)
+}
+
+/// The exact clock of counted games: `"5+3"` is 5 minutes and 3 seconds per move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Control {
+    pub minutes: u32,
+    pub increment_s: u32,
+}
+
+impl Control {
+    /// Reads `minutes+seconds` exactly: plain decimal numbers (no sign, no leading zero),
+    /// minutes `0..=180`, seconds `0..=180`.
+    pub fn parse(text: &str) -> Result<Self, RuleError> {
+        let bad = || RuleError::Control(text.to_owned());
+        let number = |part: &str, max: u32| {
+            let plain = !part.is_empty()
+                && part.len() <= 3
+                && part.bytes().all(|b| b.is_ascii_digit())
+                && (part == "0" || !part.starts_with('0'));
+            plain
+                .then(|| part.parse::<u32>().ok())
+                .flatten()
+                .filter(|n| *n <= max)
+        };
+        let (minutes, increment) = text.split_once('+').ok_or_else(bad)?;
+        Ok(Self {
+            minutes: number(minutes, MAX_CONTROL_MIN).ok_or_else(bad)?,
+            increment_s: number(increment, MAX_CONTROL_INC_S).ok_or_else(bad)?,
+        })
+    }
+
+    /// Initial time in centiseconds, as [`SeasonRow::initial_cs`].
+    pub fn initial_cs(self) -> u32 {
+        self.minutes * 6_000
+    }
+
+    /// Increment in centiseconds, as [`SeasonRow::increment_cs`].
+    pub fn increment_cs(self) -> u32 {
+        self.increment_s * 100
+    }
+}
+
+/// The canonical text, as [`Control::parse`] reads it.
+impl fmt::Display for Control {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}+{}", self.minutes, self.increment_s)
+    }
+}
+
+/// A span whose games never count (a server incident, declared by the organiser): a game that
+/// started at or after `from_ms` and before `to_ms` (UTC ms).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoidWindow {
+    pub from_ms: u64,
+    pub to_ms: u64,
+    /// Why, as published with the standings.
+    pub reason: String,
+}
+
+impl VoidWindow {
+    pub fn contains(&self, ms: u64) -> bool {
+        (self.from_ms..self.to_ms).contains(&ms)
+    }
+}
+
+/// The rules of one season. Frozen once the season has started (changing them changes every
+/// standing retroactively), except [`exclude`](Self::exclude) and [`void`](Self::void), which
+/// the organiser amends by design and which take effect by folding the season again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeasonRules {
     pub id: String,
@@ -48,6 +255,60 @@ pub struct SeasonRules {
     pub min_plies: u32,
     /// Offset of the local day from UTC in milliseconds (UTC+7 is `25_200_000`).
     pub day_offset_ms: i64,
+    /// Weekly windows of local time a counted game started in, never overlapping; empty: any
+    /// time.
+    pub sessions: Vec<Session>,
+    /// The exact clock of counted games; `None`: any clock of the perf.
+    pub time_control: Option<Control>,
+    /// Disqualified users: no game they played counts, for either side. Amendable.
+    pub exclude: BTreeSet<u64>,
+    /// Spans whose games never count. Amendable.
+    pub void: Vec<VoidWindow>,
+}
+
+impl SeasonRules {
+    /// The frozen fields that differ between `self` and `other` (everything but `exclude` and
+    /// `void`); empty when `other` is only an amendment of `self`.
+    pub fn frozen_changes(&self, other: &SeasonRules) -> Vec<&'static str> {
+        // Destructured in full: a new field does not compile until it is listed here.
+        let SeasonRules {
+            id,
+            name,
+            perf,
+            start_ms,
+            end_ms,
+            min_games,
+            min_opponents,
+            max_rd,
+            active_days,
+            pair_day_cap,
+            min_plies,
+            day_offset_ms,
+            sessions,
+            time_control,
+            exclude: _,
+            void: _,
+        } = self;
+        [
+            (*id != other.id, "id"),
+            (*name != other.name, "name"),
+            (*perf != other.perf, "perf"),
+            (*start_ms != other.start_ms, "start_ms"),
+            (*end_ms != other.end_ms, "end_ms"),
+            (*min_games != other.min_games, "min_games"),
+            (*min_opponents != other.min_opponents, "min_opponents"),
+            (*max_rd != other.max_rd, "max_rd"),
+            (*active_days != other.active_days, "active_days"),
+            (*pair_day_cap != other.pair_day_cap, "pair_day_cap"),
+            (*min_plies != other.min_plies, "min_plies"),
+            (*day_offset_ms != other.day_offset_ms, "day_offset_ms"),
+            (*sessions != other.sessions, "sessions"),
+            (*time_control != other.time_control, "time_control"),
+        ]
+        .into_iter()
+        .filter_map(|(changed, field)| changed.then_some(field))
+        .collect()
+    }
 }
 
 /// What the fold reads of one archived game (`Reader::season_rows`).
@@ -63,6 +324,9 @@ pub struct SeasonRow {
     /// [`CreateRec::flags`](crate::codec::CreateRec::flags).
     pub flags: u8,
     pub plies: u32,
+    /// The clock of the game, in centiseconds.
+    pub initial_cs: u32,
+    pub increment_cs: u32,
     pub start_ms: u64,
     pub end_ms: u64,
     pub outcome: Outcome,
@@ -79,19 +343,72 @@ pub enum Skip {
     NoResult,
     /// Another perf than the season's.
     OtherPerf,
+    /// Another clock than the season's `time_control`.
+    OtherControl,
     /// Started before the season or ended at or after its end.
     OutsideWindow,
+    /// Started inside a void window.
+    Void,
+    /// Started outside every session window.
+    OutsideSession,
     /// From a challenge or a rematch.
     Origin,
     /// Fewer plies than `min_plies`.
     Short,
     /// Both sides are the same user.
     SelfPlay,
+    /// A side is a disqualified user.
+    Excluded,
     /// The pair already played `pair_day_cap` counted games that local day.
     PairCap,
     /// The Glicko-2 update refused the input (never happens from season ratings, which always
     /// validate; kept total so a bad row can never poison the fold).
     Rating,
+}
+
+impl Skip {
+    /// Every reason a row read for the first time can be skipped for (not [`Skip::Seen`]), in
+    /// the order the rules are checked.
+    pub const COUNTED: [Skip; 13] = [
+        Skip::Unrated,
+        Skip::NoResult,
+        Skip::OtherPerf,
+        Skip::OtherControl,
+        Skip::OutsideWindow,
+        Skip::Void,
+        Skip::OutsideSession,
+        Skip::Origin,
+        Skip::Short,
+        Skip::SelfPlay,
+        Skip::Excluded,
+        Skip::PairCap,
+        Skip::Rating,
+    ];
+
+    /// The reason's name in the standings (`skipped`).
+    pub const fn name(self) -> &'static str {
+        match self {
+            Skip::Seen => "seen",
+            Skip::Unrated => "unrated",
+            Skip::NoResult => "no_result",
+            Skip::OtherPerf => "other_perf",
+            Skip::OtherControl => "other_control",
+            Skip::OutsideWindow => "outside_window",
+            Skip::Void => "void",
+            Skip::OutsideSession => "outside_session",
+            Skip::Origin => "origin",
+            Skip::Short => "short",
+            Skip::SelfPlay => "self_play",
+            Skip::Excluded => "excluded",
+            Skip::PairCap => "pair_cap",
+            Skip::Rating => "rating",
+        }
+    }
+
+    /// Position in [`Skip::COUNTED`]; `None` for [`Skip::Seen`].
+    fn slot(self) -> Option<usize> {
+        Skip::COUNTED.iter().position(|s| *s == self)
+    }
 }
 
 /// The result of [`SeasonState::apply`].
@@ -168,6 +485,8 @@ pub struct SeasonState {
     rules: SeasonRules,
     last_seq: u64,
     counted: u64,
+    /// Rows skipped per reason, by position in [`Skip::COUNTED`].
+    skipped: [u64; Skip::COUNTED.len()],
     players: HashMap<u64, Player>,
     /// Counted games per `(lower user, higher user, local day)`, for the two newest local days.
     pairs: HashMap<(u64, u64, i64), u32>,
@@ -200,6 +519,7 @@ impl SeasonState {
             rules,
             last_seq: 0,
             counted: 0,
+            skipped: [0; Skip::COUNTED.len()],
             players: HashMap::new(),
             pairs: HashMap::new(),
             newest_day: i64::MIN,
@@ -218,6 +538,12 @@ impl SeasonState {
     /// Games counted so far.
     pub fn counted(&self) -> u64 {
         self.counted
+    }
+
+    /// Rows skipped so far per reason, every reason of [`Skip::COUNTED`] in its order (zeros
+    /// included). A row delivered twice is skipped once.
+    pub fn skipped(&self) -> impl Iterator<Item = (Skip, u64)> + '_ {
+        Skip::COUNTED.into_iter().zip(self.skipped.iter().copied())
     }
 
     /// The local day (days since the epoch, shifted by `day_offset_ms`) of a UTC time.
@@ -245,7 +571,12 @@ impl SeasonState {
                 self.counted += 1;
                 Applied::Counted
             }
-            Err(skip) => Applied::Skipped(skip),
+            Err(skip) => {
+                if let Some(n) = skip.slot().and_then(|i| self.skipped.get_mut(i)) {
+                    *n += 1;
+                }
+                Applied::Skipped(skip)
+            }
         }
     }
 
@@ -258,8 +589,24 @@ impl SeasonState {
         if row.perf != rules.perf {
             return Err(Skip::OtherPerf);
         }
+        if rules.time_control.is_some_and(|c| {
+            c.initial_cs() != row.initial_cs || c.increment_cs() != row.increment_cs
+        }) {
+            return Err(Skip::OtherControl);
+        }
         if row.start_ms < rules.start_ms || row.end_ms >= rules.end_ms {
             return Err(Skip::OutsideWindow);
+        }
+        if rules.void.iter().any(|v| v.contains(row.start_ms)) {
+            return Err(Skip::Void);
+        }
+        if !rules.sessions.is_empty()
+            && !rules
+                .sessions
+                .iter()
+                .any(|s| s.contains(row.start_ms, rules.day_offset_ms))
+        {
+            return Err(Skip::OutsideSession);
         }
         if row.flags & (FLAG_CHALLENGE | FLAG_REMATCH) != 0 {
             return Err(Skip::Origin);
@@ -269,6 +616,9 @@ impl SeasonState {
         }
         if row.white == row.black {
             return Err(Skip::SelfPlay);
+        }
+        if rules.exclude.contains(&row.white) || rules.exclude.contains(&row.black) {
+            return Err(Skip::Excluded);
         }
         let day = self.local_day(row.end_ms);
         let pair = (row.white.min(row.black), row.white.max(row.black), day);
@@ -365,6 +715,10 @@ mod tests {
             pair_day_cap: 2,
             min_plies: 10,
             day_offset_ms: OFFSET,
+            sessions: Vec::new(),
+            time_control: None,
+            exclude: BTreeSet::new(),
+            void: Vec::new(),
         }
     }
 
@@ -379,6 +733,8 @@ mod tests {
             rated: true,
             flags: 0,
             plies: 40,
+            initial_cs: 30_000,
+            increment_cs: 200,
             start_ms: end_ms - 600_000,
             end_ms,
             outcome,
@@ -676,6 +1032,238 @@ mod tests {
         );
     }
 
+    const HOUR: u64 = 3_600_000;
+
+    #[test]
+    fn sessions_are_read_strictly_and_print_back_the_same() {
+        for text in [
+            "tue 20:00-22:00",
+            "sat 23:00-01:00",
+            "sun 22:00-00:00",
+            "mon 00:00-23:59",
+            "thu 00:01-00:00",
+        ] {
+            assert_eq!(Session::parse(text).unwrap().to_string(), text);
+        }
+        assert_eq!(
+            Session::parse("sat 23:00-01:00").unwrap(),
+            Session {
+                start_min: 5 * DAY_MIN + 23 * 60,
+                len_min: 120
+            }
+        );
+        for text in [
+            "",
+            "Tue 20:00-22:00",
+            "tuesday 20:00-22:00",
+            "tue  20:00-22:00",
+            "tue 20:00 - 22:00",
+            "tue 20:00-22:00 ",
+            " tue 20:00-22:00",
+            "tue 8:00-10:00",
+            "tue 24:00-01:00",
+            "tue 20:60-21:00",
+            "tue 20:00",
+            "tue 20:00-22:00-23:00",
+            "tue 20:00:00-22:00",
+            "tue +1:00-02:00",
+            "tue 2O:00-22:00",
+        ] {
+            assert_eq!(
+                Session::parse(text),
+                Err(RuleError::Session(text.to_owned())),
+                "{text:?}"
+            );
+        }
+        assert_eq!(
+            Session::parse("tue 20:00-20:00"),
+            Err(RuleError::EmptySession("tue 20:00-20:00".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_session_holds_local_times_from_its_start_to_before_its_end_every_week() {
+        // START is a Wednesday 00:00 UTC, 07:00 at UTC+7: local Monday 00:00 is 2 days 7 h
+        // earlier.
+        let monday = START - 2 * DAY_MS - 7 * HOUR;
+        assert_eq!(week_ms(monday, OFFSET), 0);
+        let evening = Session::parse("tue 20:00-22:00").unwrap();
+        let tue_20 = monday + DAY_MS + 20 * HOUR;
+        assert!(evening.contains(tue_20, OFFSET));
+        assert!(evening.contains(tue_20 + 2 * HOUR - 1, OFFSET));
+        assert!(
+            !evening.contains(tue_20 + 2 * HOUR, OFFSET),
+            "end is exclusive"
+        );
+        assert!(!evening.contains(tue_20 - 1, OFFSET));
+        assert!(evening.contains(tue_20 + 3 * WEEK_MS, OFFSET), "every week");
+        assert!(!evening.contains(tue_20, 0), "the offset moves the window");
+
+        // A window crossing midnight, and one crossing from Sunday into Monday.
+        let late = Session::parse("sat 23:00-01:00").unwrap();
+        let sat_23 = monday + 5 * DAY_MS + 23 * HOUR;
+        assert!(late.contains(sat_23, OFFSET) && late.contains(sat_23 + 2 * HOUR - 1, OFFSET));
+        assert!(!late.contains(sat_23 + 2 * HOUR, OFFSET) && !late.contains(sat_23 - 1, OFFSET));
+        let wrap = Session::parse("sun 23:00-01:00").unwrap();
+        assert!(wrap.contains(monday + 30 * 60_000, OFFSET), "Monday 00:30");
+        assert!(
+            wrap.contains(monday + 7 * DAY_MS - 30 * 60_000, OFFSET),
+            "Sunday 23:30"
+        );
+        assert!(!wrap.contains(monday + HOUR, OFFSET));
+        assert!(!wrap.contains(monday + 7 * DAY_MS - HOUR - 1, OFFSET));
+    }
+
+    #[test]
+    fn overlapping_sessions_are_refused_and_touching_ones_are_not() {
+        assert_eq!(parse_sessions::<&str>(&[]), Ok(Vec::new()));
+        let week = [
+            "tue 20:00-22:00",
+            "thu 20:00-22:00",
+            "sat 20:00-22:30",
+            "sun 15:00-17:00",
+        ];
+        assert_eq!(parse_sessions(&week).unwrap().len(), 4);
+        assert!(parse_sessions(&["sun 23:00-01:00", "mon 01:00-02:00", "sun 22:00-23:00"]).is_ok());
+        for (a, b) in [
+            ("tue 20:00-22:00", "tue 20:00-22:00"),
+            ("tue 20:00-22:00", "tue 21:59-23:00"),
+            ("tue 21:00-21:30", "tue 20:00-22:00"),
+            ("sun 23:00-01:00", "mon 00:30-02:00"),
+            ("mon 00:30-02:00", "sun 23:00-01:00"),
+            ("sat 23:00-01:00", "sun 00:59-03:00"),
+        ] {
+            assert_eq!(
+                parse_sessions(&[a, b]),
+                Err(RuleError::Overlap(a.to_owned(), b.to_owned())),
+                "{a} / {b}"
+            );
+        }
+        assert!(matches!(
+            parse_sessions(&["tue 20:00-22:00", "nope"]),
+            Err(RuleError::Session(_))
+        ));
+    }
+
+    #[test]
+    fn time_controls_are_read_strictly() {
+        let c = Control::parse("5+3").unwrap();
+        assert_eq!((c.initial_cs(), c.increment_cs()), (30_000, 300));
+        assert_eq!(c.to_string(), "5+3");
+        assert_eq!(Control::parse("0+1").unwrap().initial_cs(), 0);
+        assert!(Control::parse("180+180").is_ok());
+        for text in [
+            "", "5", "5+", "+3", "5 +3", "5+ 3", "05+3", "5+03", "181+0", "5+181", "-5+3", "5+3+1",
+            "5.5+3", "5+3s", "1000+0",
+        ] {
+            assert_eq!(
+                Control::parse(text),
+                Err(RuleError::Control(text.to_owned())),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn contest_rules_skip_games_and_every_skip_is_counted() {
+        let mut r = rules();
+        // at(h) is Wednesday 07:00 local plus h hours; row() starts 10 minutes before its end.
+        r.sessions = parse_sessions(&["wed 07:00-12:00"]).unwrap();
+        r.time_control = Some(Control::parse("5+2").unwrap());
+        r.exclude = BTreeSet::from([9]);
+        r.void = vec![VoidWindow {
+            from_ms: at(3),
+            to_ms: at(4),
+            reason: "server incident".into(),
+        }];
+        let mut s = SeasonState::new(r);
+        let base = row(1, 1, 2, Outcome::White, at(1));
+        assert_eq!(s.apply(&base), Applied::Counted);
+        let cases = [
+            (
+                SeasonRow {
+                    increment_cs: 300,
+                    ..base
+                },
+                Skip::OtherControl,
+            ),
+            (
+                SeasonRow {
+                    initial_cs: 18_000,
+                    ..base
+                },
+                Skip::OtherControl,
+            ),
+            (row(0, 1, 2, Outcome::White, at(3) + 600_000), Skip::Void),
+            (
+                row(0, 1, 2, Outcome::White, at(4) + 600_000 - 1),
+                Skip::Void,
+            ),
+            (row(0, 1, 2, Outcome::White, at(6)), Skip::OutsideSession),
+            (row(0, 9, 2, Outcome::White, at(2)), Skip::Excluded),
+            (row(0, 2, 9, Outcome::Black, at(2)), Skip::Excluded),
+            // Void and excluded: the first rule in order names it.
+            (row(0, 9, 2, Outcome::White, at(3) + 600_000), Skip::Void),
+        ];
+        for (i, (r, skip)) in cases.iter().enumerate() {
+            let r = SeasonRow {
+                feed_seq: i as u64 + 2,
+                ..*r
+            };
+            assert_eq!(s.apply(&r), Applied::Skipped(*skip), "case {i}");
+        }
+        // Just after the void window and just inside the session still count.
+        assert_eq!(
+            s.apply(&row(20, 1, 3, Outcome::Draw, at(4) + 600_000)),
+            Applied::Counted
+        );
+        assert_eq!(s.counted(), 2);
+        assert!(
+            !s.players.contains_key(&9),
+            "a disqualified player is never rated"
+        );
+        assert_eq!(s.players[&2].rating.nb, 1, "nor are games against them");
+        let skipped: HashMap<&str, u64> = s
+            .skipped()
+            .filter(|(_, n)| *n > 0)
+            .map(|(k, n)| (k.name(), n))
+            .collect();
+        assert_eq!(
+            skipped,
+            HashMap::from([
+                ("other_control", 2),
+                ("void", 3),
+                ("outside_session", 1),
+                ("excluded", 2)
+            ])
+        );
+        assert_eq!(s.skipped().count(), Skip::COUNTED.len());
+        // A row seen again is not counted as skipped twice.
+        let _ = s.apply(&row(5, 1, 2, Outcome::White, at(6)));
+        assert_eq!(s.skipped().map(|(_, n)| n).sum::<u64>(), 8);
+    }
+
+    #[test]
+    fn only_exclusions_and_void_windows_are_amendments() {
+        let r = rules();
+        let mut amended = r.clone();
+        amended.exclude.insert(7);
+        amended.void.push(VoidWindow {
+            from_ms: 1,
+            to_ms: 2,
+            reason: "x".into(),
+        });
+        assert!(r.frozen_changes(&amended).is_empty());
+        let mut changed = amended.clone();
+        changed.sessions = parse_sessions(&["mon 10:00-11:00"]).unwrap();
+        changed.time_control = Some(Control::parse("5+3").unwrap());
+        changed.min_games += 1;
+        assert_eq!(
+            r.frozen_changes(&changed),
+            vec!["min_games", "sessions", "time_control"]
+        );
+    }
+
     fn arb_rows() -> impl Strategy<Value = Vec<SeasonRow>> {
         let outcome = prop_oneof![
             Just(Outcome::White),
@@ -714,6 +1302,8 @@ mod tests {
                             rated,
                             flags,
                             plies,
+                            initial_cs: 30_000,
+                            increment_cs: if hour % 5 == 0 { 0 } else { 200 },
                             start_ms: end_ms.saturating_sub(600_000),
                             end_ms,
                             outcome,
@@ -733,11 +1323,20 @@ mod tests {
             split in any::<prop::sample::Index>(),
             back in any::<prop::sample::Index>(),
             now_h in 0..(40 * 24u64),
+            contest in any::<bool>(),
         ) {
             let mut r = rules();
             r.end_ms = START + 6 * DAY_MS;
             r.min_plies = 5;
             r.min_games = 2;
+            if contest {
+                r.sessions =
+                    parse_sessions(&["mon 02:00-20:00", "wed 06:00-23:00", "sun 18:00-02:00"])
+                        .unwrap();
+                r.time_control = Some(Control::parse("5+2").unwrap());
+                r.exclude = BTreeSet::from([4]);
+                r.void = vec![VoidWindow { from_ms: START + DAY_MS, to_ms: START + 2 * DAY_MS, reason: "incident".into() }];
+            }
             let mut full = SeasonState::new(r.clone());
             for row in &rows {
                 let _ = full.apply(row);
@@ -756,6 +1355,9 @@ mod tests {
             prop_assert_eq!(&live, &full);
             let total: u32 = full.players.values().map(|p| p.rating.nb).sum();
             prop_assert_eq!(u64::from(total), 2 * full.counted());
+            let skipped: u64 = full.skipped().map(|(_, n)| n).sum();
+            prop_assert_eq!(full.counted() + skipped, rows.len() as u64);
+            prop_assert!(!full.players.contains_key(&4) || !contest);
             // Five users make ten pairs, kept for two local days.
             prop_assert!(full.pairs.len() <= 20);
         }

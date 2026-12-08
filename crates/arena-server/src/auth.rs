@@ -684,8 +684,8 @@ pub struct RevocationsFull;
 
 /// Users refused at login until a given time (an operator's ban or kick). [`Auth`] checks it for
 /// every ticket and resume token; the sockets a user already holds are closed by
-/// `ConnCtx::revoke_user`. In memory only: a restart forgets it, so the operator route must be
-/// repeated (or the portal must stop issuing tickets for that user).
+/// `ConnCtx::revoke_user`. This is the fast path: the admin API also persists every change in
+/// the store's `ban` table, which `startup` loads into it before the listener opens (D-63).
 ///
 /// Bounded: an entry past its time is dropped by [`Revocations::prune`] and, when the list is
 /// full, by [`Revocations::revoke`] before it refuses a new user.
@@ -757,6 +757,23 @@ impl Revocations {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Most live entries the list holds.
+    pub fn cap(&self) -> usize {
+        self.cap
+    }
+
+    /// Puts a stored ban on the list at start (D-63), past the cap if need be: a stored ban is
+    /// never dropped. While the list is over its cap, [`Revocations::revoke`] refuses new users
+    /// (replacing an existing entry still works).
+    pub fn load(&self, user: u64, until_ms: u64, now_ms: u64) {
+        if until_ms <= now_ms {
+            return;
+        }
+        let mut map = self.lock();
+        map.insert(user, until_ms);
+        self.len.store(map.len(), Ordering::Relaxed);
     }
 }
 

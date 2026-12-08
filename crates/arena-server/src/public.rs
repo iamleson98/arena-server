@@ -746,7 +746,7 @@ pub fn start<S: PubStore>(
             let gate = Arc::clone(gate);
             let backlog = Arc::clone(&params.backlog);
             let stop = stop.clone();
-            let guard = supervisor.guard(format!("season-{}", board.rules().id));
+            let guard = supervisor.guard(format!("season-{}", board.id()));
             tasks.push(tokio::spawn(async move {
                 let _guard = guard;
                 season_task::run(board, gate, backlog, stop).await;
@@ -1109,7 +1109,7 @@ impl<S: PubStore> Public<S> {
         query(raw, &[])?;
         let snapshot = board.snapshot().ok_or_else(PubError::warming)?;
         let body = snapshot
-            .player_body(&board.rules().id, user)
+            .player_body(board.id(), user)
             .ok_or_else(|| PubError::from(ApiError::not_found()))?;
         Ok(Reply {
             body,
@@ -1486,6 +1486,8 @@ pub(crate) mod fake {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use arena_core::codec::Outcome;
     use axum::http::Request;
     use hyper::service::Service as _;
@@ -1518,6 +1520,10 @@ mod tests {
             pair_day_cap: 10,
             min_plies: 0,
             day_offset_ms: 0,
+            sessions: Vec::new(),
+            time_control: None,
+            exclude: BTreeSet::new(),
+            void: Vec::new(),
         }
     }
 
@@ -1531,6 +1537,8 @@ mod tests {
             rated: true,
             flags: 0,
             plies: 40,
+            initial_cs: 18_000,
+            increment_cs: 200,
             // An hour ago: recent enough to be active.
             start_ms: unix_ms() - 3_600_000 + 1_000 * seq,
             end_ms: unix_ms() - 3_600_000 + 1_000 * seq + 500,

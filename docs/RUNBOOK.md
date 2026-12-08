@@ -80,15 +80,16 @@ hour anyway.
 **Rollback:** `mv /usr/local/bin/arena.prev /usr/local/bin/arena && systemctl restart arena`.
 That is safe unless the new release changed the database schema: an older binary refuses a newer
 schema (`database schema version N is newer than the supported M`, the unit stays failed). A
-release that bumps `SCHEMA_VERSION` must say so; before installing one, copy the newest backup
-aside (section 6). To go back past a schema bump, restore that copy (the games played since are
-lost).
+release that bumps `SCHEMA_VERSION` (a new file in `crates/arena-store/migrations/`, such as
+`0003_ban.sql`) must say so. **Before installing one, take a fresh backup** and copy it aside
+(section 6): the new binary migrates the database at its first start, and the only way back
+past a schema bump is restoring that copy (the games played and the bans set since are lost).
 
 ## 3. Certificates and keys without a restart
 
 `systemctl reload arena` (SIGHUP) re-reads the certificate, key, ticket keyring and resume keys,
-then applies `lobby.same_network_rated` from the configuration file (the only other setting a
-reload changes). All files are validated first and swapped together: if any one is bad, nothing
+then applies `lobby.same_network_rated` and each season's `exclude` and `void` lists (section
+12) from the configuration file (the only other settings a reload changes). All files are validated first and swapped together: if any one is bad, nothing
 changes and the log says `reload failed, nothing was changed`. Open sockets keep their old session; new handshakes
 use the new certificate. ACME: `deploy/scripts/acme-deploy-hook.sh` copies the renewed files to
 `/etc/arena/tls` and reloads (section 1, step 6).
@@ -141,6 +142,8 @@ check for a stray process before blaming the file.
 | `arena_games_live`, `arena_conn_sockets` | near the configured caps | capacity (`docs/CAPACITY.md`) |
 | `arena_conn_refused_total{reason="shed"}`, `{reason="global_cap"}` | sustained | shedding or full |
 | `arena_game_panics_total`, `arena_conn_task_panics_total` | any increase | a bug: a game was aborted, a socket task died |
+| `arena_bans_unstored` | above 0 for over a minute | ban changes in force in memory that the store has not taken yet (the driver keeps writing them); a restart now would undo them (section 9) |
+| `arena_start_bans_over_cap` | above 0 | the database held more bans in force than `auth.revocation_cap` at start: all are enforced, but new bans answer `503 full` until the gauge's excess ends or is lifted; raise the cap and restart |
 
 Also alert on the box: disk free (section 7), memory against `MemoryMax=10G`, and the
 open-file count against `LimitNOFILE`.
@@ -239,9 +242,11 @@ fix the permissions.
 
 ## 9. Revoking a user
 
-The deny list lives in memory (`ConnCtx::revoke_user`, D-26). It refuses the user's tickets and
-resume tokens with 4403 and closes their live sockets with 4403 (the client must not reconnect).
-Call the REST API of the admin listener (needs `api.key_file`; `docs/PROTOCOL.md` section 6):
+The deny list is checked in memory (`ConnCtx::revoke_user`, D-26) and stored in the database
+(`ban` table, D-63): a ban survives a restart, and so does its lifting. It refuses the user's
+tickets and resume tokens with 4403 and closes their live sockets with 4403 (the client must not
+reconnect). Call the REST API of the admin listener (needs `api.key_file`; `docs/PROTOCOL.md`
+section 6):
 
 ```
 KEY=$(cat /etc/arena/api.key)
@@ -256,10 +261,18 @@ curl -fsS -X DELETE http://127.0.0.1:9090/api/v1/revoke/12345 -H "Authorization:
 ```
 
 A game the user is in keeps running (the clock decides it; they may resign through the portal's
-own channel or lose on time). **A restart forgets every ban**: repeat the call after it, and make the portal stop issuing tickets for the user (a ticket lives 60 s, a
-resume token 15 min, a session at most 4 h; the ban covers all three). The deny list holds
-`auth.revocation_cap` (10,000) users; a full list answers `503 full`. A short ban (a minute)
-followed by `DELETE` is the "kick".
+own channel or lose on time). The answer comes once the ban is committed. `503 not-stored` means
+the ban (or its lifting) is in force but not stored yet: the server keeps writing it and
+`arena_bans_unstored` stays above 0 until it lands, but a restart before then would undo it, so
+send the same call again (both calls are idempotent) and look at section 7. `503 busy` on these
+routes means earlier changes are still waiting for the store and nothing changed. Make the portal
+stop issuing tickets for the user as well (a ticket lives 60 s, a resume token 15 min, a session
+at most 4 h; the ban covers all three). The deny list holds `auth.revocation_cap` (10,000) users;
+a full list answers `503 full`. A start never drops a stored ban: with more of them in force than
+the cap it enforces all, logs an error and sets `arena_start_bans_over_cap`, and refuses new
+users until the list is below the cap (raise the cap). Ended bans are deleted at the next start. A short ban (a
+minute) followed by `DELETE` is the "kick". A ban only blocks play: to remove a player from a
+season's standings, disqualify them (section 12).
 
 ## 10. The REST API key
 
@@ -539,14 +552,70 @@ theirs as unknown).
    `start_ms`, `end_ms` and the rules, PROTOCOL section 8), publish the rules to the players and
    restart the server (`systemctl restart arena`; recovery keeps every live game). Check
    `GET /pub/v1/seasons` lists it.
-2. **Never change the rules once `start_ms` has passed.** The standings are recomputed from the
-   archive at every start with the rules in the file: an edit rewrites the whole season,
-   retroactively. To correct an error, announce it, end the season and start a new one.
-   The `id` must stay the same for the whole season.
-3. **During the season** watch `GET /api/v1/seasons/{id}/standings` (it also lists the players not
+   For a cash-prize contest also set the contest rules (D-62): `sessions` (weekly windows of
+   local time, `day_offset_ms` from UTC), `time_control` (the exact clock, `"5+3"`), and leave
+   `exclude` and `void` empty:
+
+   ```toml
+   [[season]]
+   id = "q1"
+   name = "Qualifier 1"
+   perf = "blitz"
+   start_ms = 1767225600000
+   end_ms = 1773273600000
+   sessions = ["tue 20:00-22:00", "thu 20:00-22:00", "sat 20:00-22:30", "sun 15:00-17:00"]
+   time_control = "5+3"
+   ```
+
+   `arena --check` refuses overlapping, empty or misspelled sessions and a clock that is not of
+   the season's perf. **Always set `time_control` for a prize season:** the sessions only look
+   at when a game was paired, so without it any clock of the perf counts, including clocks
+   chosen to stretch a game far past the session's end.
+2. **Never change the rules once `start_ms` has passed**, except `exclude` and `void` (step 3).
+   The standings are recomputed from the archive at every start with the rules in the file: an
+   edit rewrites the whole season, retroactively. A SIGHUP refuses such an edit and logs
+   `season rules are frozen while running` with the fields; a restart would apply it, so revert
+   the file. To correct an error, announce it, end the season and start a new one. The `id` must
+   stay the same for the whole season.
+3. **Disqualify a player, or void a span after an incident.** Both are edits of the season's
+   block followed by `systemctl reload arena` (SIGHUP); no restart. Decide and record them as
+   the organiser (who, when, why) before editing: the configuration file is the audit trail, so
+   keep it under version control or copy it aside with each change.
+
+   ```toml
+   exclude = [12345]          # disqualified: none of their games counts, for either side
+   [[season.void]]            # a server incident: games started in [from_ms, to_ms) never count
+   from_ms = 1767700800000
+   to_ms = 1767704400000
+   reason = "server incident 2026-01-06 19:00-20:00 UTC"
+   ```
+
+   A void window matches on the game's **start** time: a game that started before the
+   incident and was broken by it is not voided unless the window starts early enough. Set
+   `from_ms` to the incident's start minus the longest possible game of the season (with
+   `time_control = "5+3"`, 2 x (5 min + 3 s x the longest plausible number of moves), round
+   up generously, for example 30 minutes) and `to_ms` to the incident's end.
+
+   Excluding a player removes every game they played, so their opponents lose those games too:
+   someone may fall below `min_games` or `min_opponents` and drop out of the ranking. Check the
+   admin standings after the reload and announce it with the disqualification.
+
+   Check with `arena --check`, then reload. The log shows (at warn) `season exclusions or void
+   windows changed; folding the season again`; the season is folded from scratch with the new
+   lists while the previous standings stay served (the admin standings say `replaying: true`),
+   then `updated_ms` moves on and `revision` (the number of amendments applied) goes up by one.
+   Once the standings are `final`, a reload refuses amendments (`the season's standings are
+   final`): to correct a final table (an appeal upheld during the review week), add
+   `amend_final = true` to the season's block with the change, reload, check `revision`, then
+   remove `amend_final` again. The standings show the
+   number of exclusions and the void windows with their reasons; the admin standings show
+   `skipped.excluded` and `skipped.void` (games removed by them). Removing an entry and reloading
+   reverses it the same way. To also stop a disqualified player from playing, ban them
+   (section 9).
+4. **During the season** watch `GET /api/v1/seasons/{id}/standings` (it also lists the players not
    yet eligible and what they miss) and `arena_season_late_rows_total`: anything above 0 means a
    game inside the window was archived after the standings went final, and they were recomputed.
-4. **Before the trophy.** The standings are only final when `final` is `true` (60 s after
+5. **Before the trophy.** The standings are only final when `final` is `true` (60 s after
    `end_ms`, once every game of the window is archived). Then the organiser reviews the top
    players' games before announcing anything: download them as PGN
    (`GET /api/v1/users/{user}/games`, `GET /api/v1/games/{id}.pgn`, with move clocks), look for

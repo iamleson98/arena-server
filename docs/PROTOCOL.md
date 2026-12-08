@@ -294,7 +294,10 @@ not expose `/metrics` through it.
 - **Errors.** `{"code":"<stable>","message":"<English>"}` with the status: `400` (`bad-id`,
   `bad-user`, `bad-limit`, `bad-cursor`, `bad-query`, `bad-perf`, `bad-body`, `bad-until`), `401
   unauthorized`, `404 not-found`, `413` (body over 1 KiB), `429 rate-limited`, `503 busy` (too many
-  reads in flight, or the store busy) or `full` (deny list full), `500 internal`.
+  reads in flight, the store busy, or earlier ban changes still waiting for the store: nothing
+  changed), `full` (deny list full) or `not-stored` (a ban change is in
+  force but not stored within a few seconds; the server keeps writing it, but send the same call
+  again), `500 internal`.
 - **Bounded reads.** At most `api.read_concurrency` (default `store.readers` minus
   `archive_answer.permits`, at least 1; with an API key the permits must be below
   `store.readers`) reads run at once. These are semaphores over one pool of `store.readers`
@@ -319,9 +322,9 @@ not expose `/metrics` through it.
 | `GET /api/v1/live` | Counts only: `{"games","sockets","seeks","pools","challenges","shedding","ready"}`. |
 | `GET /api/v1/live/games?limit=&after=` | Games in progress: `{"games":[{"id","w","b","init","inc","rated","ply","last_move_age_ms"}],"next":"<id>"\|null}` by ascending game id (creation order); `limit` is `1..=200` (default 50, else `bad-limit`); `after` is the `next` of the previous page (`bad-cursor`); `next` is the last id of a full page. Served from the shards' own snapshots, never from the store (no read slot is taken): each shard republishes at most once a second and only after a change, so a row is up to about a second old (`Cache-Control: max-age=1`). A game is listed only once its `Create` is committed and drops out as soon as its result is decided. Ids are ordered by creation second only, and each shard republishes on its own 1 s schedule, so a paging walk can miss games started in its last ~2 s; restart from the beginning to refresh. |
 | `GET /api/v1/leaderboard/{perf}?limit=` | `{"perf","players":[{"rank","u","name","r","rd","games","last_ms"}]}`: the public leaderboard filters (section 8), read from the store on each request. |
-| `GET /api/v1/seasons/{id}/standings?limit=` | The season standings of section 8 (`limit` up to 10,000, default 500) with every player not yet eligible and what each still misses (`missing`: games, opponents, rd, inactive); `503 warming` until the first fold. |
-| `POST /api/v1/revoke` | Body `{"user":"<id>","until_ms":<unix ms in the future>}`. Denies the user's tickets and resume tokens (4403) until then and closes their live sockets with 4403: `{"user","until_ms","closed"}`. |
-| `DELETE /api/v1/revoke/{user}` | Lifts it: `{"user","cleared"}`. |
+| `GET /api/v1/seasons/{id}/standings?limit=` | The season standings of section 8 (`limit` up to 10,000, default 500) with every player not yet eligible and what each still misses (`missing`: games, opponents, rd, inactive), plus `replaying` (`true` while an amendment is being folded: newer standings follow) and `skipped`: the archived games that did not count, per reason (`unrated`, `no_result`, `other_perf`, `other_control`, `outside_window`, `void`, `outside_session`, `origin`, `short`, `self_play`, `excluded`, `pair_cap`, `rating`; every reason, zeros included; a game is counted under the first rule it fails, in this order); `503 warming` until the first fold. |
+| `POST /api/v1/revoke` | Body `{"user":"<id>","until_ms":<unix ms in the future>}`. Denies the user's tickets and resume tokens (4403) until then and closes their live sockets with 4403: `{"user","until_ms","closed"}`. Persisted (D-63): answered once the ban is committed, so it survives a restart; a later call for the same user replaces it. |
+| `DELETE /api/v1/revoke/{user}` | Lifts it, in memory and in the database, answered after the commit: `{"user","cleared"}`. |
 
 The deny list is in memory (D-26): a restart forgets it. The portal must also stop issuing
 tickets for the user (`docs/RUNBOOK.md` section 9).
@@ -429,15 +432,27 @@ through their own single connection, so a replay at start never delays a cache m
 | `/pub/v1/leaderboard/{perf}` | `{"perf","updated_ms","min_games","players":[{"rank","u","name","r","rd","games"}]}`: the top 100 with at least `pub.lb_min_games` (20) games, `rd <= pub.lb_max_rd` (110) and a game in the last `pub.lb_active_days` (30); refreshed every `pub.lb_refresh_s` (60 s). |
 | `/pub/v1/games/{id}` | The archived game of section 6 plus `wn`, `bn` (names); rated games only, else `404` (cached 5 s); `Cache-Control: public, max-age=86400, immutable`. |
 | `/pub/v1/seasons` | `{"seasons":[{"id","name","perf","start_ms","end_ms","final"}]}`. |
-| `/pub/v1/seasons/{id}/standings?limit=` | `{"season":{...},"rules":{"min_games","min_opponents","max_rd","active_days","pair_day_cap","min_plies"},"final","updated_ms","eligible":[{"rank","u","name","r","rd","games","opponents"}],"progress":[{"u","name","r","rd","games","opponents","active"}]}`; `limit` 1 to 500 (default 100) for each list; `503 warming` until the fold caught up after a start. |
+| `/pub/v1/seasons/{id}/standings?limit=` | `{"season":{...},"rules":{"min_games","min_opponents","max_rd","active_days","pair_day_cap","min_plies","sessions":["tue 20:00-22:00",...],"time_control":"5+3"\|null,"excluded":<count>,"void":[{"from_ms","to_ms","reason"}]},"final","updated_ms","revision","eligible":[{"rank","u","name","r","rd","games","opponents"}],"progress":[{"u","name","r","rd","games","opponents","active"}]}`; `limit` 1 to 500 (default 100) for each list; `503 warming` until the fold caught up after a start. |
 | `/pub/v1/seasons/{id}/players/{user}` | `{"season","final","updated_ms","rank"\|null,"u","name","r","rd","games","opponents","active"}`; `404` for a player with no counted game. |
 
-**Season standings (D-56).** A `[[season]]` block in the config defines a season (`id`, `name`,
-`perf`, `start_ms`, `end_ms` and its rules); its rules must not change once it started. A game
-counts when it is rated, in the season's perf, started at or after `start_ms` and ended before
-`end_ms`, came from quick pairing (not a friend challenge or a rematch), has at least
-`min_plies` plies, is not self-play, and its two players have not already played `pair_day_cap`
-counted games that local day (`day_offset_ms`, default UTC+7). The score is a season Glicko-2
+**Season standings (D-56, D-62).** A `[[season]]` block in the config defines a season (`id`,
+`name`, `perf`, `start_ms`, `end_ms` and its rules); its rules must not change once it started,
+except `exclude` and `void` (below). A game counts when it is rated, in the season's perf, at
+the season's exact `time_control` if one is set (`"5+3"`: 5 minutes plus 3 seconds a move),
+started at or after `start_ms` and ended before `end_ms`, did not start inside a void window,
+started inside one of the `sessions` if any are set (weekly windows of local time,
+`day HH:MM-HH:MM`, start inclusive, end exclusive, an end not after the start on the next day:
+`"sat 23:00-01:00"`; no daylight saving), came from quick pairing (not a friend challenge or a
+rematch), has at least `min_plies` plies, is not self-play, involves no player of `exclude`
+(the game is removed for both sides), and its two players have not already played
+`pair_day_cap` counted games that local day (`day_offset_ms`, default UTC+7). `exclude` and
+`void` may change while running: SIGHUP applies them and the season is folded again from the
+start with them (the previous standings are served until then, then a new `updated_ms`); a
+change of any other field is refused until a restart, and so is an amendment of final standings
+unless the block sets `amend_final = true`. `revision` counts the amendments the standings were
+folded with. Excluding a player also removes the games their opponents played against them,
+which can take an opponent below `min_games` or `min_opponents`. The standings publish the sessions, the
+clock, the number of excluded players (not who) and the void windows with their reasons. The score is a season Glicko-2
 rating replayed from 1500 over the counted games in archive order. A player is eligible with at
 least `min_games` counted games against `min_opponents` different opponents, `rd <= max_rd` and a
 counted game in the last `active_days`. Order: rating, then more games, then lower RD, then user
