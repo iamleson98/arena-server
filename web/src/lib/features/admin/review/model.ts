@@ -13,7 +13,6 @@ export const CHECKLIST = [
 	{ id: 'window', blocks: ['review_window_too_short', 'review_window_not_elapsed'] },
 	{ id: 'settled', blocks: ['tournament_not_settled'] },
 	{ id: 'resync', blocks: ['final_resync_not_recent'] },
-	{ id: 'profiles', blocks: ['top_profiles_not_checked', 'top_profiles_not_recent'] },
 	{ id: 'bracket', blocks: ['bracket_pending'] },
 	{ id: 'appeals', blocks: ['appeals_open'] },
 	{ id: 'ties', blocks: ['podium_unresolved'] }
@@ -37,8 +36,8 @@ export function checklistOf(blocks: readonly FinaliseBlock[]): ChecklistRow[] {
 }
 
 export interface PodiumNames {
-	places: { place: number; userId: string }[];
-	ties: { place: number; userIds: string[] }[];
+	places: { place: number; userId: number }[];
+	ties: { place: number; userIds: number[] }[];
 }
 
 export interface HistoryEntry {
@@ -47,6 +46,8 @@ export interface HistoryEntry {
 	actor: string;
 	action: string;
 	target: string | null;
+	/** The user the entry is about, when its target is one (`user:<id>`). */
+	targetUserId: number | null;
 	/** `podium.provisional_changed` carries the podium before and after. */
 	from: PodiumNames | null;
 	to: PodiumNames | null;
@@ -55,7 +56,7 @@ export interface HistoryEntry {
 
 export interface TrophyRow {
 	id: string;
-	userId: string;
+	userId: number;
 	rank: number;
 	shared: boolean;
 	awardedAt: number;
@@ -64,7 +65,7 @@ export interface TrophyRow {
 }
 
 export interface WatchRow {
-	userId: string;
+	userId: number;
 	rank: number;
 	nextCheckAt: number;
 	watchUntil: number;
@@ -73,7 +74,7 @@ export interface WatchRow {
 
 export interface Suggestion {
 	rank: number;
-	userId: string;
+	userId: number;
 	standingRank: number;
 }
 

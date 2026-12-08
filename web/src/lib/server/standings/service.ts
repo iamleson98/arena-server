@@ -15,16 +15,9 @@ import {
 	type SeasonState
 } from '../season/index.ts';
 import type { Conn } from '../sync/state.ts';
-import { requestResync } from '../sync/jobs/tournamentFinalize.ts';
+import { userActor } from '../db/ids.ts';
 import { audit } from './audit.ts';
-import {
-	countOpenAppeals,
-	lifecycleFacts,
-	loadProfileChecks,
-	loadSeason,
-	loadTournaments,
-	seasonConfig
-} from './loader.ts';
+import { countOpenAppeals, lifecycleFacts, loadSeason } from './loader.ts';
 import { enqueueSeasonPurge } from './purge.ts';
 import { recomputeSeason, seasonPodium } from './recompute.ts';
 import { storeStandings } from './writer.ts';
@@ -38,7 +31,7 @@ export const PODIUM_WATCH_DAYS = 180;
  * audit entry that recorded the decision; one that does not exist is ignored.
  */
 export interface FinaliseResolution extends PodiumResolution {
-	tiers?: readonly (readonly string[])[];
+	tiers?: readonly (readonly number[])[];
 }
 
 export type FinaliseOutcome =
@@ -47,10 +40,10 @@ export type FinaliseOutcome =
 	| { kind: 'already_final' }
 	/** The podium is not the one the owner reviewed (a re-sync, a disqualification, a tie decision moved it). */
 	| { kind: 'podium_changed'; digest: string }
-	| { kind: 'blocked'; reasons: readonly FinaliseBlock[]; resyncRequested: number }
+	| { kind: 'blocked'; reasons: readonly FinaliseBlock[] }
 	| {
 			kind: 'ok';
-			trophies: readonly { userId: string; rank: number; shared: boolean }[];
+			trophies: readonly { userId: number; rank: number; shared: boolean }[];
 	  };
 
 /**
@@ -62,7 +55,7 @@ export type FinaliseOutcome =
 export function podiumDigest(podium: Podium, decision: FinaliseResolution | null): string {
 	const canonical = JSON.stringify({
 		places: podium.places.map((p) => [p.place, p.userId]),
-		ties: podium.ties.map((t) => [t.sharedPlace, [...t.userIds].sort()]),
+		ties: podium.ties.map((t) => [t.sharedPlace, [...t.userIds].sort((a, b) => a - b)]),
 		decision: decision?.auditRef ?? null
 	});
 	return createHash('sha256').update(canonical).digest('hex').slice(0, 24);
@@ -95,31 +88,10 @@ const recordedShare = (
 		: undefined;
 
 /**
- * Re-syncs every tournament that still scores, so the freshness guard of `finalise` can pass; the
- * `tournament_finalize` job picks the flags up on its next run. Returns how many were requested.
- */
-export function requestFreshResyncForReview(
-	db: Conn,
-	seasonId: string,
-	now: number = Date.now()
-): number {
-	const row = db.select().from(season).where(eq(season.id, seasonId)).get();
-	if (!row) return 0;
-	const { closingCapMs } = seasonConfig(row);
-	let requested = 0;
-	for (const t of loadTournaments(db, row).facts) {
-		if (t.status !== 'finished' || finishedPastCap(t.finishedAt, row, closingCapMs)) continue;
-		if (requestResync(db, t.id, now)) requested++;
-	}
-	return requested;
-}
-
-/**
  * The only way a season becomes `final`, exactly once: recomputes from the mirror, asks the
- * lifecycle guard (frozen, review window elapsed, re-sync and profile checks within the last hour,
- * no pending bracket, ties resolved), then in ONE transaction flips `review -> final`, stores the
- * standings, writes the trophies, the podium watch and the audit entry, and queues the purge.
- * When only the freshness is missing it also requests the re-syncs.
+ * lifecycle guard (frozen, review window elapsed, final re-syncs within the last hour, no pending
+ * bracket, no open appeal, ties resolved), then in ONE transaction flips `review -> final`, stores
+ * the standings, writes the trophies, the podium watch and the audit entry, and queues the purge.
  */
 export function finaliseSeason(
 	db: Db,
@@ -129,7 +101,7 @@ export function finaliseSeason(
 	now: number = Date.now(),
 	expectedDigest?: string
 ): FinaliseOutcome {
-	const outcome = db.transaction((tx): FinaliseOutcome => {
+	return db.transaction((tx): FinaliseOutcome => {
 		const loaded = loadSeason(tx, seasonId);
 		if (!loaded) return { kind: 'unknown_season' };
 		if (loaded.status === 'final') return { kind: 'already_final' };
@@ -147,19 +119,17 @@ export function finaliseSeason(
 		if (expectedDigest !== undefined && expectedDigest !== digest) {
 			return { kind: 'podium_changed', digest };
 		}
-		const top = standings.rows.slice(0, 20).map((r) => r.userId);
 		const facts = lifecycleFacts(
 			loaded.row,
 			loaded.config,
 			loaded.facts,
 			standings,
-			loadProfileChecks(tx, top),
 			countOpenAppeals(tx, seasonId)
 		);
 		const decision = finalise(loaded.status, facts, podium, now, verified);
 		if (decision.kind === 'already_final') return { kind: 'already_final' };
 		if (decision.kind === 'blocked') {
-			return { kind: 'blocked', reasons: decision.reasons, resyncRequested: 0 };
+			return { kind: 'blocked', reasons: decision.reasons };
 		}
 		const flipped = tx
 			.update(season)
@@ -209,10 +179,6 @@ export function finaliseSeason(
 		enqueueSeasonPurge(tx, `cf_purge:season:${seasonId}:final`, now);
 		return { kind: 'ok', trophies: awards };
 	});
-	if (outcome.kind === 'blocked' && outcome.reasons.includes('final_resync_not_recent')) {
-		return { ...outcome, resyncRequested: requestFreshResyncForReview(db, seasonId, now) };
-	}
-	return outcome;
 }
 
 export type DisqualifyOutcome =
@@ -226,7 +192,7 @@ export type DisqualifyOutcome =
 export function disqualify(
 	db: Db,
 	seasonId: string,
-	userId: string,
+	userId: number,
 	reason: string,
 	actor: string,
 	now: number = Date.now()
@@ -254,7 +220,7 @@ export function disqualify(
 			at: now,
 			actor,
 			action: 'season.disqualify',
-			target: userId,
+			target: userActor(userId),
 			payload: { seasonId, reason, previousStatus: participant.status }
 		});
 		const recomputed = recomputeSeason(tx, seasonId, now, actor);
@@ -274,7 +240,7 @@ export type RevokeOutcome =
 export function revokeTrophy(
 	db: Db,
 	seasonId: string,
-	userId: string,
+	userId: number,
 	reason: string,
 	actor: string,
 	now: number = Date.now()
@@ -297,7 +263,7 @@ export function revokeTrophy(
 			at: now,
 			actor,
 			action: 'trophy.revoke',
-			target: userId,
+			target: userActor(userId),
 			payload: { seasonId, rank: held.rank, shared: held.shared, reason }
 		});
 		enqueueSeasonPurge(tx, `cf_purge:revoke:${seasonId}:${userId}:${now}`, now);
@@ -322,7 +288,7 @@ export type ReinstateOutcome =
 export function reinstateParticipant(
 	db: Db,
 	seasonId: string,
-	userId: string,
+	userId: number,
 	reason: string,
 	actor: string,
 	now: number = Date.now()
@@ -352,7 +318,7 @@ export function reinstateParticipant(
 			at: now,
 			actor,
 			action: 'season.reinstate',
-			target: userId,
+			target: userActor(userId),
 			payload: {
 				seasonId,
 				reason,
@@ -379,9 +345,6 @@ export interface FinalisePreview {
 	/** Tournaments that score, and how many lack a final re-sync within the last hour. */
 	scoredTournaments: number;
 	staleTournaments: number;
-	/** The current top 20 and how many of their profiles were not checked within the last hour. */
-	topProfiles: number;
-	staleProfiles: number;
 	bracketPending: number;
 	openAppeals: number;
 	decision: FinaliseResolution | null;
@@ -418,17 +381,8 @@ export function finalisePreview(
 	const standings = computed.value;
 	const decision = latestTieDecision(db, seasonId);
 	const podium = seasonPodium(db, loaded, standings, playoffOf(decision ?? undefined));
-	const top = standings.rows.slice(0, 20).map((r) => r.userId);
-	const checks = loadProfileChecks(db, top);
 	const openAppeals = countOpenAppeals(db, seasonId);
-	const facts = lifecycleFacts(
-		loaded.row,
-		loaded.config,
-		loaded.facts,
-		standings,
-		checks,
-		openAppeals
-	);
+	const facts = lifecycleFacts(loaded.row, loaded.config, loaded.facts, standings, openAppeals);
 	const result = finalise(
 		loaded.status,
 		facts,
@@ -451,8 +405,6 @@ export function finalisePreview(
 			reviewEndsAt: loaded.row.reviewEndsAt,
 			scoredTournaments: scored.length,
 			staleTournaments: scored.filter((t) => !isRecent(t.lastFinalSyncAt, now)).length,
-			topProfiles: top.length,
-			staleProfiles: top.filter((id) => !isRecent(checks.get(id), now)).length,
 			bracketPending: facts.bracketPendingCount,
 			openAppeals,
 			decision,
@@ -484,11 +436,11 @@ export function latestTieDecision(db: Db, seasonId: string): FinaliseResolution 
 	return {
 		kind: payload.kind,
 		auditRef: String(row.seq),
-		userIds: payload.userIds.map(String),
+		userIds: payload.userIds.map(Number),
 		...(Array.isArray(payload.tiers)
 			? {
 					tiers: payload.tiers.map((tier: unknown) =>
-						Array.isArray(tier) ? tier.map(String) : []
+						Array.isArray(tier) ? tier.map(Number) : []
 					)
 				}
 			: {})
@@ -496,7 +448,7 @@ export function latestTieDecision(db: Db, seasonId: string): FinaliseResolution 
 }
 
 export type TieDecisionInput =
-	| { kind: 'playoff'; tiers: readonly (readonly string[])[]; note: string }
+	| { kind: 'playoff'; tiers: readonly (readonly number[])[]; note: string }
 	| { kind: 'shared'; note: string };
 
 export type TieDecisionOutcome =
@@ -563,7 +515,7 @@ export type AwardOutcome =
 				| 'invalid_input'
 				| 'not_participant'
 				| 'not_active'
-				| 'lichess_flagged'
+				| 'account_disabled'
 				| 'already_holds'
 				| 'rank_taken'
 				| 'rank_not_next';
@@ -571,14 +523,14 @@ export type AwardOutcome =
 
 /**
  * The explicit, audited award of a podium place after a revocation (D-11: nothing is ever promoted
- * automatically). Only after `final`; the player must be an ACTIVE participant, not flagged by
- * Lichess (`disabled`, `tosViolation`), without an active trophy; the place must be free (or, when `shared`, held only by shared trophies). Starts
- * and no worse than one place behind the active holders of better places (nobody is awarded 3rd
+ * automatically). Only after `final`; the player must be an ACTIVE participant whose account is not
+ * disabled, without an active trophy; the place must be free (or, when `shared`, held only by
+ * shared trophies) and no worse than one place behind the active holders of better places (nobody is awarded 3rd
  * while 2nd is empty). Starts a new 180-day podium watch for the player.
  */
 export function awardTrophy(
 	db: Db,
-	input: { seasonId: string; userId: string; rank: number; shared: boolean; reason: string },
+	input: { seasonId: string; userId: number; rank: number; shared: boolean; reason: string },
 	actor: string,
 	now: number = Date.now()
 ): AwardOutcome {
@@ -592,11 +544,10 @@ export function awardTrophy(
 		const participant = tx
 			.select({
 				status: seasonParticipant.status,
-				disabled: user.disabled,
-				tosViolation: user.tosViolation
+				disabled: user.disabled
 			})
 			.from(seasonParticipant)
-			.innerJoin(user, eq(user.lichessId, seasonParticipant.userId))
+			.innerJoin(user, eq(user.id, seasonParticipant.userId))
 			.where(
 				and(
 					eq(seasonParticipant.seasonId, input.seasonId),
@@ -606,8 +557,8 @@ export function awardTrophy(
 			.get();
 		if (!participant) return { ok: false, error: 'not_participant' };
 		if (participant.status !== 'active') return { ok: false, error: 'not_active' };
-		if (participant.disabled || participant.tosViolation) {
-			return { ok: false, error: 'lichess_flagged' };
+		if (participant.disabled) {
+			return { ok: false, error: 'account_disabled' };
 		}
 		const active = tx
 			.select()
@@ -651,7 +602,7 @@ export function awardTrophy(
 			at: now,
 			actor,
 			action: 'trophy.award',
-			target: input.userId,
+			target: userActor(input.userId),
 			payload: {
 				seasonId: input.seasonId,
 				rank: input.rank,

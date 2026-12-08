@@ -1,7 +1,7 @@
 // The core strings (shell, auth, enrolment); the areas add theirs in their own files.
 export const baseEn = {
 	'app.name': 'Học Vui Chess Season',
-	'app.tagline': 'An online chess season played on Lichess',
+	'app.tagline': 'An online chess season',
 	'a11y.skipToContent': 'Skip to main content',
 	'nav.main': 'Main navigation',
 	'nav.tabs': 'Quick navigation',
@@ -17,7 +17,6 @@ export const baseEn = {
 	'lang.label': 'Language',
 	'lang.switchTo': 'Chuyển sang Tiếng Việt',
 	'lang.short': 'VI',
-	'footer.disclaimer': 'Independent event, not affiliated with or endorsed by Lichess.org.',
 	'footer.rules': 'Rules',
 	'footer.sponsors': 'Sponsors',
 	'footer.hocvui': 'Học Vui',
@@ -25,8 +24,7 @@ export const baseEn = {
 	'placeholder.comingSoon': 'Coming soon',
 	'placeholder.comingSoonBody': 'This page is being built. Please check back soon.',
 	'page.home.title': 'Home',
-	'page.home.description':
-		'An online chess season: countdown, standings and tournaments on Lichess.',
+	'page.home.description': 'An online chess season: countdown, standings and tournaments.',
 	'page.standings.title': 'Standings',
 	'page.tournaments.title': 'Tournaments',
 	'page.me.title': 'Me',

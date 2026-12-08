@@ -3,7 +3,7 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { adminGate } from '../../src/lib/server/auth/admin-gate.ts';
 import { ADMIN_ROUTES, adminRouteKind } from '../../src/lib/server/auth/admin-routes.ts';
-import { NOW } from './helpers.ts';
+import { ADMIN, NOW } from './helpers.ts';
 
 // The routes of the season console in the manifest (`server/auth/admin-routes.ts`): the review
 // page, participants, appeals and flag reports show evidence behind a prize decision, the rest do not.
@@ -20,15 +20,15 @@ const EXPECTED: Record<string, 'open' | 'evidence'> = {
 };
 
 const user = {
-	lichessId: 'boss',
-	username: 'boss',
-	title: null,
+	id: ADMIN,
+	displayName: 'Boss',
+	emailVerified: true,
 	roles: ['player', 'admin'] as ('player' | 'admin')[],
 	permissions: ['admin:access'] as 'admin:access'[]
 };
 const session = (adminVerifiedUntil: number | null) => ({
 	id: 'x',
-	userId: 'boss',
+	userId: ADMIN,
 	createdAt: NOW,
 	expiresAt: NOW + 8 * 3_600_000,
 	adminVerifiedUntil

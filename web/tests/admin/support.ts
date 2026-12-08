@@ -5,19 +5,22 @@ import path from 'node:path';
 import { vi } from 'vitest';
 import { handle } from '../../src/hooks.server.ts';
 import { closeDb, db } from '../../src/lib/server/db/index.ts';
+import { userActor } from '../../src/lib/server/db/ids.ts';
 import { migrateDb } from '../../src/lib/server/db/migrate.ts';
 import { ORIGIN, makeEvent, stubAuthEnv } from '../auth/harness.ts';
 import { adminSession, enrolAdmin } from '../auth/stepup-fixture.ts';
 
-export const ADMIN = 'boss';
+/** The enrolled admin's user id, and the audit actor it writes as. */
+export const ADMIN = 1;
+export const ADMIN_ACTOR = userActor(ADMIN);
 
 /** An admin console test world: an in-memory database, an enrolled admin, a scratch media directory. */
 export function setupAdminWorld(): { cleanup: () => void; mediaDir: string } {
 	const mediaDir = mkdtempSync(path.join(tmpdir(), 'arena-admin-media-'));
-	stubAuthEnv({ DATABASE_PATH: ':memory:', MEDIA_DIR: mediaDir, LICHESS_TEAM_ID: 'hocvui' });
+	stubAuthEnv({ DATABASE_PATH: ':memory:', MEDIA_DIR: mediaDir });
 	closeDb();
 	migrateDb(db());
-	enrolAdmin(db());
+	enrolAdmin(db(), ADMIN);
 	return {
 		mediaDir,
 		cleanup: () => {

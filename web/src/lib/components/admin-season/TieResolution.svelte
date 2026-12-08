@@ -12,13 +12,13 @@
 	import { SuiSelect } from '#lib/sui/select/index.js';
 
 	// A tie in the top three cannot be settled by the portal. The owner either records the result
-	// of a Lichess playoff (the tied players, best first) or declares that the places are shared;
+	// of a playoff (the tied players, best first) or declares that the places are shared;
 	// either is an audit entry that finalising cites. Nothing is decided by this screen alone.
-	let { preview, names }: { preview: FinalisePreview; names: Record<string, string> } = $props();
+	let { preview, names }: { preview: FinalisePreview; names: Record<number, string> } = $props();
 	const { t, locale } = useI18n();
 
 	const tied = $derived(preview.podium.ties.flatMap((tie) => tie.userIds));
-	const name = (id: string) => names[id] ?? id;
+	const name = (id: number) => names[id] ?? String(id);
 	const form = createSuiForm(tieFormSchema(schemaMessages(t)), {
 		initialValues: { kind: 'playoff', order: '', note: '' }
 	});

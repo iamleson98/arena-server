@@ -67,7 +67,6 @@ export const load: PageServerLoad = async (event) => {
 		environment: isProductionLike(process.env) ? 'production' : 'development',
 		stepUpMinutes: stepUpMinutesOrNull(),
 		gate: gateView(),
-		organizerToken: health.organizerToken,
 		syncEnabled: readSyncConfig().enabled,
 		syncMessage: health.sync.message,
 		mediaWritable: await mediaWritable(),

@@ -2,7 +2,6 @@ import { and, asc, eq, gt, lte } from 'drizzle-orm';
 import type { Db } from '../db/connection.ts';
 import { syncJob, syncRun } from '../db/schema.ts';
 import { logger } from '../http/logger.ts';
-import { isLichessError } from '../lichess/errors.ts';
 import { lastCheckKey, lastErrorKey, lastSuccessKey } from './health.ts';
 import type { OutboxRunner } from './outbox.ts';
 import { deleteState, getJson, setJson, setState } from './state.ts';
@@ -207,9 +206,7 @@ export class Scheduler {
 	): void {
 		const { db } = this.#options;
 		const finishedAt = this.#now();
-		const lichess = isLichessError(error) ? error : undefined;
 		const shuttingDown = this.#shutdown.signal.aborted;
-		const paused = lichess?.kind === 'paused' && lichess.pausedUntil !== undefined;
 		const message = budgetExpired
 			? 'time budget exceeded'
 			: shuttingDown
@@ -218,13 +215,11 @@ export class Scheduler {
 		db.transaction((tx) => {
 			tx.update(syncRun)
 				.set({
-					status: paused && !budgetExpired ? 'paused' : 'failed',
+					status: 'failed',
 					finishedAt,
 					durationMs: finishedAt - startedAt,
 					error: message,
-					pausedMs: paused
-						? Math.max(0, (lichess?.pausedUntil ?? finishedAt) - finishedAt)
-						: 0
+					pausedMs: 0
 				})
 				.where(eq(syncRun.id, runId))
 				.run();
@@ -243,13 +238,10 @@ export class Scheduler {
 				job.cadenceMs * 2 ** Math.min(streak, MAX_BACKOFF_STEPS),
 				job.maxBackoffMs ?? Math.max(job.cadenceMs, MIN_FAILURE_BACKOFF_MS)
 			);
-			const nextRunAt = paused
-				? Math.min(
-						Math.max(lichess?.pausedUntil ?? 0, startedAt + job.cadenceMs),
-						startedAt + horizonMs(job)
-					)
-				: startedAt + backoff;
-			tx.update(syncJob).set({ nextRunAt }).where(eq(syncJob.name, job.name)).run();
+			tx.update(syncJob)
+				.set({ nextRunAt: startedAt + backoff })
+				.where(eq(syncJob.name, job.name))
+				.run();
 		});
 	}
 }

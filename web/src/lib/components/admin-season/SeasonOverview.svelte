@@ -89,12 +89,6 @@
 							at={overview.freshness.liveComputedAt}
 						/>{/if}
 				</li>
-				<li class="tabular-nums">
-					{t('adminseason.overview.staleProfiles')}:
-					<span class={overview.freshness.staleProfiles > 0 ? 'text-warn' : 'text-text'}>
-						{overview.freshness.staleProfiles}
-					</span>
-				</li>
 			</ul>
 		</div>
 	</div>

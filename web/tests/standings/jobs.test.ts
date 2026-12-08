@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { eq } from 'drizzle-orm';
 import { season, seasonLive, seasonStanding, user } from '../../src/lib/server/db/schema.ts';
-import { resetDirty } from '../../src/lib/server/standings/dirty.ts';
+import { officialDirty, resetDirty } from '../../src/lib/server/standings/dirty.ts';
 import {
 	LIVE_MIN_INTERVAL_MS,
 	RECOMPUTE_DEBOUNCE_MS,
@@ -11,9 +11,6 @@ import {
 	standingsRecomputeJob
 } from '../../src/lib/server/standings/jobs.ts';
 import { emitResultsChanged } from '../../src/lib/server/sync/events.ts';
-import { flagRecomputeKey } from '../../src/lib/server/sync/jobs/userProfiles.ts';
-import { recomputeKey } from '../../src/lib/server/sync/jobs/tournamentFinalize.ts';
-import { listState, setJson } from '../../src/lib/server/sync/state.ts';
 import type { JobContext } from '../../src/lib/server/sync/types.ts';
 import {
 	DAY,
@@ -29,13 +26,13 @@ import {
 
 const NOW = T0 + 70 * DAY;
 let t: TestDb;
-let users: string[];
+let users: number[];
 let clock: number;
 
 const ctx = (): JobContext => ({ db: t.db, now: () => clock }) as unknown as JobContext;
 const standings = () => t.db.select().from(seasonStanding).all();
 const flagged = (at: number, seasonId: string | null = SEASON_ID) =>
-	setJson(t.db, recomputeKey('t1'), { at, seasonId, step: 0 }, at);
+	officialDirty.mark(seasonId, at);
 
 beforeEach(() => {
 	t = tempDb();
@@ -61,7 +58,7 @@ describe('registration', () => {
 });
 
 describe('standings_recompute', () => {
-	it('is idle without keys or events', async () => {
+	it('is idle without a change', async () => {
 		await expect(standingsRecomputeJob.run(ctx())).resolves.toEqual({
 			items: 0,
 			skipped: true
@@ -69,33 +66,33 @@ describe('standings_recompute', () => {
 		expect(standings()).toHaveLength(0);
 	});
 
-	it('debounces a burst, then recomputes once and consumes the keys', async () => {
+	it('debounces a burst, then recomputes once and consumes the marks', async () => {
 		flagged(clock);
 		await expect(standingsRecomputeJob.run(ctx())).resolves.toMatchObject({ skipped: true });
 		expect(standings()).toHaveLength(0);
 		clock += RECOMPUTE_DEBOUNCE_MS;
 		await expect(standingsRecomputeJob.run(ctx())).resolves.toEqual({ items: 1 });
 		expect(standings()).toHaveLength(10);
-		expect(listState(t.db, 'recompute:')).toHaveLength(0);
+		expect(officialDirty.dirty).toBe(false);
 		await expect(standingsRecomputeJob.run(ctx())).resolves.toMatchObject({ skipped: true });
 	});
 
-	it('never waits longer than the max wait while keys keep arriving', async () => {
+	it('never waits longer than the max wait while changes keep arriving', async () => {
 		flagged(clock);
 		clock += RECOMPUTE_MAX_WAIT_MS - 500;
-		setJson(t.db, recomputeKey('t2'), { at: clock, seasonId: SEASON_ID, step: 0 }, clock);
+		flagged(clock);
 		await expect(standingsRecomputeJob.run(ctx())).resolves.toMatchObject({ skipped: true });
 		clock += 500;
-		setJson(t.db, recomputeKey('t3'), { at: clock, seasonId: SEASON_ID, step: 0 }, clock);
+		flagged(clock);
 		await expect(standingsRecomputeJob.run(ctx())).resolves.toEqual({ items: 1 });
 	});
 
-	it('follows a profile flag: the flagged user leaves the standings', async () => {
-		setJson(t.db, flagRecomputeKey('u02'), { at: clock, flags: ['tosViolation'] }, clock);
-		t.db.update(user).set({ tosViolation: true }).where(eq(user.lichessId, 'u02')).run();
+	it('a mark without a season recomputes every open season: a disabled user leaves', async () => {
+		t.db.update(user).set({ disabled: true }).where(eq(user.id, users[1]!)).run();
+		flagged(clock, null);
 		clock += RECOMPUTE_DEBOUNCE_MS;
-		await standingsRecomputeJob.run(ctx());
-		expect(standings().some((r) => r.userId === 'u02')).toBe(false);
+		await expect(standingsRecomputeJob.run(ctx())).resolves.toEqual({ items: 1 });
+		expect(standings().some((r) => r.userId === users[1])).toBe(false);
 		expect(standings()).toHaveLength(9);
 	});
 
@@ -107,7 +104,7 @@ describe('standings_recompute', () => {
 			changed: 1,
 			at: clock
 		});
-		await standingsRecomputeJob.run(ctx()); // subscribes; the event predates it, the key covers it
+		await standingsRecomputeJob.run(ctx()); // subscribes; the event before it is not seen
 		emitResultsChanged({
 			tournamentId: 't1',
 			seasonId: SEASON_ID,
@@ -123,7 +120,7 @@ describe('standings_recompute', () => {
 		clock += RECOMPUTE_DEBOUNCE_MS;
 		await expect(standingsRecomputeJob.run(ctx())).resolves.toEqual({ items: 0 });
 		expect(standings()).toHaveLength(0);
-		expect(listState(t.db, 'recompute:')).toHaveLength(0);
+		expect(officialDirty.dirty).toBe(false);
 	});
 });
 

@@ -21,7 +21,7 @@ import {
 
 const NOW = T0 + 70 * DAY + 5000;
 let t: TestDb;
-let users: string[];
+let users: number[];
 
 beforeEach(() => {
 	t = tempDb();
@@ -71,11 +71,7 @@ describe('GET /api/live/standings', () => {
 		});
 		expect(body.official.rows).toHaveLength(3);
 		const first = body.official.rows[0];
-		expect(first).toMatchObject({
-			rank: 1,
-			username: expect.stringMatching(/^U\d\d$/),
-			title: null
-		});
+		expect(first).toMatchObject({ rank: 1, name: expect.stringMatching(/^U\d\d$/) });
 		expect(Number.isInteger(first.pointsNum)).toBe(true);
 		expect(body.live.rows).toHaveLength(3);
 		expect(body.live.provisionalTournamentIds).toEqual(['running']);
@@ -87,8 +83,16 @@ describe('GET /api/live/standings', () => {
 				officialRank: expect.anything()
 			})
 		);
-		expect(body.age).toEqual({ official: 8000, live: 3000, liveSource: 4000, syncLag: null });
+		expect(body.age).toEqual({ official: 8000, live: 3000, liveSource: 4000 });
 		expect(body.sync).toEqual({ available: true, state: 'disabled', stale: false });
+	});
+
+	it('never exposes a user id: rows carry the display name only', async () => {
+		const body = await get('?limit=100').json();
+		for (const row of [...body.official.rows, ...body.live.rows]) {
+			expect(row).not.toHaveProperty('userId');
+			expect(row.name).toMatch(/^U\d\d$/);
+		}
 	});
 
 	it('pages the rows and validates the query with zod', async () => {
@@ -158,25 +162,19 @@ describe('GET /api/season/status', () => {
 			frozenAt: null,
 			reviewEndsAt: null
 		});
-		expect(body.sync).toEqual({
-			available: true,
-			state: 'disabled',
-			stale: false,
-			lagMs: null,
-			lanePausedUntil: null
-		});
+		expect(body.sync).toEqual({ available: true, state: 'disabled', stale: false });
 	});
 
-	it('reports lag and staleness from the sync health', async () => {
+	it('reports staleness of the recompute from the sync health', async () => {
 		t.db
 			.insert(syncJob)
-			.values({ name: 'tournament_live', cadenceMs: 15_000, nextRunAt: 0 })
+			.values({ name: 'standings_recompute', cadenceMs: 15_000, nextRunAt: 0 })
 			.run();
-		setJson(t.db, lastSuccessKey('tournament_live'), NOW - 20_000, NOW);
+		setJson(t.db, lastSuccessKey('standings_recompute'), NOW - 20_000, NOW);
 		const fresh = await seasonStatusResponse(t.db, NOW).json();
-		expect(fresh.sync).toMatchObject({ stale: false, lagMs: 20_000 });
+		expect(fresh.sync).toMatchObject({ stale: false });
 		const stale = await seasonStatusResponse(t.db, NOW + 60_000).json();
-		expect(stale.sync).toMatchObject({ stale: true, lagMs: 80_000 });
+		expect(stale.sync).toMatchObject({ stale: true });
 		const live = await get('', null, NOW + 120_000).json();
 		expect(live.sync.stale).toBe(true);
 	});

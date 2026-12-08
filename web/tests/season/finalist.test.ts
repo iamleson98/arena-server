@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { finalistStats, type FinalistGame } from '../../src/lib/server/season/finalist.ts';
 
 let n = 0;
-function game(white: string, black: string, over: Partial<FinalistGame> = {}): FinalistGame {
+function game(white: number, black: number, over: Partial<FinalistGame> = {}): FinalistGame {
 	n += 1;
 	return {
 		id: `g${n}`,
@@ -21,52 +21,52 @@ function game(white: string, black: string, over: Partial<FinalistGame> = {}): F
 describe('finalistStats', () => {
 	it('measures opponent concentration and repeated pairs', () => {
 		const games = [
-			game('a', 'b'),
-			game('b', 'a'),
-			game('a', 'b', { tournamentId: 't2' }),
-			game('a', 'c'),
-			game('d', 'c')
+			game(1, 2),
+			game(2, 1),
+			game(1, 2, { tournamentId: 't2' }),
+			game(1, 3),
+			game(4, 3)
 		];
-		const r = finalistStats({ finalists: ['b', 'a'], games, sessionNets: [] });
+		const r = finalistStats({ finalists: [2, 1], games, sessionNets: [] });
 		const a = r.finalists[0];
-		expect(a?.userId).toBe('a');
+		expect(a?.userId).toBe(1);
 		expect(a).toMatchObject({
 			games: 4,
 			tournaments: 2,
-			mostFrequentOpponent: { opponentId: 'b', games: 3 },
+			mostFrequentOpponent: { opponentId: 2, games: 3 },
 			mostFrequentShare: 0.75
 		});
-		expect(a?.repeatedOpponents).toEqual([{ opponentId: 'b', games: 3 }]);
-		expect(r.finalists[1]?.repeatedOpponents).toEqual([{ opponentId: 'a', games: 3 }]);
+		expect(a?.repeatedOpponents).toEqual([{ opponentId: 2, games: 3 }]);
+		expect(r.finalists[1]?.repeatedOpponents).toEqual([{ opponentId: 1, games: 3 }]);
 		expect(r.commonOpponents).toEqual([]);
 	});
 
 	it('lists short games won by the finalist, by loser', () => {
 		const games = [
-			game('a', 'b', { result: 'white', moves: 9 }),
-			game('b', 'a', { result: 'black', durationMs: 29_999 }),
-			game('a', 'b', { result: 'white', moves: 10, durationMs: 30_000 }),
-			game('b', 'a', { result: 'white', moves: 5 })
+			game(1, 2, { result: 'white', moves: 9 }),
+			game(2, 1, { result: 'black', durationMs: 29_999 }),
+			game(1, 2, { result: 'white', moves: 10, durationMs: 30_000 }),
+			game(2, 1, { result: 'white', moves: 5 })
 		];
-		const [a, b] = finalistStats({ finalists: ['a', 'b'], games, sessionNets: [] }).finalists;
+		const [a, b] = finalistStats({ finalists: [1, 2], games, sessionNets: [] }).finalists;
 		expect(a?.shortWins).toEqual([
-			{ loserId: 'b', gameIds: [games[0]?.id, games[1]?.id].sort() }
+			{ loserId: 2, gameIds: [games[0]?.id, games[1]?.id].sort() }
 		]);
-		expect(b?.shortWins).toEqual([{ loserId: 'a', gameIds: [games[3]?.id] }]);
+		expect(b?.shortWins).toEqual([{ loserId: 1, gameIds: [games[3]?.id] }]);
 	});
 
 	it('computes move-time mean and population variance, and an accuracy summary', () => {
 		const games = [
-			game('a', 'b', {
+			game(1, 2, {
 				moveTimesMs: { white: [1000, 3000], black: [500] },
 				accuracy: { white: 90, black: 70 }
 			}),
-			game('b', 'a', {
+			game(2, 1, {
 				moveTimesMs: { white: [100], black: [5000, 1000] },
 				accuracy: { white: 80 }
 			})
 		];
-		const a = finalistStats({ finalists: ['a'], games, sessionNets: [] }).finalists[0];
+		const a = finalistStats({ finalists: [1], games, sessionNets: [] }).finalists[0];
 		// a's times: 1000, 3000, 5000, 1000 -> mean 2500, variance (2.25e6 + 0.25e6 + 6.25e6 + 2.25e6) / 4.
 		expect(a).toMatchObject({
 			moveTimeCount: 4,
@@ -74,7 +74,7 @@ describe('finalistStats', () => {
 			moveTimeVarianceMs2: 2_750_000
 		});
 		expect(a?.accuracy).toEqual({ games: 1, mean: 90, min: 90, max: 90 });
-		const none = finalistStats({ finalists: ['z'], games, sessionNets: [] }).finalists[0];
+		const none = finalistStats({ finalists: [326], games, sessionNets: [] }).finalists[0];
 		expect(none).toMatchObject({
 			games: 0,
 			moveTimeMeanMs: null,
@@ -84,29 +84,25 @@ describe('finalistStats', () => {
 	});
 
 	it('finds common opponents and session-net overlaps between finalists', () => {
-		const games = [game('a', 'x'), game('b', 'x'), game('a', 'y'), game('b', 'a')];
+		const games = [game(1, 301), game(2, 301), game(1, 302), game(2, 1)];
 		const sessionNets = [
-			{ userId: 'a', hash: 'h1' },
-			{ userId: 'a', hash: 'h2' },
-			{ userId: 'b', hash: 'h2' },
-			{ userId: 'c', hash: 'h2' }
+			{ userId: 1, hash: 'h1' },
+			{ userId: 1, hash: 'h2' },
+			{ userId: 2, hash: 'h2' },
+			{ userId: 3, hash: 'h2' }
 		];
-		const r = finalistStats({ finalists: ['a', 'b', 'c'], games, sessionNets });
-		expect(r.commonOpponents).toEqual([{ a: 'a', b: 'b', opponentIds: ['x'] }]);
+		const r = finalistStats({ finalists: [1, 2, 3], games, sessionNets });
+		expect(r.commonOpponents).toEqual([{ a: 1, b: 2, opponentIds: [301] }]);
 		expect(r.sessionOverlaps).toEqual([
-			{ a: 'a', b: 'b', sharedHashes: ['h2'] },
-			{ a: 'a', b: 'c', sharedHashes: ['h2'] },
-			{ a: 'b', b: 'c', sharedHashes: ['h2'] }
+			{ a: 1, b: 2, sharedHashes: ['h2'] },
+			{ a: 1, b: 3, sharedHashes: ['h2'] },
+			{ a: 2, b: 3, sharedHashes: ['h2'] }
 		]);
 	});
 
 	it('skips unusable games instead of throwing', () => {
-		const bad = [
-			game('a', 'a'),
-			game('a', 'b', { moves: -1 }),
-			game('a', 'b', { durationMs: Number.NaN })
-		];
-		const r = finalistStats({ finalists: ['a'], games: bad, sessionNets: [] });
+		const bad = [game(1, 1), game(1, 2, { moves: -1 }), game(1, 2, { durationMs: Number.NaN })];
+		const r = finalistStats({ finalists: [1], games: bad, sessionNets: [] });
 		expect(r.skippedGameIds).toEqual(bad.map((g) => g.id).sort());
 		expect(r.finalists[0]?.games).toBe(0);
 	});

@@ -1,4 +1,3 @@
-import { validateBands } from './bands.ts';
 import { finishedPastCap, pointsDenominator, weekIndex, weightPerMille } from './rules.ts';
 import type {
 	BreakdownEntry,
@@ -28,7 +27,7 @@ export interface ScoringInput {
 }
 
 export interface TournamentScoringEntry {
-	userId: string;
+	userId: number;
 	/** Rank after closing up removed users; null when not ranked. `bracket_pending` keeps its slot. */
 	rank: number | null;
 	/** Exact numerator over `pointsDenominator(config)`. */
@@ -78,13 +77,6 @@ export function validateConfig(config: SeasonConfig): ScoringError[] {
 	if (!(finite(month) && month >= 0)) bad.push('finalMonthRequirement.windowMs');
 	if (!(finite(config.closingCapMs) && config.closingCapMs >= 0)) bad.push('closingCapMs');
 	if (!(finite(config.reviewHoldDays) && config.reviewHoldDays >= 0)) bad.push('reviewHoldDays');
-	const e = config.eligibility;
-	if (!(finite(e.minAccountAgeMs) && e.minAccountAgeMs >= 0))
-		bad.push('eligibility.minAccountAgeMs');
-	if (!isNonNegInt(e.minRatedGames)) bad.push('eligibility.minRatedGames');
-	if (config.bands !== undefined) {
-		for (const problem of validateBands(config.bands)) bad.push(`bands (${problem})`);
-	}
 	return bad.map((field) => ({ code: 'invalid_config', message: `invalid ${field}` }));
 }
 
@@ -139,7 +131,11 @@ export function validateInput(
 			});
 			continue;
 		}
-		if (!isInt(r.lichessRank, 1) || (r.rating !== null && !finite(r.rating))) {
+		if (
+			!isInt(r.userId, 1) ||
+			!isInt(r.lichessRank, 1) ||
+			(r.rating !== null && !finite(r.rating))
+		) {
 			errors.push({
 				code: 'invalid_result',
 				message: `bad numbers for ${r.tournamentId}/${r.userId}`
@@ -158,7 +154,7 @@ export function validateInput(
 			ranks.set(t.id, used);
 		}
 	}
-	const users = new Set<string>();
+	const users = new Set<number>();
 	for (const p of input.participants) {
 		if (users.has(p.userId)) {
 			errors.push({
@@ -168,6 +164,7 @@ export function validateInput(
 		}
 		users.add(p.userId);
 		if (
+			!isInt(p.userId, 1) ||
 			!finite(p.joinedAt) ||
 			p.ratingHistory.some((h) => !finite(h.at) || !finite(h.rating))
 		) {
@@ -183,28 +180,27 @@ export function validateInput(
 interface Context {
 	config: SeasonConfig;
 	season: SeasonWindow;
-	participants: ReadonlyMap<string, ParticipantInput>;
-	excluded: ReadonlyMap<string, string>;
+	participants: ReadonlyMap<number, ParticipantInput>;
+	excluded: ReadonlyMap<number, string>;
 	weightMilli: { arena: number; swiss: number };
 }
 
 function buildExcluded(
 	participants: readonly ParticipantInput[],
 	exclusions: readonly Exclusion[]
-): Map<string, string> {
-	const reasons = new Map<string, string[]>();
-	const add = (userId: string, reason: string) => {
+): Map<number, string> {
+	const reasons = new Map<number, string[]>();
+	const add = (userId: number, reason: string) => {
 		const list = reasons.get(userId);
 		if (list) list.push(reason);
 		else reasons.set(userId, [reason]);
 	};
 	for (const e of exclusions) add(e.userId, e.reason);
 	for (const p of participants) {
-		if (p.tosViolation) add(p.userId, 'tos_violation');
 		if (p.disabled) add(p.userId, 'disabled');
 		if (p.status === 'dq') add(p.userId, 'disqualified');
 	}
-	const out = new Map<string, string>();
+	const out = new Map<number, string>();
 	for (const [userId, list] of reasons)
 		out.set(userId, [...list].sort(compareText)[0] ?? 'excluded');
 	return out;
@@ -284,9 +280,7 @@ function scoreTournament(
 	results: readonly ResultInput[],
 	provisional: boolean
 ): TournamentScoring {
-	const mine = [...results].sort(
-		(a, b) => a.lichessRank - b.lichessRank || compareText(a.userId, b.userId)
-	);
+	const mine = [...results].sort((a, b) => a.lichessRank - b.lichessRank || a.userId - b.userId);
 	// The field is fixed by everyone ever accepted who played (removed and disqualified players
 	// included), so later removals never shrink anyone's scale.
 	let counted = 0;
@@ -393,7 +387,7 @@ function compareRows(a: Keyed, b: Keyed): number {
 	} else if (na !== nb) {
 		return na > 0 ? -1 : 1;
 	}
-	return compareText(a.row.userId, b.row.userId);
+	return a.row.userId - b.row.userId;
 }
 
 /**
@@ -417,8 +411,8 @@ export function computeStandings(
 	}
 
 	const scorings = new Map<string, TournamentScoring>();
-	const candidatesOf = new Map<string, Candidate[]>();
-	const entriesOf = new Map<string, Candidate[]>();
+	const candidatesOf = new Map<number, Candidate[]>();
+	const entriesOf = new Map<number, Candidate[]>();
 	for (const t of tournaments) {
 		const scoring = scoreTournament(
 			ctx,
@@ -493,7 +487,7 @@ export function computeStandings(
 
 	const excludedUsers: ExcludedUser[] = [...ctx.excluded]
 		.map(([userId, reason]) => ({ userId, reason }))
-		.sort((a, b) => compareText(a.userId, b.userId));
+		.sort((a, b) => a.userId - b.userId);
 	const summaries: TournamentSummary[] = tournaments.map((t) => {
 		const s = scorings.get(t.id);
 		return {

@@ -52,15 +52,15 @@ const urlFor = (id: string): string =>
 const KIND_HELP = `'evidence' when a GET can show finalist evidence or other personal data behind a prize decision (it then needs a fresh step-up even to read); 'open' for a console page that shows none`;
 
 const user = {
-	lichessId: 'boss',
-	username: 'boss',
-	title: null,
+	id: 1,
+	displayName: 'admin1',
+	emailVerified: true,
 	roles: ['player', 'admin'] as const,
 	permissions: ['admin:access'] as const
 };
 const session = {
 	id: 'x',
-	userId: 'boss',
+	userId: 1,
 	createdAt: T0,
 	expiresAt: T0 + 8 * 3_600_000,
 	adminVerifiedUntil: null
@@ -133,7 +133,7 @@ describe('every admin route through the real hook', () => {
 	});
 
 	async function visit(id: string, method: string, headers: Record<string, string> = {}) {
-		const { token } = adminSession(db(), 'boss', Date.now());
+		const { token } = adminSession(db(), 1, Date.now());
 		const made = makeEvent({
 			url: `${ORIGIN}${urlFor(id)}`,
 			route: id,
@@ -195,7 +195,7 @@ describe('every admin route through the real hook', () => {
 			const made = makeEvent({ url: `${ORIGIN}${path}`, route: undefined });
 			// no route matched: SvelteKit says so with a null id
 			(made.event as { route: { id: string | null } }).route = { id: null };
-			const { token } = adminSession(db(), 'boss', Date.now());
+			const { token } = adminSession(db(), 1, Date.now());
 			made.event.request.headers.set('cookie', `__Host-session=${token}`);
 			let reached = false;
 			const response = await handle({

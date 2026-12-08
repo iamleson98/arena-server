@@ -2,13 +2,13 @@ import type { Db } from '../../src/lib/server/db/connection.ts';
 import { CONFIG, TABLE } from './world.ts';
 
 export interface Reference {
-	userId: string;
+	userId: number;
 	points: number;
 }
 
 interface RawResult {
 	tournament_id: string;
-	user_id: string;
+	user_id: number;
 	lichess_rank: number;
 }
 
@@ -22,10 +22,10 @@ export function independentStandings(db: Db, seasonId: string): Reference[] {
 		(
 			sql
 				.prepare(
-					`SELECT p.user_id AS id, p.status AS status, u.tos_violation AS tos, u.disabled AS dis
-					 FROM season_participant p JOIN user u ON u.lichess_id = p.user_id WHERE p.season_id = ?`
+					`SELECT p.user_id AS id, p.status AS status, u.disabled AS dis
+					 FROM season_participant p JOIN user u ON u.id = p.user_id WHERE p.season_id = ?`
 				)
-				.all(seasonId) as { id: string; status: string; tos: number; dis: number }[]
+				.all(seasonId) as { id: number; status: string; dis: number }[]
 		).map((p) => [p.id, p])
 	);
 	const tournaments = sql
@@ -34,7 +34,7 @@ export function independentStandings(db: Db, seasonId: string): Reference[] {
 			 AND starts_at < (SELECT ends_at FROM season WHERE id = ?)`
 		)
 		.all(seasonId, seasonId) as { id: string }[];
-	const total = new Map<string, number>();
+	const total = new Map<number, number>();
 	for (const t of tournaments) {
 		const rows = sql
 			.prepare(
@@ -49,12 +49,12 @@ export function independentStandings(db: Db, seasonId: string): Reference[] {
 		let rank = 0;
 		for (const r of rows) {
 			const p = status.get(r.user_id);
-			if (!p || p.status !== 'active' || p.tos || p.dis) continue;
+			if (!p || p.status !== 'active' || p.dis) continue;
 			rank += 1;
 			total.set(r.user_id, (total.get(r.user_id) ?? 0) + (TABLE[rank - 1] ?? 1) * scale);
 		}
 	}
 	return [...total]
 		.map(([userId, points]) => ({ userId, points }))
-		.sort((a, b) => b.points - a.points || (a.userId < b.userId ? -1 : 1));
+		.sort((a, b) => b.points - a.points || a.userId - b.userId);
 }

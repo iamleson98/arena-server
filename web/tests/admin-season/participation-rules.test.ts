@@ -23,17 +23,19 @@ import {
 
 // Who may change the standings once they are frozen for review, and how an appeal's follow-up is
 // applied exactly once.
+const [ALICE, BOB, CAROL] = [1, 2, 3];
+
 let db: Db;
 beforeEach(() => {
 	db = newDb();
 	addSeason(db, { status: 'review', frozenAt: NOW - DAY, reviewEndsAt: NOW + 5 * DAY });
-	for (const id of ['alice', 'bob', 'carol']) {
+	for (const id of [ALICE, BOB, CAROL]) {
 		addUser(db, id);
-		addParticipant(db, id, id === 'carol' ? 'pending' : 'active');
+		addParticipant(db, id, id === CAROL ? 'pending' : 'active');
 	}
 });
 
-const status = (id: string) =>
+const status = (id: number) =>
 	db.select().from(seasonParticipant).where(eq(seasonParticipant.userId, id)).get()?.status;
 const rev = () => db.select().from(season).get()!.standingsRev;
 const audits = (action: string) =>
@@ -46,33 +48,23 @@ const audits = (action: string) =>
 describe('a frozen season', () => {
 	it('is not left by a plain admin removal: that is a disqualification', () => {
 		expect(
-			removeParticipant(
-				db,
-				{ seasonId: SEASON_ID, userId: 'alice', reason: 'x' },
-				'boss',
-				NOW
-			)
+			removeParticipant(db, { seasonId: SEASON_ID, userId: ALICE, reason: 'x' }, 'boss', NOW)
 		).toEqual({
 			ok: false,
 			error: 'use_disqualify'
 		});
-		expect(status('alice')).toBe('active');
+		expect(status(ALICE)).toBe('active');
 		expect(audits('participation.remove')).toHaveLength(0);
 	});
 
 	it('is left by the player themselves, and removal works again while it is not frozen', () => {
-		expect(leaveSeason(db, { seasonId: SEASON_ID, userId: 'bob' }, NOW)).toMatchObject({
+		expect(leaveSeason(db, { seasonId: SEASON_ID, userId: BOB }, NOW)).toMatchObject({
 			ok: true,
 			changed: true
 		});
 		db.update(season).set({ frozenAt: null, status: 'live' }).run();
 		expect(
-			removeParticipant(
-				db,
-				{ seasonId: SEASON_ID, userId: 'alice', reason: 'x' },
-				'boss',
-				NOW
-			)
+			removeParticipant(db, { seasonId: SEASON_ID, userId: ALICE, reason: 'x' }, 'boss', NOW)
 		).toMatchObject({
 			ok: true,
 			changed: true
@@ -80,13 +72,13 @@ describe('a frozen season', () => {
 	});
 
 	it('takes no approval', () => {
-		expect(
-			approveParticipant(db, { seasonId: SEASON_ID, userId: 'carol' }, 'boss', NOW)
-		).toEqual({
-			ok: false,
-			error: 'season_frozen'
-		});
-		expect(status('carol')).toBe('pending');
+		expect(approveParticipant(db, { seasonId: SEASON_ID, userId: CAROL }, 'boss', NOW)).toEqual(
+			{
+				ok: false,
+				error: 'season_frozen'
+			}
+		);
+		expect(status(CAROL)).toBe('pending');
 	});
 });
 
@@ -98,7 +90,7 @@ describe('approving a participant of a running season', () => {
 	it('recomputes the standings and queues the purge, like an exit', () => {
 		const before = rev();
 		expect(
-			approveParticipant(db, { seasonId: SEASON_ID, userId: 'carol' }, 'boss', NOW)
+			approveParticipant(db, { seasonId: SEASON_ID, userId: CAROL }, 'boss', NOW)
 		).toMatchObject({
 			ok: true,
 			changed: true
@@ -110,18 +102,18 @@ describe('approving a participant of a running season', () => {
 				.from(outbox)
 				.all()
 				.map((o) => o.dedupeKey)
-		).toContain(`cf_purge:approve:${SEASON_ID}:carol:${NOW}`);
+		).toContain(`cf_purge:approve:${SEASON_ID}:${CAROL}:${NOW}`);
 		expect(audits('participation.approve')).toHaveLength(1);
 	});
 
 	it('changes nothing for an approval that changed nothing, and nothing in a scheduled season', () => {
 		const before = rev();
-		approveParticipant(db, { seasonId: SEASON_ID, userId: 'alice' }, 'boss', NOW);
+		approveParticipant(db, { seasonId: SEASON_ID, userId: ALICE }, 'boss', NOW);
 		expect(rev()).toBe(before);
 		db.update(season)
 			.set({ status: 'scheduled', startsAt: NOW + DAY })
 			.run();
-		approveParticipant(db, { seasonId: SEASON_ID, userId: 'carol' }, 'boss', NOW);
+		approveParticipant(db, { seasonId: SEASON_ID, userId: CAROL }, 'boss', NOW);
 		expect(rev()).toBe(before);
 		expect(db.select().from(outbox).all()).toHaveLength(0);
 	});
@@ -131,20 +123,20 @@ describe('the follow-up of an accepted appeal', () => {
 	const followUp = {
 		type: 'reinstate_participant',
 		seasonId: SEASON_ID,
-		userId: 'alice'
+		userId: ALICE
 	} as const;
 
 	beforeEach(() => {
 		db.update(seasonParticipant)
 			.set({ status: 'dq', reason: 'engine' })
-			.where(eq(seasonParticipant.userId, 'alice'))
+			.where(eq(seasonParticipant.userId, ALICE))
 			.run();
 	});
 
 	it('is applied once: the marker is in the same transaction and a double submit finds it', () => {
 		const first = applyAppealFollowUp(db, followUp, 'boss', NOW, 'ap1');
 		expect(first).toMatchObject({ ok: true, changed: true });
-		expect(status('alice')).toBe('active');
+		expect(status(ALICE)).toBe('active');
 		const marker = audits(APPEAL_FOLLOW_UP_ACTION);
 		expect(marker).toHaveLength(1);
 		expect(marker[0]).toMatchObject({ target: 'ap1', actor: 'boss' });
@@ -156,14 +148,14 @@ describe('the follow-up of an accepted appeal', () => {
 
 		db.update(seasonParticipant)
 			.set({ status: 'dq' })
-			.where(eq(seasonParticipant.userId, 'alice'))
+			.where(eq(seasonParticipant.userId, ALICE))
 			.run();
 		expect(applyAppealFollowUp(db, followUp, 'boss', NOW + 1, 'ap1')).toEqual({
 			type: 'reinstate_participant',
 			ok: false,
 			error: 'already_applied'
 		});
-		expect(status('alice')).toBe('dq'); // the second submit changed nothing
+		expect(status(ALICE)).toBe('dq'); // the second submit changed nothing
 		expect(audits(APPEAL_FOLLOW_UP_ACTION)).toHaveLength(1);
 		expect(audits('season.reinstate')).toHaveLength(1);
 	});
@@ -176,7 +168,7 @@ describe('the follow-up of an accepted appeal', () => {
 			error: 'season_final'
 		});
 		expect(audits(APPEAL_FOLLOW_UP_ACTION)).toHaveLength(0);
-		expect(status('alice')).toBe('dq');
+		expect(status(ALICE)).toBe('dq');
 		// and it can still be applied (with the season open again)
 		db.update(season).set({ status: 'review' }).run();
 		expect(applyAppealFollowUp(db, followUp, 'boss', NOW + 1, 'ap1')).toMatchObject({

@@ -1,7 +1,7 @@
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { openDatabase, type Db } from '../../src/lib/server/db/connection.ts';
 import { migrateDb } from '../../src/lib/server/db/migrate.ts';
 import { syncJob } from '../../src/lib/server/db/schema.ts';
@@ -12,7 +12,7 @@ import { getSyncHealth } from '../../src/lib/server/sync/health.ts';
 import { enqueueOutbox, OUTBOX_UNHANDLED_KEY } from '../../src/lib/server/sync/outbox.ts';
 import { createSyncRuntime, startSync } from '../../src/lib/server/sync/runtime.ts';
 import { getJson } from '../../src/lib/server/sync/state.ts';
-import { TEAM_PM_KIND } from '../../src/lib/server/participation/announcements.ts';
+import { CF_PURGE_KIND } from '../../src/lib/server/standings/purge.ts';
 import { SyncLock } from '../../src/lib/server/sync/lock.ts';
 import type { SyncConfig } from '../../src/lib/server/sync/types.ts';
 
@@ -25,12 +25,8 @@ beforeEach(() => {
 	migrateDb(db);
 	config = {
 		enabled: true,
-		userAgent: 'chess-arena-tests (tests@example.org)',
-		baseUrl: 'http://127.0.0.1:9',
 		lockPath: path.join(dir, 'sync.lock.db'),
-		allowInsecureBaseUrl: true,
-		tickMs: 1000,
-		minGapMs: 250
+		tickMs: 1000
 	};
 });
 afterEach(() => {
@@ -51,32 +47,24 @@ describe('sync runtime', () => {
 				.sort()
 		).toEqual([
 			'live_projection',
-			'organizer_intents',
-			'rating_history',
 			'season_clock',
 			'sponsor_stats_flush',
-			'standings_recompute',
-			'team_members',
-			'team_requests',
-			'tournament_finalize',
-			'tournament_games',
-			'tournament_live',
-			'tournaments_discover',
-			'user_profiles',
-			'user_profiles_top'
+			'standings_recompute'
 		]);
 		expect(() => SyncLock.acquire(config.lockPath)).toThrow(LockHeldError);
 		await runtime.stop();
 		SyncLock.acquire(config.lockPath).release();
 	});
 
-	it('wires the participation outbox handlers (team_pm is handled, not left waiting)', async () => {
+	it('wires the cf_purge outbox handler (handled, not left waiting)', async () => {
+		// Unset Cloudflare settings make the handler a logged no-op: no network call.
+		vi.stubEnv('CLOUDFLARE_API_TOKEN', '');
 		const runtime = createSyncRuntime(db, config);
-		// An invalid payload is closed by the handler itself, so no Lichess call is made.
-		enqueueOutbox(db, { kind: TEAM_PM_KIND, payload: {}, dedupeKey: 'pm-1' }, 1);
+		enqueueOutbox(db, { kind: CF_PURGE_KIND, payload: { paths: ['/'] }, dedupeKey: 'p-1' }, 1);
 		expect(await runtime.outbox.runDue(2)).toBe(1);
 		expect(getJson<string[]>(db, OUTBOX_UNHANDLED_KEY)).toEqual([]);
 		await runtime.stop();
+		vi.unstubAllEnvs();
 	});
 
 	it('refuses a second runtime while the lock is held', async () => {
@@ -88,23 +76,13 @@ describe('sync runtime', () => {
 		other.$client.close();
 		await first.stop();
 	});
-
-	it('refuses to start without a User-Agent and does not keep the lock', () => {
-		expect(() => createSyncRuntime(db, { ...config, userAgent: ' ' })).toThrow(/User-Agent/);
-		SyncLock.acquire(config.lockPath).release(); // not left held
-	});
 });
 
 describe('start-up switch', () => {
 	const saved = { ...process.env };
 	afterEach(() => {
 		closeDb();
-		for (const key of [
-			'SYNC_ENABLED',
-			'DATABASE_PATH',
-			'SYNC_LOCK_PATH',
-			'LICHESS_USER_AGENT'
-		]) {
+		for (const key of ['SYNC_ENABLED', 'DATABASE_PATH', 'SYNC_LOCK_PATH']) {
 			if (saved[key] === undefined) delete process.env[key];
 			else process.env[key] = saved[key];
 		}
@@ -127,7 +105,6 @@ describe('start-up switch', () => {
 		app.$client.close();
 		process.env.DATABASE_PATH = file;
 		process.env.SYNC_LOCK_PATH = config.lockPath;
-		process.env.LICHESS_USER_AGENT = 'chess-arena-tests (tests@example.org)';
 		process.env.SYNC_ENABLED = 'true';
 		await expect(init()).resolves.toBeUndefined();
 		expect(startSync()).toBe(false);

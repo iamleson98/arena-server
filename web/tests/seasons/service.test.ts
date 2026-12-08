@@ -1,9 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { Db } from '../../src/lib/server/db/connection.ts';
 import { season, seasonInvite } from '../../src/lib/server/db/schema.ts';
-import { DEFAULT_BANDS, DEFAULT_SEASON_CONFIG } from '../../src/lib/server/season/index.ts';
+import { DEFAULT_SEASON_CONFIG } from '../../src/lib/server/season/index.ts';
 import {
-	DEFAULT_TEMPLATES,
 	createInvite,
 	createSeason,
 	effectiveConfig,
@@ -19,7 +18,6 @@ import {
 	DAY,
 	HOUR,
 	NOW,
-	TEAM,
 	addParticipant,
 	addRules,
 	addTournament,
@@ -40,7 +38,6 @@ const input = (over: Partial<CreateSeasonInput> = {}): CreateSeasonInput => ({
 	name: 'Season 2026',
 	startsAt: NOW + 7 * DAY,
 	endsAt: NOW + 90 * DAY,
-	teamId: TEAM,
 	...over
 });
 const create = (over: Partial<CreateSeasonInput> = {}) =>
@@ -59,14 +56,13 @@ const row = (id: string) =>
 
 describe('createSeason', () => {
 	it('stores a scheduled season with the defaults merged in and the current rules', () => {
-		const id = made({ config: { bestN: 6, eligibility: { minRatedGames: 30 } } });
+		const id = made({ config: { bestN: 6, eligibility: { requireRulesAccepted: false } } });
 		const stored = row(id);
 		expect(stored).toMatchObject({
 			status: 'scheduled',
 			registration: 'open',
 			perfs: ['blitz'],
 			rulesVersion: 'v1',
-			teamId: TEAM,
 			frozenAt: null,
 			reviewEndsAt: null
 		});
@@ -78,14 +74,7 @@ describe('createSeason', () => {
 			weeklyCap: 3,
 			minCountedTournaments: 4,
 			reviewHoldDays: 7,
-			berserkable: false,
-			bands: DEFAULT_BANDS,
-			templates: DEFAULT_TEMPLATES,
-			eligibility: {
-				minAccountAgeMs: 14 * DAY,
-				minRatedGames: 30,
-				requireRulesAccepted: true
-			}
+			eligibility: { requireRulesAccepted: false }
 		});
 		expect(stored.config).not.toHaveProperty('registration');
 		expect(stored.config).not.toHaveProperty('perfScope');
@@ -93,7 +82,7 @@ describe('createSeason', () => {
 			...DEFAULT_SEASON_CONFIG,
 			bestN: 6,
 			perfScope: ['blitz'],
-			eligibility: { minRatedGames: 30, minAccountAgeMs: 14 * DAY }
+			eligibility: { requireRulesAccepted: false }
 		});
 		expect(auditActions(db)).toEqual(['season.create']);
 	});
@@ -122,16 +111,7 @@ describe('createSeason', () => {
 		['a non-positive best-N', { bestN: 0 }],
 		['a swiss weight below the arena weight', { swissMultiplier: 0.5 }],
 		['a points table that increases', { pointsTable: [1, 2] }],
-		[
-			'bands with a gap',
-			{
-				bands: [
-					{ key: 'a', min: 0, max: 10 },
-					{ key: 'b', min: 20, max: null }
-				]
-			}
-		],
-		['an invalid template', { templates: { arena: null, swiss: { name: 'x' } } }],
+		['a removed band setting', { bands: [{ key: 'a', min: 0, max: null }] }],
 		['a nested unknown key', { eligibility: { minAge: 1 } }]
 	])('rejects %s in the config', (_name, config) => {
 		const result = create({ config });
@@ -152,18 +132,21 @@ describe('createSeason', () => {
 		}
 	});
 
-	it('refuses a bad name or team and a team already busy over an overlapping window', () => {
+	it('refuses a bad name and a window overlapping another unfinished season', () => {
 		expect(create({ name: 'x' })).toMatchObject({ ok: false, error: 'invalid_input' });
-		expect(create({ teamId: 'bad id!' })).toMatchObject({ ok: false, error: 'invalid_input' });
-		made();
+		const first = made();
 		expect(create({ startsAt: NOW + 30 * DAY, endsAt: NOW + 120 * DAY })).toEqual({
 			ok: false,
-			error: 'team_in_use'
+			error: 'season_overlap'
 		});
 		expect(create({ startsAt: NOW + 91 * DAY, endsAt: NOW + 180 * DAY })).toMatchObject({
 			ok: true
 		});
-		expect(create({ teamId: 'another-team' })).toMatchObject({ ok: true });
+		expect(auditActions(db)).toEqual(['season.create', 'season.create']);
+		db.$client.exec(`UPDATE season SET status = 'final' WHERE id = '${first}'`);
+		expect(create({ startsAt: NOW + 30 * DAY, endsAt: NOW + 89 * DAY })).toMatchObject({
+			ok: true
+		});
 	});
 
 	it('merges a patch over a stored config without losing the rest', () => {
@@ -236,7 +219,7 @@ describe('updateSeason', () => {
 		});
 	});
 
-	it('does not move the window away from existing tournaments, nor onto a busy team', () => {
+	it('does not move the window away from existing tournaments, nor over another season', () => {
 		const id = made();
 		addTournament(db, 't1', { seasonId: id, startsAt: NOW + 10 * DAY });
 		expect(updateSeason(db, id, { startsAt: NOW + 20 * DAY }, 'admin', NOW)).toEqual({
@@ -246,10 +229,13 @@ describe('updateSeason', () => {
 		expect(updateSeason(db, id, { endsAt: NOW + 95 * DAY }, 'admin', NOW)).toMatchObject({
 			ok: true
 		});
-		const other = made({ teamId: 'other', startsAt: NOW + 7 * DAY, endsAt: NOW + 90 * DAY });
-		expect(updateSeason(db, other, { teamId: TEAM }, 'admin', NOW)).toEqual({
+		const other = made({ startsAt: NOW + 96 * DAY, endsAt: NOW + 150 * DAY });
+		expect(updateSeason(db, other, { startsAt: NOW + 90 * DAY }, 'admin', NOW)).toEqual({
 			ok: false,
-			error: 'team_in_use'
+			error: 'season_overlap'
+		});
+		expect(updateSeason(db, other, { startsAt: NOW + 95 * DAY }, 'admin', NOW)).toMatchObject({
+			ok: true
 		});
 	});
 
@@ -311,31 +297,31 @@ describe('updateSeason', () => {
 describe('listSeasons and overview', () => {
 	it('lists the newest window first', () => {
 		const a = made();
-		const b = made({ teamId: 'other', startsAt: NOW + 20 * DAY, endsAt: NOW + 100 * DAY });
+		const b = made({ startsAt: NOW + 91 * DAY, endsAt: NOW + 150 * DAY });
 		expect(listSeasons(db).map((s) => s.id)).toEqual([b, a]);
 	});
 
 	it('summarises participants, tournaments, deadlines and freshness inputs', () => {
 		const id = made();
 		db.$client.exec("UPDATE season SET status = 'live', review_ends_at = " + (NOW + 120 * DAY));
-		for (const [user, status, synced] of [
-			['u1', 'active', NOW - HOUR],
-			['u2', 'active', NOW - 7 * HOUR],
-			['u3', 'pending', null],
-			['u4', 'removed', null]
+		for (const [user, status] of [
+			[1, 'active'],
+			[2, 'active'],
+			[3, 'pending'],
+			[4, 'removed']
 		] as const) {
-			addUser(db, user, { lastProfileSyncAt: synced });
+			addUser(db, user);
 			addParticipant(db, user, status, id);
 		}
 		addTournament(db, 'created1', { seasonId: id, status: 'created' });
 		addTournament(db, 'created2', { seasonId: id, status: 'created' });
 		addTournament(db, 'done', { seasonId: id, status: 'finished' });
-		const overview = getSeasonOverview(db, id, NOW)!;
+		const overview = getSeasonOverview(db, id)!;
 		expect(overview).toMatchObject({
 			status: 'live',
 			participants: { active: 2, pending: 1, removed: 1 },
 			tournaments: { created: 2, finished: 1 },
-			freshness: { standingsComputedAt: null, liveComputedAt: null, staleProfiles: 2 },
+			freshness: { standingsComputedAt: null, liveComputedAt: null },
 			openAppeals: 0,
 			openFlagReports: 0
 		});
@@ -348,7 +334,7 @@ describe('listSeasons and overview', () => {
 			},
 			{ to: 'final', at: NOW + 120 * DAY, automatic: false }
 		]);
-		expect(getSeasonOverview(db, 'missing', NOW)).toBeNull();
+		expect(getSeasonOverview(db, 'missing')).toBeNull();
 	});
 });
 

@@ -1,12 +1,7 @@
 export {
-	ArenaTemplate,
-	DEFAULT_TEMPLATES,
-	ScheduleTemplates,
 	SeasonConfigPatch,
-	SwissTemplate,
 	effectiveConfig,
 	mergeConfig,
-	templatesOf,
 	type ConfigResult,
 	type StoredConfig
 } from './config.ts';
@@ -21,15 +16,6 @@ export {
 	type InviteState,
 	type RevokeInviteResult
 } from './invites.ts';
-export {
-	ICT_OFFSET_MS,
-	planSeasonSchedule,
-	type PlannedTournament,
-	type SchedulePlan,
-	type ScheduleSeason,
-	type SkipReason,
-	type SkippedTournament
-} from './schedule.ts';
 export {
 	CreateSeasonInput,
 	UpdateSeasonInput,

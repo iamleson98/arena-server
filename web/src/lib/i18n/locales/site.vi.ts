@@ -45,12 +45,11 @@ export const siteVi = {
 	'site.age.minutes': 'Cập nhật {n} phút trước',
 	'site.age.hours': 'Cập nhật {n} giờ trước',
 	'site.age.days': 'Cập nhật {n} ngày trước',
-	'site.stale.unknown': 'Dữ liệu có thể đã cũ. Đang thử kết nối lại với Lichess.',
-	'site.stale.seconds': 'Dữ liệu cập nhật {n} giây trước. Đang thử kết nối lại với Lichess.',
-	'site.stale.minutes': 'Dữ liệu cập nhật {n} phút trước. Đang thử kết nối lại với Lichess.',
-	'site.stale.hours': 'Dữ liệu cập nhật {n} giờ trước. Đang thử kết nối lại với Lichess.',
-	'site.stale.days': 'Dữ liệu cập nhật {n} ngày trước. Đang thử kết nối lại với Lichess.',
-
+	'site.stale.unknown': 'Dữ liệu có thể đã cũ. Đang thử lại.',
+	'site.stale.seconds': 'Dữ liệu cập nhật {n} giây trước. Đang thử lại.',
+	'site.stale.minutes': 'Dữ liệu cập nhật {n} phút trước. Đang thử lại.',
+	'site.stale.hours': 'Dữ liệu cập nhật {n} giờ trước. Đang thử lại.',
+	'site.stale.days': 'Dữ liệu cập nhật {n} ngày trước. Đang thử lại.',
 	'site.unit.days': 'ngày',
 	'site.unit.hours': 'giờ',
 	'site.unit.minutes': 'phút',
@@ -83,7 +82,7 @@ export const siteVi = {
 	'site.prizes.p3': 'Hạng ba',
 
 	'site.home.description':
-		'Mùa giải cờ vua trực tuyến trên Lichess: đồng hồ đếm ngược, lịch thi đấu, bảng xếp hạng trực tiếp và bục vinh quang.',
+		'Mùa giải cờ vua trực tuyến: đồng hồ đếm ngược, lịch thi đấu, bảng xếp hạng trực tiếp và bục vinh quang.',
 	'site.podium.title': 'Bục vinh quang',
 	'site.podium.empty': 'Chưa có người chơi nào trên bục.',
 	'site.live.title': 'Bảng xếp hạng trực tiếp',
@@ -92,10 +91,10 @@ export const siteVi = {
 	'site.next.running': 'Đang diễn ra',
 	'site.upcoming.title': 'Giải sắp diễn ra',
 	'site.how.title': 'Cách thức tham gia',
-	'site.how.1.title': 'Đăng nhập Lichess',
-	'site.how.1.body': 'Liên kết tài khoản bằng OAuth, không cần mật khẩu.',
-	'site.how.2.title': 'Vào đội và tham gia',
-	'site.how.2.body': 'Gia nhập đội Lichess của mùa giải và đăng ký.',
+	'site.how.1.title': 'Tạo tài khoản',
+	'site.how.1.body': 'Đăng ký bằng email hoặc Google và chọn tên hiển thị.',
+	'site.how.2.title': 'Tham gia mùa giải',
+	'site.how.2.body': 'Kiểm tra điều kiện và đồng ý thể lệ.',
 	'site.how.3.title': 'Thi đấu và leo hạng',
 	'site.how.3.body': '8 kết quả tốt nhất của bạn được cộng điểm.',
 	'site.champions.title': 'Nhà vô địch các mùa trước',
@@ -103,16 +102,14 @@ export const siteVi = {
 		'Chưa có nhà vô địch. Tên đầu tiên sẽ xuất hiện khi mùa giải đầu tiên kết thúc.',
 
 	'site.standings.description':
-		'Bảng xếp hạng mùa giải cờ vua Học Vui: điểm chính thức, hạng mục theo rating và dự báo trực tiếp.',
+		'Bảng xếp hạng mùa giải cờ vua Học Vui: điểm chính thức và dự báo trực tiếp.',
 	'site.standings.view': 'Chế độ xem bảng xếp hạng',
-	'site.standings.bands': 'Hạng mục rating',
 	'site.standings.caption': 'Bảng xếp hạng mùa giải',
 	'site.standings.empty': 'Chưa có kết quả nào để xếp hạng.',
 	'site.standings.noMatch': 'Không tìm thấy người chơi phù hợp.',
 	'site.standings.liveNote':
 		'Dự báo nếu mùa giải kết thúc ngay bây giờ, tính cả giải đang diễn ra. Chưa phải kết quả chính thức.',
 	'site.tab.overall': 'Tất cả',
-	'site.tab.bands': 'Hạng mục',
 	'site.tab.live': 'Dự báo trực tiếp',
 	'site.col.rank': 'Hạng',
 	'site.col.player': 'Người chơi',
@@ -164,8 +161,6 @@ export const siteVi = {
 
 	'site.player.description':
 		'Hồ sơ, kết quả các giải và cúp của {name} trong mùa giải cờ vua Học Vui.',
-	'site.player.band': 'Hạng mục {band}',
-	'site.player.lichess': 'Xem hồ sơ Lichess',
 	'site.player.seasonRank': 'Hạng mùa giải ({season})',
 	'site.player.results': 'Kết quả các giải',
 	'site.player.resultsNote': 'Chỉ những kết quả tốt nhất được tính vào điểm mùa giải.',

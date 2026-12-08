@@ -41,9 +41,6 @@ function facts(over: Partial<LifecycleFacts> = {}): LifecycleFacts {
 		season: { ...SEASON, frozenAt: null, reviewEndsAt: null },
 		config: { reviewHoldDays: 7, closingCapMs: 3 * HOUR_MS },
 		tournaments: [],
-		top20Ids: [],
-		profileCheckedAt: new Map(),
-		standingsCount: 0,
 		bracketPendingCount: 0,
 		openAppeals: 0,
 		...over
@@ -171,18 +168,12 @@ describe('canFinalise and finalise', () => {
 	const good = (): LifecycleFacts =>
 		facts({
 			season: { ...SEASON, frozenAt: finish, reviewEndsAt: reviewEnd },
-			tournaments: [finished('a', finish, now - 600_000)],
-			top20Ids: ['u1', 'u2'],
-			profileCheckedAt: new Map([
-				['u1', now - 1000],
-				['u2', now - 2000]
-			]),
-			standingsCount: 2
+			tournaments: [finished('a', finish, now - 600_000)]
 		});
 	const clearPodium: Podium = { places: [], ties: [], needsPlayoff: false, ineligible: [] };
 	const tiedPodium: Podium = {
 		places: [],
-		ties: [{ sharedPlace: 1, slots: 2, userIds: ['u1', 'u2'], pointsNum: 5 }],
+		ties: [{ sharedPlace: 1, slots: 2, userIds: [201, 202], pointsNum: 5 }],
 		needsPlayoff: true,
 		ineligible: []
 	};
@@ -228,48 +219,21 @@ describe('canFinalise and finalise', () => {
 		expect(blocks(appeals)).toEqual(['appeals_open']);
 	});
 
-	it('requires every id of the CURRENT top 20, distinct and fresh within an hour', () => {
-		const blocks = (f: LifecycleFacts) => {
-			const d = canFinalise(f, now);
-			return d.ok ? [] : d.blocks;
-		};
-		const stale = good();
-		stale.profileCheckedAt = new Map([
-			['u1', now - 1000],
-			['u2', now - HOUR_MS - 1]
-		]);
-		expect(blocks(stale)).toEqual(['top_profiles_not_recent']);
-		const unchecked = good();
-		unchecked.profileCheckedAt = new Map([['u1', now - 1000]]);
-		expect(blocks(unchecked)).toEqual(['top_profiles_not_checked']);
-		const dup = { ...good(), top20Ids: ['u1', 'u1'] };
-		expect(blocks(dup)).toEqual(['top_profiles_not_checked']);
-		const missing = { ...good(), standingsCount: 25, top20Ids: ['u1', 'u2'] };
-		expect(blocks(missing)).toEqual(['top_profiles_not_checked']);
-		// A check from the future is not a check.
-		const future = good();
-		future.profileCheckedAt = new Map([
-			['u1', now + 1],
-			['u2', now]
-		]);
-		expect(blocks(future)).toEqual(['top_profiles_not_recent']);
-	});
-
 	it('blocks an unresolved podium tie unless an audited resolution covers every tied user', () => {
 		const blockedOn = (r: ReturnType<typeof finalise>) =>
 			r.kind === 'blocked' ? r.reasons : r.kind;
 		expect(blockedOn(finalise('review', good(), tiedPodium, now))).toEqual([
 			'podium_unresolved'
 		]);
-		const partial = { kind: 'shared' as const, auditRef: 'audit-1', userIds: ['u1'] };
+		const partial = { kind: 'shared' as const, auditRef: 'audit-1', userIds: [201] };
 		expect(blockedOn(finalise('review', good(), tiedPodium, now, partial))).toEqual([
 			'podium_unresolved'
 		]);
-		const noAudit = { kind: 'shared' as const, auditRef: '', userIds: ['u1', 'u2'] };
+		const noAudit = { kind: 'shared' as const, auditRef: '', userIds: [201, 202] };
 		expect(blockedOn(finalise('review', good(), tiedPodium, now, noAudit))).toEqual([
 			'podium_unresolved'
 		]);
-		const full = { kind: 'playoff' as const, auditRef: 'audit-2', userIds: ['u1', 'u2'] };
+		const full = { kind: 'playoff' as const, auditRef: 'audit-2', userIds: [201, 202] };
 		expect(finalise('review', good(), tiedPodium, now, full)).toEqual({
 			kind: 'ok',
 			transition: { from: 'review', to: 'final' },

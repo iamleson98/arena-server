@@ -1,4 +1,3 @@
-import { DEFAULT_BANDS } from './bands.ts';
 import type { SeasonConfig } from './types.ts';
 import { DAY_MS, HOUR_MS } from './types.ts';
 
@@ -15,10 +14,9 @@ export const DEFAULT_SEASON_CONFIG: SeasonConfig = {
 	weekOffsetMs: 7 * HOUR_MS,
 	minCountedTournaments: 4,
 	finalMonthRequirement: { required: true, windowMs: 30 * DAY_MS },
-	eligibility: { minAccountAgeMs: 14 * DAY_MS, minRatedGames: 20, requireRulesAccepted: true },
+	eligibility: { requireRulesAccepted: true },
 	perfScope: [],
 	reviewHoldDays: 7,
 	closingCapMs: 3 * HOUR_MS,
-	registration: 'open',
-	bands: DEFAULT_BANDS
+	registration: 'open'
 };

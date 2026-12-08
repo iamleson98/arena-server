@@ -51,13 +51,13 @@ describe('liveProjection worked example', () => {
 			tour('draft', { startsAt: NOW + 2 * DAY_MS, status: 'created', finishedAt: null })
 		],
 		results: [
-			...race('done', ['a', 'b']),
-			...race('live', ['b', 'a']),
-			...race('unsynced', ['a']),
-			...race('later', ['a']),
-			...race('draft', ['a'])
+			...race('done', [1, 2]),
+			...race('live', [2, 1]),
+			...race('unsynced', [1]),
+			...race('later', [1]),
+			...race('draft', [1])
 		],
-		participants: [...fillerPlayers(), player('a'), player('b')],
+		participants: [...fillerPlayers(), player(1), player(2)],
 		exclusions: []
 	};
 
@@ -65,8 +65,8 @@ describe('liveProjection worked example', () => {
 		const p = project(base);
 		expect(p.pointsDen).toBe(DEN);
 		expect(p.provisionalTournamentIds).toEqual(['live', 'unsynced']);
-		const a = p.rows.find((r) => r.userId === 'a');
-		const b = p.rows.find((r) => r.userId === 'b');
+		const a = p.rows.find((r) => r.userId === 1);
+		const b = p.rows.find((r) => r.userId === 2);
 		// done: a 25, b 18. live (current ranks): b 25, a 18. unsynced: a 25 (field 30, rank 1).
 		expect(a).toMatchObject({
 			officialPointsNum: 25 * 30_000,
@@ -82,7 +82,7 @@ describe('liveProjection worked example', () => {
 			['unsynced', true],
 			['live', true]
 		]);
-		expect(p.official.rows.find((r) => r.userId === 'a')?.pointsNum).toBe(25 * 30_000);
+		expect(p.official.rows.find((r) => r.userId === 1)?.pointsNum).toBe(25 * 30_000);
 		expect(p.official.tournaments.map((t) => t.tournamentId)).toEqual(['done']);
 	});
 
@@ -108,7 +108,7 @@ describe('liveProjection worked example', () => {
 			...base,
 			results: [
 				...base.results,
-				{ tournamentId: 'nope', userId: 'a', lichessRank: 1, played: true, rating: null }
+				{ tournamentId: 'nope', userId: 1, lichessRank: 1, played: true, rating: null }
 			]
 		});
 		expect(unknown).toMatchObject({ ok: false });

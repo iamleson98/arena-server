@@ -16,7 +16,7 @@ export interface Paging {
 	total: number;
 }
 
-/** How fresh the Lichess-derived numbers are (F6): shown on every page that has them. */
+/** How fresh the derived numbers are (F6): shown on every page that has them. */
 export interface DataAge {
 	/** False when the sync health could not be read: treat the data as stale. */
 	available: boolean;
@@ -24,20 +24,20 @@ export interface DataAge {
 	stale: boolean;
 	/** `running`, `disabled`, `lock_held` or `stopped` (this process). */
 	state: string;
-	/** Age of the last successful live fetch; null before the first. */
-	lagMs: number | null;
-	lanePausedUntil: number | null;
 	/** When the official standings were last recomputed; null before the first. */
 	standingsComputedAt: number | null;
 	/** When the live projection was last computed (live and closing seasons only). */
 	liveComputedAt: number | null;
 }
 
+/** How a player appears publicly: the display name only (also the profile route key). */
 export interface PlayerRef {
-	/** Lowercase Lichess id: the profile route key. */
-	userId: string;
-	username: string;
-	title: string | null;
+	name: string;
+}
+
+/** Admin pages also carry the user id (the key of every admin action on the player). */
+export interface AdminPlayerRef extends PlayerRef {
+	userId: number;
 }
 
 export type SeasonStatus = 'scheduled' | 'live' | 'closing' | 'review' | 'final';
@@ -80,7 +80,6 @@ export interface RankedPlayer extends PlayerRef {
 	/** `pointsNum / pointsDen`, for display only. */
 	points: number;
 	countedCount: number;
-	band: string | null;
 	/** The points include a running or not yet final tournament. */
 	provisional: boolean;
 	/** `officialRank - rank` (positive = climbed since the last official computation); null when unknown. */
@@ -163,20 +162,9 @@ export interface HomeModel {
 	data: DataAge;
 }
 
-export interface BandView {
-	key: string;
-	min: number;
-	max: number | null;
-	/** Active participants in the band. */
-	count: number;
-}
-
 export interface StandingsRow extends PlayerRef {
 	/** Official rank (finished, finalised tournaments only). */
 	rank: number;
-	/** Rank inside the selected band, null without a band filter. */
-	bandRank: number | null;
-	band: string | null;
 	pointsNum: number;
 	points: number;
 	countedCount: number;
@@ -199,8 +187,6 @@ export interface StandingsModel {
 	season: SeasonSummary | null;
 	pointsDen: number | null;
 	rows: StandingsRow[];
-	bands: BandView[];
-	band: string | null;
 	q: string;
 	paging: Paging;
 	/** The projection is current: rows may carry `projection`. */
@@ -280,14 +266,10 @@ export interface TrophyView {
 
 export interface PlayerModel extends PlayerRef {
 	serverNow: number;
-	lichessUrl: string;
-	/** Rating per perf (current, from the last profile sync). */
-	ratings: { perf: string; rating: number }[];
 	joinedAt: number | null;
 	season: {
 		seasonId: string;
 		seasonName: string;
-		band: string | null;
 		/** Null while the standings hold no row for them. */
 		rank: number | null;
 		pointsNum: number;
@@ -342,9 +324,6 @@ export interface AdminSyncSummary {
 	available: boolean;
 	state: string;
 	message: string;
-	lanePausedUntil: number | null;
-	/** `valid`, `absent`, `expired`, `unknown`... as the organizer token provider reports it. */
-	tokenStatus: string;
 	jobs: {
 		name: string;
 		enabled: boolean;
@@ -356,10 +335,6 @@ export interface AdminSyncSummary {
 		lastError: string | null;
 	}[];
 	staleJobs: string[];
-	blockedTournaments: { tournamentId: string; reason: string; at: number }[];
-	finalizeFailures: { tournamentId: string; attempts: number; lastError: string | null }[];
-	gamesBacklog: number;
-	oldestUnfinalizedAgeMs: number | null;
 }
 
 export interface AdminDashboardModel {
@@ -377,19 +352,13 @@ export interface AdminDashboardModel {
 	recentAudit: AuditRowView[];
 }
 
-export interface AdminParticipantRow extends PlayerRef {
+export interface AdminParticipantRow extends AdminPlayerRef {
 	status: string;
 	reason: string | null;
-	band: string | null;
-	ratingAtJoin: number | null;
-	ratingPeak90: number | null;
 	joinedAt: number;
 	rulesVersionAccepted: string | null;
 	rulesAcceptedAt: number | null;
 	disabled: boolean;
-	tosViolation: boolean;
-	profileSyncedAt: number | null;
-	inTeam: boolean;
 	rank: number | null;
 	points: number | null;
 	openFlagReports: number;
@@ -420,31 +389,12 @@ export interface AdminTournamentRow {
 	resultRows: number;
 	finalRows: number;
 	lastFinalSyncAt: number | null;
-	/** The organizer intent that made or last changed it (null for one created outside the portal). */
-	intent: {
-		id: string;
-		kind: string;
-		status: string;
-		attempts: number;
-		lastError: string | null;
-		updatedAt: number;
-	} | null;
 }
 
 export interface AdminTournamentsModel {
 	serverNow: number;
 	seasonId: string;
 	tournaments: AdminTournamentRow[];
-	/** Creation intents that did not produce a mirrored tournament yet (planned, sent, failed). */
-	openIntents: {
-		id: string;
-		kind: string;
-		status: string;
-		attempts: number;
-		lastError: string | null;
-		createdAt: number;
-		updatedAt: number;
-	}[];
 }
 
 export interface AdminAuditModel {
@@ -457,7 +407,7 @@ export type AuditVerdict =
 	| { ok: true; checked: number; lastSeq: number | null }
 	| { ok: false; checked: number; badSeq: number; reason: 'prev_hash' | 'hash' };
 
-export interface FlagReportRow extends PlayerRef {
+export interface FlagReportRow extends AdminPlayerRef {
 	id: string;
 	seasonId: string;
 	note: string;
@@ -465,9 +415,8 @@ export interface FlagReportRow extends PlayerRef {
 	status: string;
 	createdBy: string;
 	createdAt: number;
-	/** Lichess's current flags on the account (not ours to clear). */
+	/** The account is disabled. */
 	disabled: boolean;
-	tosViolation: boolean;
 	participantStatus: string | null;
 }
 
@@ -503,14 +452,12 @@ export interface AdminSyncDashboardModel {
 	}[];
 }
 
-export interface FinalistRow extends PlayerRef {
+export interface FinalistRow extends AdminPlayerRef {
 	rank: number;
 	pointsNum: number;
 	points: number;
-	accountCreatedAt: number | null;
+	accountCreatedAt: number;
 	disabled: boolean;
-	tosViolation: boolean;
-	profileSyncedAt: number | null;
 	stats: FinalistStats;
 }
 

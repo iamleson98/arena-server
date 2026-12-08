@@ -32,7 +32,7 @@ const decision = (kind: FlagDecision) => async (event: AdminEvent) => {
 	return { ok: true as const, decision: kind };
 };
 
-/** Confirm a report: the exclusion stays (Lichess's flag binds us either way). */
+/** Confirm a report: the exclusion stays. */
 export const confirm = decision('confirm');
-/** Dismiss one of our reports as a false positive; Lichess's own marks stay binding. */
+/** Dismiss a report as a false positive; a disabled account stays disabled. */
 export const dismiss = decision('dismiss');

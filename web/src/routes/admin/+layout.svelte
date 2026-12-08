@@ -100,7 +100,7 @@
 					class="text-text-muted mr-2 hidden text-sm lg:inline"
 					data-testid="admin-user"
 				>
-					{t('admin.shell.signedInAs', { name: data.admin.username })}
+					{t('admin.shell.signedInAs', { name: data.admin.name })}
 				</span>
 				<AdminLangSwitch />
 				<ThemeToggle />

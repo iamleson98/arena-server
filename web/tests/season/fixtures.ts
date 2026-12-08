@@ -28,23 +28,22 @@ export function tour(id: string, over: Partial<TournamentInput> = {}): Tournamen
 	};
 }
 
-export function player(userId: string, over: Partial<ParticipantInput> = {}): ParticipantInput {
+export function player(userId: number, over: Partial<ParticipantInput> = {}): ParticipantInput {
 	return {
 		userId,
 		status: 'active',
 		joinedAt: T0,
-		tosViolation: false,
 		disabled: false,
 		ratingHistory: [{ perf: 'blitz', at: T0, rating: 1500 }],
 		...over
 	};
 }
 
-export const fillerIds = (n: number): string[] =>
-	Array.from({ length: n }, (_, i) => `f${String(i + 1).padStart(2, '0')}`);
+/** Filler users 101..100+n: above the named test users (ids below 100). */
+export const fillerIds = (n: number): number[] => Array.from({ length: n }, (_, i) => 101 + i);
 
 /** Results where `first` take ranks 1.. and fillers complete the field to `total` players. */
-export function race(tournamentId: string, first: readonly string[], total = 30): ResultInput[] {
+export function race(tournamentId: string, first: readonly number[], total = 30): ResultInput[] {
 	const order = [...first, ...fillerIds(60).filter((f) => !first.includes(f))].slice(0, total);
 	return order.map((userId, i) => ({
 		tournamentId,

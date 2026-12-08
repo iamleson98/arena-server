@@ -33,11 +33,6 @@ export interface LifecycleFacts {
 	config: Pick<SeasonConfig, 'reviewHoldDays' | 'closingCapMs'>;
 	/** Every portal-created tournament of the season (the loader passes all of them, any status). */
 	tournaments: readonly TournamentFacts[];
-	/** User ids of the CURRENT standings' top 20 (fewer when the standings are shorter), best first. */
-	top20Ids: readonly string[];
-	/** Last profile re-check time per user id. */
-	profileCheckedAt: ReadonlyMap<string, number>;
-	standingsCount: number;
 	/** `bracket_pending` results still waiting for a rating-history snapshot. */
 	bracketPendingCount: number;
 	/** Appeals still waiting for the owner's answer: the review is not over while one is open. */
@@ -161,8 +156,6 @@ export type FinaliseBlock =
 	| 'review_window_too_short'
 	| 'tournament_not_settled'
 	| 'final_resync_not_recent'
-	| 'top_profiles_not_checked'
-	| 'top_profiles_not_recent'
 	| 'bracket_pending'
 	| 'appeals_open'
 	| 'podium_unresolved';
@@ -174,7 +167,7 @@ const FRESH_MS = HOUR_MS;
 /**
  * REVIEW-3 row 9: refused unless the season is frozen, the review window has elapsed (>= last
  * finish + hold days), no bracket result is pending, and within the last hour every scored
- * tournament had a final re-sync and each of the current top 20 profiles was checked.
+ * tournament had a final re-sync.
  */
 export function canFinalise(
 	facts: LifecycleFacts,
@@ -197,14 +190,6 @@ export function canFinalise(
 	const scored = facts.tournaments.filter((t) => finishedInCap(t, facts));
 	if (!scored.every((t) => recent(t.lastFinalSyncAt ?? undefined)))
 		blocks.push('final_resync_not_recent');
-	const ids = facts.top20Ids;
-	const distinct = new Set(ids).size === ids.length;
-	const missing = ids.some((id) => !facts.profileCheckedAt.has(id));
-	if (!distinct || missing || ids.length < Math.min(20, facts.standingsCount)) {
-		blocks.push('top_profiles_not_checked');
-	} else if (!ids.every((id) => recent(facts.profileCheckedAt.get(id)))) {
-		blocks.push('top_profiles_not_recent');
-	}
 	if (facts.bracketPendingCount > 0) blocks.push('bracket_pending');
 	if (facts.openAppeals > 0) blocks.push('appeals_open');
 	return blocks.length === 0 ? { ok: true } : { ok: false, blocks };
@@ -216,7 +201,7 @@ export interface PodiumResolution {
 	/** Audit log entry that recorded the owner's decision; required. */
 	auditRef: string;
 	/** Every user of every unresolved tie must be listed. */
-	userIds: readonly string[];
+	userIds: readonly number[];
 }
 
 export type FinaliseResult =

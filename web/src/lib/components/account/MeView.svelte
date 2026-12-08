@@ -1,6 +1,5 @@
 <script lang="ts">
 	import { enhance } from '$app/forms';
-	import ExternalLinkIcon from '@lucide/svelte/icons/external-link';
 	import TrophyIcon from '@lucide/svelte/icons/trophy';
 	import { onMount } from 'svelte';
 	import { Alert, AlertDescription, AlertTitle } from '#lib/components/ui/alert/index.js';
@@ -15,7 +14,6 @@
 	import { SuiForm, createSuiForm, suiEnhance } from '#lib/sui/form/index.js';
 	import { SuiSkeleton } from '#lib/sui/skeleton/index.js';
 	import LoginLink from './LoginLink.svelte';
-	import SignOut from './SignOut.svelte';
 	import StateBlock from './StateBlock.svelte';
 
 	// `/me`: the signed-in player's summary. The page is anonymous HTML; this component asks
@@ -24,7 +22,7 @@
 	const query = createParticipationQuery();
 	const leaveForm = createSuiForm(leaveSchema);
 
-	let leftNote = $state<'refreshed' | 'queued' | null>(null);
+	let left = $state(false);
 
 	onMount(() => void query.refresh());
 
@@ -102,28 +100,12 @@
 							class="bg-surface-2 text-text grid size-12 place-items-center rounded-full text-lg font-bold"
 							aria-hidden="true"
 						>
-							{view.user.username.slice(0, 1).toUpperCase()}
+							{view.user.name.slice(0, 1).toUpperCase()}
 						</span>
-						<div class="min-w-0">
-							<h2 id="me-name" class="text-text truncate text-lg">
-								{#if view.user.title}<span class="text-gold">{view.user.title}</span
-									>{/if}
-								{view.user.username}
-							</h2>
-							<a
-								class="text-text-muted text-sm underline"
-								href="https://lichess.org/@/{encodeURIComponent(
-									view.user.username
-								)}"
-								target="_blank"
-								rel="noopener noreferrer"
-							>
-								{t('account.me.lichess')}
-								<ExternalLinkIcon class="inline size-3.5" aria-hidden="true" />
-							</a>
-						</div>
+						<h2 id="me-name" class="text-text min-w-0 truncate text-lg">
+							{view.user.name}
+						</h2>
 					</div>
-					<div class="mt-4"><SignOut returnTo={localized('/')} /></div>
 				</section>
 
 				<section
@@ -137,16 +119,6 @@
 							<Badge variant={out(view) ? 'outline' : 'secondary'}>
 								{t(`account.me.status.${mine.status}` as TranslationKey)}
 							</Badge>
-							{#if mine.band}
-								<Badge variant="outline">
-									{t('account.me.band', { band: mine.band })}
-									{#if mine.bandProvisional}
-										<span title={t('account.me.band.provisionalHint')}
-											>· {t('account.me.band.provisional')}</span
-										>
-									{/if}
-								</Badge>
-							{/if}
 						</p>
 						<p class="text-text-muted mt-3" data-testid="me-next">
 							{t(
@@ -160,18 +132,13 @@
 						{:else if mine.nextStep === 'participation.next.disqualified'}
 							<p class="text-text-muted mt-2 text-sm">{t('account.me.dq.body')}</p>
 						{/if}
-						{#if view.season?.teamUrl && mine.nextStep === 'participation.next.play'}
+						{#if mine.nextStep === 'participation.next.play'}
 							<div class="mt-4">
-								<SuiButton
-									href={view.season.teamUrl}
-									target="_blank"
-									rel="noopener noreferrer"
-									class="min-h-11"
-								>
+								<SuiButton href={localized('/play')} class="min-h-11">
 									{t('account.join.done.cta')}
 								</SuiButton>
 							</div>
-						{:else if mine.nextStep === 'participation.next.join_team' || mine.nextStep === 'participation.next.await_approval'}
+						{:else if mine.nextStep === 'participation.next.await_approval'}
 							<div class="mt-4">
 								<SuiButton
 									href={localized('/join')}
@@ -200,11 +167,9 @@
 			</div>
 
 			<div class="grid content-start gap-4">
-				{#if leftNote}
+				{#if left}
 					<Alert data-testid="me-left" role="status">
-						<AlertDescription
-							>{t(`account.me.leave.${leftNote}` as TranslationKey)}</AlertDescription
-						>
+						<AlertDescription>{t('account.me.leave.done')}</AlertDescription>
 					</Alert>
 				{/if}
 
@@ -404,12 +369,8 @@
 							class="mt-3 grid gap-3"
 							{@attach suiEnhance(leaveForm, enhance, {
 								invalidateAll: false,
-								onsuccess: (result) => {
-									const note = (
-										result.data as
-											{ followUp?: 'refreshed' | 'queued' } | undefined
-									)?.followUp;
-									leftNote = note ?? 'queued';
+								onsuccess: () => {
+									left = true;
 									void query.refresh();
 								}
 							})}

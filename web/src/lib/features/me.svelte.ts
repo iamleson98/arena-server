@@ -14,8 +14,8 @@ import {
 const isUser = (value: unknown): value is MeUser =>
 	typeof value === 'object' &&
 	value !== null &&
-	typeof (value as MeUser).lichessId === 'string' &&
-	typeof (value as MeUser).username === 'string';
+	typeof (value as MeUser).displayName === 'string' &&
+	typeof (value as MeUser).emailVerified === 'boolean';
 
 export class MeStore {
 	user = $state<MeUser | null>(null);

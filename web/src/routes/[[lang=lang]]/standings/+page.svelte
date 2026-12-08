@@ -35,17 +35,14 @@
 		model.rows.map((row): TableRow => {
 			const shown = rowFor(row, query.tab, den);
 			return {
-				userId: row.userId,
-				username: row.username,
-				title: row.title,
-				band: row.band,
+				name: row.name,
 				rank: shown.rank,
 				points: shown.points,
 				countedCount: row.countedCount,
 				bestRanks: row.bestRanks,
 				delta: shown.delta,
 				provisional: shown.provisional,
-				me: row.userId === me.user?.lichessId
+				me: row.name === me.user?.displayName
 			};
 		})
 	);
@@ -125,7 +122,6 @@
 		>
 			<SearchIcon class="size-5 flex-none" aria-hidden="true" />
 			{#if query.tab !== 'overall'}<input type="hidden" name="tab" value={query.tab} />{/if}
-			{#if query.band}<input type="hidden" name="band" value={query.band} />{/if}
 			<input
 				type="search"
 				name="q"
@@ -139,21 +135,6 @@
 			/>
 		</form>
 	</div>
-
-	{#if query.tab === 'bands'}
-		<div class="mb-3.5">
-			<Segmented
-				label={t('site.standings.bands')}
-				active={query.band}
-				items={model.bands.map((band) => ({
-					key: band.key,
-					label: band.key,
-					count: band.count,
-					href: `${base}${standingsSearch({ tab: 'bands', band: band.key, q: query.q })}`
-				}))}
-			/>
-		</div>
-	{/if}
 
 	{#if query.tab === 'live'}
 		<p class="text-text-muted mb-3 text-sm">{t('site.standings.liveNote')}</p>
@@ -173,7 +154,7 @@
 		</div>
 	{:else}
 		<ol class="flex flex-col gap-1.5 {Table ? 'md:hidden' : ''}" data-testid="standings-cards">
-			{#each view as row (row.userId)}
+			{#each view as row (row.name)}
 				<li>
 					<StandingRow
 						{row}

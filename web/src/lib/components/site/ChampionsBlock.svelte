@@ -26,16 +26,16 @@
 					{s.seasonName}
 				</h3>
 				<ol class="flex flex-col gap-2">
-					{#each s.places as p (p.userId)}
+					{#each s.places as p (p.name)}
 						<li>
 							<a
-								href={localized(`/players/${p.userId}`)}
+								href={localized(`/players/${encodeURIComponent(p.name)}`)}
 								class="flex min-h-11 items-center gap-3 rounded-xl"
 							>
 								<RankMedal rank={p.rank} />
-								<PlayerAvatar userId={p.userId} username={p.username} size={36} />
+								<PlayerAvatar name={p.name} size={36} />
 								<span class="text-text min-w-0 flex-1 truncate font-semibold"
-									>{p.username}</span
+									>{p.name}</span
 								>
 								{#if p.points !== null}
 									<span class="text-text-muted text-sm tabular-nums"

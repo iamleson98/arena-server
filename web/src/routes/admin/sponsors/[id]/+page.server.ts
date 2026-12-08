@@ -7,6 +7,7 @@ import {
 import { requireAdmin } from '#lib/server/auth/roles.js';
 import { adminPageLang } from '#lib/server/auth/stepup/page.js';
 import { db } from '#lib/server/db/index.js';
+import { userActor } from '#lib/server/db/ids.js';
 import { SponsorError, listForAdmin, updateSponsor } from '#lib/server/sponsors/index.js';
 import type { Actions, PageServerLoad } from './$types';
 
@@ -29,7 +30,7 @@ export const actions: Actions = {
 		const upload = await storeUpload(parsed.data.file, lang, parsed.values);
 		if (!upload.ok) return upload.failure;
 		try {
-			updateSponsor(db(), user.lichessId, event.params.id, {
+			updateSponsor(db(), userActor(user.id), event.params.id, {
 				...parsed.data.fields,
 				...(upload.stored && { logo: { hash: upload.stored.hash, ext: upload.stored.ext } })
 			});

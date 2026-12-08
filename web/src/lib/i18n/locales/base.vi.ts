@@ -1,7 +1,7 @@
 // The core strings (shell, auth, enrolment); the areas add theirs in their own files.
 export const baseVi = {
 	'app.name': 'Giải cờ vua Học Vui',
-	'app.tagline': 'Mùa giải cờ vua trực tuyến trên Lichess',
+	'app.tagline': 'Mùa giải cờ vua trực tuyến',
 	'a11y.skipToContent': 'Bỏ qua đến nội dung chính',
 	'nav.main': 'Điều hướng chính',
 	'nav.tabs': 'Điều hướng nhanh',
@@ -17,7 +17,6 @@ export const baseVi = {
 	'lang.label': 'Ngôn ngữ',
 	'lang.switchTo': 'Chuyển sang English',
 	'lang.short': 'EN',
-	'footer.disclaimer': 'Sự kiện độc lập, không liên kết hay được bảo trợ bởi Lichess.org.',
 	'footer.rules': 'Luật thi',
 	'footer.sponsors': 'Nhà tài trợ',
 	'footer.hocvui': 'Học Vui',
@@ -26,7 +25,7 @@ export const baseVi = {
 	'placeholder.comingSoonBody': 'Trang này đang được xây dựng. Hãy quay lại sau nhé.',
 	'page.home.title': 'Trang chủ',
 	'page.home.description':
-		'Mùa giải cờ vua trực tuyến: đồng hồ đếm ngược, bảng xếp hạng và giải đấu trên Lichess.',
+		'Mùa giải cờ vua trực tuyến: đồng hồ đếm ngược, bảng xếp hạng và giải đấu.',
 	'page.standings.title': 'Bảng xếp hạng',
 	'page.tournaments.title': 'Giải đấu',
 	'page.me.title': 'Tôi',

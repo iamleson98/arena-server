@@ -1,6 +1,7 @@
 import { and, eq, gte, sql } from 'drizzle-orm';
 import { adminTotp, auditLog } from '../../db/schema.ts';
 import type { Conn } from '../../sync/state.ts';
+import { actorUserId, userActor } from '../../db/ids.ts';
 
 export const LOCKOUT_ACTION = 'admin.stepup.lockout';
 /** This many lockouts within the window keep the account locked until `portal admin reset`. */
@@ -13,11 +14,11 @@ export const PERMANENT_LOCK = 8_640_000_000_000_000;
  * Lockouts of an account since `since`, from the audit log (no schema change needed). A reset
  * is a fresh start: only lockouts after the account's last `admin.reset` count.
  */
-export function lockoutsSince(conn: Conn, lichessId: string, since: number): number {
+export function lockoutsSince(conn: Conn, userId: number, since: number): number {
 	const reset = conn
 		.select({ at: sql<number | null>`max(${auditLog.at})` })
 		.from(auditLog)
-		.where(and(eq(auditLog.action, 'admin.reset'), eq(auditLog.target, lichessId)))
+		.where(and(eq(auditLog.action, 'admin.reset'), eq(auditLog.target, userActor(userId))))
 		.get();
 	const from = Math.max(since, reset?.at ?? 0);
 	return (
@@ -27,7 +28,7 @@ export function lockoutsSince(conn: Conn, lichessId: string, since: number): num
 			.where(
 				and(
 					eq(auditLog.action, LOCKOUT_ACTION),
-					eq(auditLog.actor, lichessId),
+					eq(auditLog.actor, userActor(userId)),
 					gte(auditLog.at, from)
 				)
 			)
@@ -38,7 +39,7 @@ export function lockoutsSince(conn: Conn, lichessId: string, since: number): num
 export type LockoutSummary = {
 	since: number;
 	total: number;
-	accounts: { lichessId: string; lockouts: number; lastAt: number; permanent: boolean }[];
+	accounts: { userId: number; lockouts: number; lastAt: number; permanent: boolean }[];
 };
 
 /**
@@ -53,10 +54,12 @@ export function lockoutSummary(conn: Conn, since: number): LockoutSummary {
 		.where(and(eq(auditLog.action, LOCKOUT_ACTION), gte(auditLog.at, since)))
 		.orderBy(auditLog.seq)
 		.all();
-	const byAccount = new Map<string, { lockouts: number; lastAt: number }>();
+	const byAccount = new Map<number, { lockouts: number; lastAt: number }>();
 	for (const row of rows) {
-		const seen = byAccount.get(row.actor);
-		byAccount.set(row.actor, { lockouts: (seen?.lockouts ?? 0) + 1, lastAt: row.at });
+		const userId = actorUserId(row.actor);
+		if (userId === null) continue;
+		const seen = byAccount.get(userId);
+		byAccount.set(userId, { lockouts: (seen?.lockouts ?? 0) + 1, lastAt: row.at });
 	}
 	const permanent = new Set(
 		conn
@@ -68,11 +71,11 @@ export function lockoutSummary(conn: Conn, since: number): LockoutSummary {
 	);
 	return {
 		since,
-		total: rows.length,
-		accounts: [...byAccount].map(([lichessId, seen]) => ({
-			lichessId,
+		total: [...byAccount.values()].reduce((sum, seen) => sum + seen.lockouts, 0),
+		accounts: [...byAccount].map(([userId, seen]) => ({
+			userId,
 			...seen,
-			permanent: permanent.has(lichessId)
+			permanent: permanent.has(userId)
 		}))
 	};
 }

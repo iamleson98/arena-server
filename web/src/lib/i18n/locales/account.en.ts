@@ -1,6 +1,6 @@
 // Strings owned by the account UI agent; merged into en.ts. Keys are flat and unique across files.
 export const accountEn = {
-	'account.signIn': 'Sign in with Lichess',
+	'account.signIn': 'Sign in',
 	'account.signOut': 'Sign out',
 	'account.signOutAll': 'Sign out everywhere',
 	'account.state.loading': 'Loading',
@@ -12,13 +12,11 @@ export const accountEn = {
 	'account.unit.m': 'm',
 	'account.unit.s': 's',
 
-	'account.err.unauthenticated': 'Sign in with Lichess to do this.',
+	'account.err.unauthenticated': 'Sign in to do this.',
 	'account.err.invalid_input': 'Some details are not valid. Check the fields and send again.',
 	'account.err.unknown_season': 'There is no season to do this for right now.',
 	'account.err.not_allowed':
 		'Your account cannot join this season again. Use the appeal page if you think this is a mistake.',
-	'account.err.profile_refresh_needed':
-		'We are re-reading your Lichess profile. Try again in a few minutes.',
 	'account.err.no_rules_published':
 		'The rules are not published yet, so joining is not possible.',
 	'account.err.not_eligible': 'You do not meet the joining conditions yet.',
@@ -46,13 +44,7 @@ export const accountEn = {
 	'account.err.busy': 'The system is busy. Try again in a few minutes.',
 
 	'account.reason.season_closed': 'The season no longer accepts players.',
-	'account.reason.account_not_in_good_standing':
-		'Your Lichess account is closed or marked for a terms violation.',
-	'account.reason.account_age_unknown':
-		'We could not read when your Lichess account was created.',
-	'account.reason.account_too_young': 'Your Lichess account is younger than the minimum age.',
-	'account.reason.rated_games_unknown': 'We could not read your number of rated games.',
-	'account.reason.too_few_rated_games': 'You have not played the minimum number of rated games.',
+	'account.reason.account_not_in_good_standing': 'Your account is disabled.',
 	'account.reason.rules_not_accepted': 'You need to accept the current rules.',
 	'account.reason.invite_required': 'This season needs an invitation code.',
 	'account.reason.invite_revoked': 'This invitation code was revoked.',
@@ -60,23 +52,11 @@ export const accountEn = {
 	'account.reason.invite_exhausted': 'This invitation code has no uses left.',
 
 	'account.check.title': 'Joining conditions',
-	'account.check.accountAge': 'Account age',
-	'account.check.accountAge.pass': 'Account is {have} days old (at least {need} needed).',
-	'account.check.accountAge.fail': 'Account is only {have} days old, at least {need} needed.',
-	'account.check.accountAge.unknown': 'Reading your Lichess account creation date.',
-	'account.check.accountAge.fix': 'Come back when the account is old enough.',
-	'account.check.ratedGames': 'Rated games',
-	'account.check.ratedGames.pass': '{have} rated games (at least {need} needed).',
-	'account.check.ratedGames.fail': 'Only {have} rated games, at least {need} needed.',
-	'account.check.ratedGames.unknown': 'Reading your number of games.',
-	'account.check.ratedGames.fix': 'Play more rated games on Lichess, then check again.',
 	'account.check.goodStanding': 'Account standing',
-	'account.check.goodStanding.pass': 'Your Lichess account is in good standing.',
-	'account.check.goodStanding.fail':
-		'Lichess has closed this account or marked it for a violation.',
+	'account.check.goodStanding.pass': 'Your account is in good standing.',
+	'account.check.goodStanding.fail': 'This account is disabled.',
 	'account.check.goodStanding.unknown': 'Checking the account standing.',
-	'account.check.goodStanding.fix':
-		'That decision belongs to Lichess. Contact Lichess if you think it is a mistake.',
+	'account.check.goodStanding.fix': 'Contact the organizers if you think this is a mistake.',
 	'account.check.rulesAccepted': 'Rules',
 	'account.check.rulesAccepted.pass': 'You accepted the current rules.',
 	'account.check.rulesAccepted.fail': 'The rules need to be accepted.',
@@ -85,29 +65,29 @@ export const accountEn = {
 
 	'account.join.title': 'Join the season',
 	'account.join.description':
-		'The steps to join the season: sign in, check eligibility, accept the rules, join the Lichess team.',
-	'account.join.landing':
-		'Sign in with Lichess, check the conditions, accept the rules and join the tournament team on Lichess. Joining is free.',
+		'The steps to join the season: sign in, check eligibility, accept the rules and, when the season asks for it, wait for approval.',
+	'account.join.landing': 'Sign in, check the conditions and accept the rules. Joining is free.',
 	'account.join.steps': 'Joining steps',
 	'account.join.step.signin': 'Sign in',
 	'account.join.step.eligibility': 'Eligibility',
 	'account.join.step.rules': 'Rules',
-	'account.join.step.team': 'Lichess team',
+	'account.join.step.approval': 'Approval',
 	'account.join.continue': 'Continue',
-	'account.join.signin.title': 'Sign in with Lichess',
+	'account.join.signin.title': 'Sign in',
 	'account.join.signin.body':
-		'Your identity is your Lichess account. All games are played on Lichess; this portal only reads the results.',
+		'Sign in to your account to join. Every game of the season is played here.',
 	'account.join.signin.note':
-		'We never see your password and we keep no Lichess access token after you sign in.',
-	'account.join.signin.cta': 'Sign in with Lichess',
-	'account.join.signup': 'Create a free Lichess account',
+		'Your public name is the display name you chose; your email is never shown.',
+	'account.join.signin.cta': 'Sign in',
+	'account.join.signup': 'Create a free account',
+	'account.join.approval.title': 'Wait for approval',
+	'account.join.approval.body':
+		'This season asks an organizer to approve each player. This page updates by itself.',
+	'account.join.approval.waiting': 'Waiting for approval',
 	'account.join.check.title': 'Checking the conditions',
-	'account.join.check.body': 'We read your Lichess profile to check each condition.',
-	'account.join.check.reading': 'Reading your Lichess profile; this updates by itself.',
+	'account.join.check.body': 'We check each condition against your account.',
 	'account.join.check.failed':
 		'Some conditions are not met yet. Follow the hint on each row, then check again.',
-	'account.join.check.wait': 'Checking',
-	'account.join.check.again': 'Check again',
 	'account.join.rules.title': 'Accept the rules',
 	'account.join.rules.version': 'Rules {version}, in force from {date}.',
 	'account.join.rules.open': 'Open the rules on their own page',
@@ -120,17 +100,9 @@ export const accountEn = {
 	'account.join.invite.label': 'Invitation code',
 	'account.join.invite.hint': 'This season only takes people with an invitation code.',
 	'account.join.invite.format': 'The invitation code is not in the right format.',
-	'account.join.team.title': 'Join the Lichess team',
-	'account.join.team.body':
-		'Only members of the tournament team on Lichess can enter the tournaments. The status updates by itself.',
-	'account.join.team.awaiting_approval': 'Waiting for the organizer to approve',
-	'account.join.team.awaiting_team': 'Approved. Send your request to join the team on Lichess',
-	'account.join.team.joined': 'Joined',
-	'account.join.team.open': 'Open the team on Lichess',
-	'account.join.team.waiting': 'Waiting',
 	'account.join.done.title': 'You have joined the season',
-	'account.join.done.body': 'Good luck. The tournaments are played on Lichess.',
-	'account.join.done.cta': 'Play on Lichess',
+	'account.join.done.body': 'Good luck in the season.',
+	'account.join.done.cta': 'Play now',
 	'account.join.done.account': 'See my account',
 	'account.join.norules.title': 'The rules are not published',
 	'account.join.norules.body':
@@ -154,8 +126,7 @@ export const accountEn = {
 	'account.me.title': 'My account',
 	'account.me.signedOut.title': 'Sign in to see your account',
 	'account.me.signedOut.body':
-		'Sign in with Lichess to see your participation, rank, results per tournament and trophies.',
-	'account.me.lichess': 'Lichess profile',
+		'Sign in to see your participation, rank, results per tournament and trophies.',
 	'account.me.status.title': 'Season participation',
 	'account.me.status.pending': 'Pending approval',
 	'account.me.status.active': 'Playing',
@@ -164,16 +135,11 @@ export const accountEn = {
 	'account.me.status.none': 'You have not joined this season.',
 	'account.me.status.open': 'See the joining steps',
 	'account.me.join': 'Join the season',
-	'account.me.band': 'Band {band}',
-	'account.me.band.provisional': 'provisional',
-	'account.me.band.provisionalHint':
-		'The band uses your current rating because your 90-day peak is not known yet.',
 	'account.next.removed': 'You are no longer in this season.',
 	'account.next.disqualified': 'Your account was disqualified from the season.',
 	'account.next.accept_rules': 'Read and accept the new version of the rules.',
 	'account.next.await_approval': 'The organizer is approving your registration.',
-	'account.next.join_team': 'Join the tournament team on Lichess to play.',
-	'account.next.play': 'You are ready. Play the tournaments on Lichess.',
+	'account.next.play': 'You are ready. Play your games.',
 	'account.me.removed.body':
 		'Your results no longer count. If you think this is a mistake you can appeal once the season is in review.',
 	'account.me.dq.body':
@@ -227,13 +193,9 @@ export const accountEn = {
 		'No trophies yet. The top three of a season receive one when results are final.',
 	'account.me.trophies.place': 'Place {rank}',
 	'account.me.leave.title': 'Leave the season',
-	'account.me.leave.body':
-		'Leaving stops your results from counting and removes you from the Lichess team. It cannot be undone.',
+	'account.me.leave.body': 'Leaving stops your results from counting. It cannot be undone.',
+	'account.me.leave.done': 'You left the season.',
 	'account.me.leave.confirm': 'I want to leave the season',
-	'account.me.leave.refreshed':
-		'You left the season and the player lists of upcoming tournaments were updated.',
-	'account.me.leave.queued':
-		'You left the season. Removing you from the Lichess team and updating the upcoming tournaments will finish in a few minutes.',
 	'account.me.leave.submit': 'Leave the season',
 
 	'account.rules.title': 'Official Rules',
@@ -261,7 +223,7 @@ export const accountEn = {
 	'account.appeal.who.excluded': 'Players who left or were removed from the season.',
 	'account.appeal.who.flagged': 'Players whose account is under a fair-play review.',
 	'account.appeal.who.top': 'Players currently ranked in the top 20.',
-	'account.appeal.signedOut': 'Sign in with Lichess to send or see your appeal.',
+	'account.appeal.signedOut': 'Sign in to send or see your appeal.',
 	'account.appeal.deadline.title': 'Appeal deadline',
 	'account.appeal.deadline.ict': 'Vietnam time (ICT, UTC+7): {time}',
 	'account.appeal.deadline.local': 'Your time ({zone}): {time}',

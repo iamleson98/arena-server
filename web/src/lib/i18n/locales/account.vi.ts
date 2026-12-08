@@ -1,6 +1,6 @@
 // Strings owned by the account UI agent; merged into vi.ts. Keys are flat and unique across files.
 export const accountVi = {
-	'account.signIn': 'Đăng nhập bằng Lichess',
+	'account.signIn': 'Đăng nhập',
 	'account.signOut': 'Đăng xuất',
 	'account.signOutAll': 'Đăng xuất mọi thiết bị',
 	'account.state.loading': 'Đang tải',
@@ -13,13 +13,11 @@ export const accountVi = {
 	'account.unit.s': 's',
 
 	// errors returned by the actions
-	'account.err.unauthenticated': 'Bạn cần đăng nhập bằng Lichess để làm việc này.',
+	'account.err.unauthenticated': 'Bạn cần đăng nhập để làm việc này.',
 	'account.err.invalid_input': 'Thông tin chưa hợp lệ. Kiểm tra lại các ô rồi gửi lại.',
 	'account.err.unknown_season': 'Hiện chưa có mùa giải nào để thực hiện việc này.',
 	'account.err.not_allowed':
 		'Tài khoản của bạn không thể tham gia lại mùa giải này. Hãy dùng mục kháng nghị nếu bạn cho rằng có nhầm lẫn.',
-	'account.err.profile_refresh_needed':
-		'Chúng tôi đang đọc lại hồ sơ Lichess của bạn. Thử lại sau vài phút.',
 	'account.err.no_rules_published': 'Thể lệ chưa được công bố nên chưa thể tham gia.',
 	'account.err.not_eligible': 'Bạn chưa đủ điều kiện tham gia.',
 	'account.err.rate_limited': 'Bạn thao tác quá nhanh. Chờ một lát rồi thử lại.',
@@ -45,12 +43,7 @@ export const accountVi = {
 
 	// why joining was refused
 	'account.reason.season_closed': 'Mùa giải không còn nhận người tham gia.',
-	'account.reason.account_not_in_good_standing':
-		'Tài khoản Lichess của bạn đang bị đóng hoặc bị đánh dấu vi phạm.',
-	'account.reason.account_age_unknown': 'Chưa đọc được ngày tạo tài khoản Lichess của bạn.',
-	'account.reason.account_too_young': 'Tài khoản Lichess của bạn chưa đủ tuổi tối thiểu.',
-	'account.reason.rated_games_unknown': 'Chưa đọc được số ván xếp hạng của bạn.',
-	'account.reason.too_few_rated_games': 'Bạn chưa chơi đủ số ván xếp hạng tối thiểu.',
+	'account.reason.account_not_in_good_standing': 'Tài khoản của bạn đang bị khoá.',
 	'account.reason.rules_not_accepted': 'Bạn cần đồng ý với thể lệ hiện hành.',
 	'account.reason.invite_required': 'Mùa giải này cần mã mời.',
 	'account.reason.invite_revoked': 'Mã mời này đã bị thu hồi.',
@@ -59,22 +52,11 @@ export const accountVi = {
 
 	// eligibility checklist
 	'account.check.title': 'Điều kiện tham gia',
-	'account.check.accountAge': 'Tuổi tài khoản',
-	'account.check.accountAge.pass': 'Tài khoản {have} ngày tuổi (cần ít nhất {need}).',
-	'account.check.accountAge.fail': 'Tài khoản mới {have} ngày tuổi, cần ít nhất {need} ngày.',
-	'account.check.accountAge.unknown': 'Đang đọc ngày tạo tài khoản Lichess.',
-	'account.check.accountAge.fix': 'Hãy quay lại khi tài khoản đủ tuổi.',
-	'account.check.ratedGames': 'Số ván xếp hạng',
-	'account.check.ratedGames.pass': '{have} ván xếp hạng (cần ít nhất {need}).',
-	'account.check.ratedGames.fail': 'Mới {have} ván xếp hạng, cần ít nhất {need}.',
-	'account.check.ratedGames.unknown': 'Đang đọc số ván của bạn.',
-	'account.check.ratedGames.fix': 'Chơi thêm ván xếp hạng trên Lichess rồi kiểm tra lại.',
 	'account.check.goodStanding': 'Tình trạng tài khoản',
-	'account.check.goodStanding.pass': 'Tài khoản Lichess hoạt động bình thường.',
-	'account.check.goodStanding.fail': 'Lichess đang đóng hoặc đánh dấu vi phạm tài khoản này.',
+	'account.check.goodStanding.pass': 'Tài khoản hoạt động bình thường.',
+	'account.check.goodStanding.fail': 'Tài khoản này đang bị khoá.',
 	'account.check.goodStanding.unknown': 'Đang kiểm tra tình trạng tài khoản.',
-	'account.check.goodStanding.fix':
-		'Quyết định này thuộc về Lichess. Liên hệ Lichess nếu bạn cho rằng có nhầm lẫn.',
+	'account.check.goodStanding.fix': 'Liên hệ ban tổ chức nếu bạn cho rằng có nhầm lẫn.',
 	'account.check.rulesAccepted': 'Thể lệ',
 	'account.check.rulesAccepted.pass': 'Bạn đã đồng ý thể lệ hiện hành.',
 	'account.check.rulesAccepted.fail': 'Cần đồng ý thể lệ.',
@@ -84,29 +66,30 @@ export const accountVi = {
 	// join flow
 	'account.join.title': 'Tham gia mùa giải',
 	'account.join.description':
-		'Các bước để tham gia mùa giải: đăng nhập, kiểm tra điều kiện, đồng ý thể lệ, vào đội Lichess.',
+		'Các bước để tham gia mùa giải: đăng nhập, kiểm tra điều kiện, đồng ý thể lệ và chờ duyệt nếu mùa giải yêu cầu.',
 	'account.join.landing':
-		'Đăng nhập bằng Lichess, kiểm tra điều kiện, đồng ý thể lệ rồi vào đội Lichess của giải. Tham gia hoàn toàn miễn phí.',
+		'Đăng nhập, kiểm tra điều kiện rồi đồng ý thể lệ. Tham gia hoàn toàn miễn phí.',
 	'account.join.steps': 'Các bước tham gia',
 	'account.join.step.signin': 'Đăng nhập',
 	'account.join.step.eligibility': 'Điều kiện',
 	'account.join.step.rules': 'Thể lệ',
-	'account.join.step.team': 'Đội Lichess',
+	'account.join.step.approval': 'Duyệt',
 	'account.join.continue': 'Tiếp tục',
-	'account.join.signin.title': 'Đăng nhập bằng Lichess',
+	'account.join.signin.title': 'Đăng nhập',
 	'account.join.signin.body':
-		'Danh tính của bạn là tài khoản Lichess. Mọi ván đấu đều diễn ra trên Lichess, cổng này chỉ đọc kết quả.',
+		'Đăng nhập vào tài khoản của bạn để tham gia. Mọi ván đấu của mùa giải đều diễn ra tại đây.',
 	'account.join.signin.note':
-		'Chúng tôi không biết mật khẩu của bạn và không giữ mã truy cập Lichess sau khi đăng nhập xong.',
-	'account.join.signin.cta': 'Đăng nhập bằng Lichess',
-	'account.join.signup': 'Tạo tài khoản Lichess miễn phí',
+		'Tên công khai của bạn là tên hiển thị bạn đã chọn; email của bạn không bao giờ được hiển thị.',
+	'account.join.signin.cta': 'Đăng nhập',
+	'account.join.signup': 'Tạo tài khoản miễn phí',
+	'account.join.approval.title': 'Chờ duyệt',
+	'account.join.approval.body':
+		'Mùa giải này cần ban tổ chức duyệt từng người chơi. Trang này tự cập nhật.',
+	'account.join.approval.waiting': 'Đang chờ duyệt',
 	'account.join.check.title': 'Kiểm tra điều kiện',
-	'account.join.check.body': 'Chúng tôi đọc hồ sơ Lichess của bạn để kiểm tra từng điều kiện.',
-	'account.join.check.reading': 'Đang đọc hồ sơ Lichess của bạn, trang tự cập nhật.',
+	'account.join.check.body': 'Chúng tôi kiểm tra từng điều kiện dựa trên tài khoản của bạn.',
 	'account.join.check.failed':
 		'Bạn chưa đáp ứng một số điều kiện. Làm theo gợi ý ở từng dòng rồi bấm kiểm tra lại.',
-	'account.join.check.wait': 'Đang kiểm tra',
-	'account.join.check.again': 'Kiểm tra lại',
 	'account.join.rules.title': 'Đồng ý thể lệ',
 	'account.join.rules.version': 'Thể lệ {version}, hiệu lực từ {date}.',
 	'account.join.rules.open': 'Mở thể lệ trong trang riêng',
@@ -119,17 +102,9 @@ export const accountVi = {
 	'account.join.invite.label': 'Mã mời',
 	'account.join.invite.hint': 'Mùa giải này chỉ nhận người có mã mời.',
 	'account.join.invite.format': 'Mã mời không đúng định dạng.',
-	'account.join.team.title': 'Vào đội Lichess',
-	'account.join.team.body':
-		'Chỉ thành viên đội Lichess của giải mới được vào các giải đấu. Trạng thái tự cập nhật.',
-	'account.join.team.awaiting_approval': 'Đang chờ ban tổ chức duyệt',
-	'account.join.team.awaiting_team': 'Đã duyệt. Hãy gửi yêu cầu vào đội trên Lichess',
-	'account.join.team.joined': 'Đã tham gia',
-	'account.join.team.open': 'Mở đội trên Lichess',
-	'account.join.team.waiting': 'Đang chờ',
 	'account.join.done.title': 'Bạn đã tham gia mùa giải',
-	'account.join.done.body': 'Chúc bạn thi đấu tốt. Các giải đấu diễn ra trên Lichess.',
-	'account.join.done.cta': 'Chơi trên Lichess',
+	'account.join.done.body': 'Chúc bạn thi đấu tốt trong mùa giải.',
+	'account.join.done.cta': 'Chơi ngay',
 	'account.join.done.account': 'Xem tài khoản của tôi',
 	'account.join.norules.title': 'Thể lệ chưa được công bố',
 	'account.join.norules.body':
@@ -155,8 +130,7 @@ export const accountVi = {
 	'account.me.title': 'Tài khoản của tôi',
 	'account.me.signedOut.title': 'Đăng nhập để xem tài khoản',
 	'account.me.signedOut.body':
-		'Đăng nhập bằng Lichess để xem trạng thái tham gia, thứ hạng, kết quả từng giải và cúp của bạn.',
-	'account.me.lichess': 'Hồ sơ Lichess',
+		'Đăng nhập để xem trạng thái tham gia, thứ hạng, kết quả từng giải và cúp của bạn.',
 	'account.me.status.title': 'Tham gia mùa giải',
 	'account.me.status.pending': 'Chờ duyệt',
 	'account.me.status.active': 'Đang tham gia',
@@ -165,16 +139,11 @@ export const accountVi = {
 	'account.me.status.none': 'Bạn chưa tham gia mùa giải này.',
 	'account.me.status.open': 'Xem các bước tham gia',
 	'account.me.join': 'Tham gia mùa giải',
-	'account.me.band': 'Nhóm {band}',
-	'account.me.band.provisional': 'tạm thời',
-	'account.me.band.provisionalHint':
-		'Nhóm tạm tính theo điểm hiện tại vì chưa đọc được điểm cao nhất 90 ngày.',
 	'account.next.removed': 'Bạn không còn trong mùa giải này.',
 	'account.next.disqualified': 'Tài khoản của bạn đã bị loại khỏi mùa giải.',
 	'account.next.accept_rules': 'Hãy đọc và đồng ý phiên bản thể lệ mới.',
 	'account.next.await_approval': 'Đang chờ ban tổ chức duyệt đăng ký của bạn.',
-	'account.next.join_team': 'Hãy vào đội Lichess của giải để được thi đấu.',
-	'account.next.play': 'Bạn đã sẵn sàng. Chơi các giải đấu trên Lichess.',
+	'account.next.play': 'Bạn đã sẵn sàng. Hãy bắt đầu thi đấu.',
 	'account.me.removed.body':
 		'Kết quả của bạn không còn được tính. Nếu bạn cho rằng có nhầm lẫn, bạn có thể kháng nghị khi mùa giải bước vào giai đoạn thẩm định.',
 	'account.me.dq.body':
@@ -228,12 +197,9 @@ export const accountVi = {
 	'account.me.trophies.place': 'Hạng {rank}',
 	'account.me.leave.title': 'Rời mùa giải',
 	'account.me.leave.body':
-		'Rời mùa giải sẽ ngừng tính kết quả của bạn và đưa bạn ra khỏi đội Lichess. Việc này không hoàn tác được.',
+		'Rời mùa giải sẽ ngừng tính kết quả của bạn. Việc này không hoàn tác được.',
+	'account.me.leave.done': 'Bạn đã rời mùa giải.',
 	'account.me.leave.confirm': 'Tôi muốn rời mùa giải',
-	'account.me.leave.refreshed':
-		'Bạn đã rời mùa giải và danh sách người chơi các giải sắp tới đã được cập nhật.',
-	'account.me.leave.queued':
-		'Bạn đã rời mùa giải. Việc đưa bạn ra khỏi đội Lichess và cập nhật các giải sắp tới sẽ hoàn tất trong ít phút.',
 	'account.me.leave.submit': 'Rời mùa giải',
 
 	// /rules
@@ -262,7 +228,7 @@ export const accountVi = {
 	'account.appeal.who.excluded': 'Người chơi đã rời hoặc bị loại khỏi mùa giải.',
 	'account.appeal.who.flagged': 'Người chơi có tài khoản đang bị xem xét công bằng.',
 	'account.appeal.who.top': 'Người chơi đang nằm trong nhóm 20 hạng đầu.',
-	'account.appeal.signedOut': 'Đăng nhập bằng Lichess để gửi hoặc xem kháng nghị của bạn.',
+	'account.appeal.signedOut': 'Đăng nhập để gửi hoặc xem kháng nghị của bạn.',
 	'account.appeal.deadline.title': 'Hạn kháng nghị',
 	'account.appeal.deadline.ict': 'Giờ Việt Nam (ICT, UTC+7): {time}',
 	'account.appeal.deadline.local': 'Giờ của bạn ({zone}): {time}',

@@ -97,9 +97,9 @@ describe('route classes', () => {
 		expect(new Set(limiters).size).toBe(limiters.length);
 		for (const limiter of limiters) limiter.reset();
 		// CGNAT: a shared address can sign in a whole street before it is limited
-		const burst = Array.from({ length: 30 }, () => authLimits.loginIp.take('shared', 0).ok);
+		const burst = Array.from({ length: 30 }, () => authLimits.signinIp.take('shared', 0).ok);
 		expect(burst.every(Boolean)).toBe(true);
-		expect(authLimits.loginIp.take('shared', 0).ok).toBe(false);
+		expect(authLimits.signinIp.take('shared', 0).ok).toBe(false);
 		for (const limiter of limiters) limiter.reset();
 	});
 

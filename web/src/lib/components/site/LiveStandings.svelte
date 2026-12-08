@@ -16,6 +16,8 @@
 
 	const { t, localized } = useI18n();
 	const me = useMe();
+	// rows carry the public name only; the signed-in player's is the `displayName` of /api/me
+	const myName = $derived(me?.user?.displayName ?? null);
 
 	let polled = $state(false);
 	let rows = $state<RankedPlayer[]>([]);
@@ -39,12 +41,12 @@
 			const body: unknown = await response.json();
 			if (!isLiveBody(body)) return false;
 			const before = polled ? rows : initial;
-			const next = rowsFromBody(body, before);
+			const next = rowsFromBody(body);
 			const top = next.slice(0, 10);
 			moved = movedKeys(before, top);
 			rows = top;
 			polled = true;
-			mine = me?.user ? (next.find((r) => r.userId === me.user?.lichessId) ?? null) : null;
+			mine = myName === null ? null : (next.find((r) => r.name === myName) ?? null);
 			polledAge = body.age.live ?? body.age.official;
 			serverStale = body.sync.stale;
 			return true;
@@ -85,28 +87,24 @@
 		if (me?.user) void pull();
 	});
 
-	const myId = $derived(me?.user?.lichessId ?? null);
 	// Beyond the first 100 rows of the poll, the player's own official row comes from their
 	// participation view, so they always see their rank.
 	const own = $derived<RankedPlayer | null>(
 		mine ??
 			(me?.user && me.standing
 				? {
-						userId: me.user.lichessId,
-						username: me.user.username,
-						title: me.user.title,
+						name: me.user.displayName,
 						rank: me.standing.rank,
 						officialRank: me.standing.rank,
 						pointsNum: me.standing.pointsNum,
 						points: me.standing.points,
 						countedCount: me.standing.countedCount,
-						band: me.standing.band,
 						provisional: false,
 						rankDelta: null
 					}
 				: null)
 	);
-	const pinned = $derived(own && !shown.some((r) => r.userId === own.userId) ? own : null);
+	const pinned = $derived(own && !shown.some((r) => r.name === own.name) ? own : null);
 </script>
 
 <div class="mb-2.5"><DataAge ageMs={age} stale={isStale} live /></div>
@@ -115,13 +113,13 @@
 	<EmptyState message={t('site.standings.empty')} />
 {:else}
 	<ol class="flex flex-col gap-1.5" data-testid="top10">
-		{#each shown as row (row.userId)}
+		{#each shown as row (row.name)}
 			<li animate:flip={{ duration: reduced() ? 0 : 300 }}>
 				<StandingRow
 					{row}
 					rank={row.rank}
-					me={row.userId === myId}
-					moved={moved.has(row.userId)}
+					me={row.name === myName}
+					moved={moved.has(row.name)}
 					delta={row.rankDelta}
 				/>
 			</li>

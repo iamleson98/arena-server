@@ -491,8 +491,10 @@ describe('startup in production', () => {
 		ORIGIN: ORIGIN,
 		HOST: '127.0.0.1',
 		ADDRESS_HEADER: 'CF-Connecting-IP',
-		LICHESS_CLIENT_ID: 'chess-arena',
-		ADMIN_LICHESS_IDS: 'boss',
+		ADMIN_USER_IDS: '1',
+		MAIL_TRANSPORT: 'smtp',
+		SMTP_HOST: 'smtp.example.org',
+		MAIL_FROM: 'no-reply@chess.example.org',
 		ADMIN_SECRET_KEY: ADMIN_KEY,
 		ACCESS_TEAM_DOMAIN: TEAM,
 		ACCESS_AUD: AUD
@@ -570,10 +572,9 @@ describe('startup in production', () => {
 		});
 	});
 
-	it('refuses a missing, malformed or shared ADMIN_SECRET_KEY and a bad step-up length', () => {
+	it('refuses a missing or malformed ADMIN_SECRET_KEY and a bad step-up length', () => {
 		expect(refusal({ ADMIN_SECRET_KEY: undefined })).toMatch(/ADMIN_SECRET_KEY/);
 		expect(refusal({ ADMIN_SECRET_KEY: 'short' })).toMatch(/ADMIN_SECRET_KEY/);
-		expect(refusal({ ORGANIZER_TOKEN_KEY: ADMIN_KEY })).toMatch(/differ/);
 		expect(refusal({ ADMIN_STEPUP_MINUTES: '0' })).toMatch(/ADMIN_STEPUP_MINUTES/);
 		expect(refusal({ ADMIN_STEPUP_MINUTES: '6' })).toMatch(/ADMIN_STEPUP_MINUTES/);
 		expect(
@@ -588,24 +589,24 @@ describe('startup in production', () => {
 	});
 
 	it('checks ADMIN_ACCESS_EMAILS: well formed, every admin listed, nobody else', () => {
-		expect(refusal({ ADMIN_ACCESS_EMAILS: 'boss=boss@example.org' })).toBeNull();
+		expect(refusal({ ADMIN_ACCESS_EMAILS: '1=boss@example.org' })).toBeNull();
 		for (const bad of [
-			'boss',
-			'boss=',
-			'boss=not-an-email',
+			'1',
+			'1=',
+			'1=not-an-email',
 			'Not Valid=a@b.co',
-			'boss=a@b.co,boss=c@d.co',
-			'boss=a@b.co,ghost=g@b.co', // ghost is not an admin
-			'boss=a@b.co=c'
+			'1=a@b.co,1=c@d.co',
+			'1=a@b.co,901=g@b.co', // 901 is not an admin
+			'1=a@b.co=c'
 		]) {
 			expect(refusal({ ADMIN_ACCESS_EMAILS: bad }), bad).toMatch(/ADMIN_ACCESS_EMAILS/);
 		}
 		expect(
 			refusal({
-				ADMIN_LICHESS_IDS: 'boss,admin1',
-				ADMIN_ACCESS_EMAILS: 'boss=boss@example.org'
+				ADMIN_USER_IDS: '1,900',
+				ADMIN_ACCESS_EMAILS: '1=boss@example.org'
 			})
-		).toMatch(/every ADMIN_LICHESS_IDS/);
+		).toMatch(/every ADMIN_USER_IDS/);
 	});
 
 	it('leaves a plain dev server alone', () => {
@@ -741,7 +742,7 @@ describe('the gate on /admin/** through the hook', () => {
 			'/en/standings',
 			'/api/me',
 			'/healthz',
-			'/auth/login',
+			'/auth/google',
 			'/administrator'
 		]) {
 			const { response } = await run(path);
@@ -791,7 +792,7 @@ describe('the gate on /admin/** through the hook', () => {
 	});
 
 	describe('ADMIN_ACCESS_EMAILS', () => {
-		const MAP = 'boss=owner@example.org, admin1=Other@Example.org';
+		const MAP = '1=owner@example.org, 900=Other@Example.org';
 		const visit = async (email: string | undefined) => {
 			stubCerts(() => jwks(jwkOf('kid-a', A)));
 			vi.stubEnv('ADMIN_ACCESS_EMAILS', MAP);
@@ -832,7 +833,7 @@ describe('the gate on /admin/** through the hook', () => {
 
 			vi.stubEnv('ADMIN_ACCESS_GATE_OFF_UNTIL', '');
 			stubCerts(() => jwks(jwkOf('kid-a', A)));
-			vi.stubEnv('ADMIN_ACCESS_EMAILS', 'boss=owner@example.org');
+			vi.stubEnv('ADMIN_ACCESS_EMAILS', '1=owner@example.org');
 			const broken = await run('/admin/season', {
 				cookie: `__Host-session=${token}`,
 				'cf-access-jwt-assertion': makeToken()

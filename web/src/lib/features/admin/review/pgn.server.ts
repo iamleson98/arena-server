@@ -31,13 +31,14 @@ export interface PgnFile {
 
 /**
  * The finalist's season games from the mirror as one PGN file for offline checks: the standard tags
- * (players, result, time control, the game's Lichess address) and, in the movetext, the clock of
- * every ply. The mirror does not keep the moves themselves, so an engine check opens each game from
- * its `Site` address on Lichess; the clocks and accuracy are what the portal can give offline.
+ * (players, result, time control, the game id) and, in the movetext, the clock of every ply. The
+ * mirror does not keep the moves themselves; the clocks and accuracy are what it can give offline.
  */
-export function finalistPgn(db: Db, seasonId: string, userId: string): PgnFile | null {
-	const player = db.select().from(user).where(eq(user.lichessId, userId)).get();
+export function finalistPgn(db: Db, seasonId: string, userId: number): PgnFile | null {
+	const player = db.select().from(user).where(eq(user.id, userId)).get();
 	if (!player) return null;
+	// the game mirror keeps player ids as text
+	const playerId = String(userId);
 	const rows = db
 		.select({ game: tournamentGame, t: tournament })
 		.from(tournamentGame)
@@ -46,21 +47,23 @@ export function finalistPgn(db: Db, seasonId: string, userId: string): PgnFile |
 			and(
 				eq(tournament.seasonId, seasonId),
 				eq(tournament.createdByPortal, true),
-				or(eq(tournamentGame.whiteId, userId), eq(tournamentGame.blackId, userId))
+				or(eq(tournamentGame.whiteId, playerId), eq(tournamentGame.blackId, playerId))
 			)
 		)
 		.orderBy(tournament.startsAt, tournamentGame.id)
 		.all();
-	const players = [...new Set(rows.flatMap(({ game }) => [game.whiteId, game.blackId]))];
+	const players = [
+		...new Set(rows.flatMap(({ game }) => [Number(game.whiteId), Number(game.blackId)]))
+	].filter(Number.isSafeInteger);
 	const names = new Map(
 		players.length === 0
 			? []
 			: db
-					.select({ id: user.lichessId, name: user.username })
+					.select({ id: user.id, name: user.displayName })
 					.from(user)
-					.where(inArray(user.lichessId, players))
+					.where(inArray(user.id, players))
 					.all()
-					.map((u) => [u.id, u.name])
+					.map((u) => [String(u.id), u.name])
 	);
 	const games = rows.map(({ game, t }) => {
 		const result = Object.hasOwn(RESULT, game.result)
@@ -71,7 +74,8 @@ export function finalistPgn(db: Db, seasonId: string, userId: string): PgnFile |
 		const black = accuracy[game.blackId];
 		return [
 			tag('Event', t.name),
-			tag('Site', `https://lichess.org/${game.id}`),
+			tag('Site', '?'),
+			tag('GameId', game.id),
 			tag('Date', pgnDate(t.startsAt)),
 			tag('White', names.get(game.whiteId) ?? game.whiteId),
 			tag('Black', names.get(game.blackId) ?? game.blackId),
@@ -86,7 +90,7 @@ export function finalistPgn(db: Db, seasonId: string, userId: string): PgnFile |
 		].join('\n');
 	});
 	return {
-		filename: `${player.username.replace(/[^A-Za-z0-9_-]/g, '_')}-${seasonId.slice(0, 12)}.pgn`,
+		filename: `${player.displayName.replace(/[^A-Za-z0-9_-]/g, '_')}-${seasonId.slice(0, 12)}.pgn`,
 		pgn: games.join('\n\n') + (games.length > 0 ? '\n' : ''),
 		games: games.length
 	};

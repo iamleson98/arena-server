@@ -20,14 +20,14 @@ import {
 } from '../../src/lib/server/portal/index.ts';
 import { recomputeSeason } from '../../src/lib/server/standings/recompute.ts';
 import { addTournament, tempDb, type TestDb } from '../standings/world.ts';
-import { NOW, SEASON_ID, addRunning, liveWorld } from './helpers.ts';
+import { NOW, SEASON_ID, addRunning, liveWorld, nameOf } from './helpers.ts';
 
-// The public read models carry Lichess public data only: whatever private data the database holds
-// (a private sponsor amount, session ids and hashes, a participant's removal reason, a flag note,
+// The public read models carry public data only, players by display name: whatever private data
+// the database holds (a user id, a birth date, a private sponsor amount, session ids and hashes, a participant's removal reason, a flag note,
 // an appeal text) must appear nowhere in their JSON, whatever its value.
 
 let t: TestDb;
-let users: string[];
+let users: number[];
 beforeAll(() => {
 	t = tempDb();
 	users = liveWorld(t, 12).users;
@@ -100,12 +100,12 @@ const everything = (): string =>
 		getChampions(t.db, NOW),
 		getRules(t.db, undefined, NOW),
 		getStandings(t.db, { pageSize: 100 }, NOW),
-		getStandings(t.db, { band: '1600-1999', q: 'u' }, NOW),
+		getStandings(t.db, { q: 'u' }, NOW),
 		getTournamentList(t.db, { status: 'all', pageSize: 100 }, NOW),
 		...['t1', 't3', 'run1', 'soon'].map((id) =>
 			getTournament(t.db, id, { pageSize: 100 }, NOW)
 		),
-		...users.map((id) => getPlayer(t.db, id, NOW))
+		...users.map((id) => getPlayer(t.db, nameOf(id), NOW))
 	]);
 
 /** Every key of every object in the JSON. */
@@ -121,10 +121,13 @@ const keysOf = (json: string): Set<string> => {
 const secret = fc.stringMatching(/^[A-Z0-9]{16}$/).map((s) => `SECRET${s}`);
 
 describe('public read models never carry private data', () => {
-	it('keeps a sponsor amount private unless it is shown, and never lists private columns', () => {
+	it('keeps a sponsor amount private unless it is shown, and never lists private columns or user ids', () => {
 		const json = everything();
 		const keys = keysOf(json);
 		for (const forbidden of [
+			'userId',
+			'birthDate',
+			'nameKey',
 			'sessionNetHash',
 			'sessionId',
 			'ipHash',
@@ -202,9 +205,9 @@ describe('public read models never carry private data', () => {
 
 	it('gives a disqualified participant no profile and, once recomputed, no standings row', () => {
 		recomputeSeason(t.db, SEASON_ID, NOW);
-		expect(getPlayer(t.db, users[5]!, NOW)).toBeNull();
-		const ids = getStandings(t.db, { pageSize: 100 }, NOW).rows.map((r) => r.userId);
-		expect(ids).not.toContain(users[5]);
-		expect(ids).toContain(users[4]);
+		expect(getPlayer(t.db, nameOf(users[5]!), NOW)).toBeNull();
+		const names = getStandings(t.db, { pageSize: 100 }, NOW).rows.map((r) => r.name);
+		expect(names).not.toContain(nameOf(users[5]!));
+		expect(names).toContain(nameOf(users[4]!));
 	});
 });

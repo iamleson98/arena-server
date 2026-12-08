@@ -18,20 +18,6 @@ export function jobState(job: JobView): { tone: Tone; label: TranslationKey } {
 	return { tone: 'ok', label: 'admin.sync.state.ok' };
 }
 
-/** `valid` is fine; `absent`, `expired` and `unknown` need the owner. */
-export function tokenState(status: string): { tone: Tone; label: TranslationKey } {
-	switch (status) {
-		case 'valid':
-			return { tone: 'ok', label: 'admin.sync.token.valid' };
-		case 'absent':
-			return { tone: 'bad', label: 'admin.sync.token.absent' };
-		case 'expired':
-			return { tone: 'bad', label: 'admin.sync.token.expired' };
-		default:
-			return { tone: 'warn', label: 'admin.sync.token.unknown' };
-	}
-}
-
 export type Counter = {
 	key: 'approvals' | 'appeals' | 'flags' | 'outbox' | 'failedOutbox';
 	label: TranslationKey;

@@ -48,17 +48,12 @@ const TOURNAMENTS = 16;
 const NOW = T0 + 81 * DAY;
 
 let t: TestDb;
-let users: string[];
+let users: number[];
 
 beforeAll(() => {
 	t = tempDb();
 	users = seedSeason(t.db, { users: PLAYERS, config: { fieldScaleK: 30, minField: 8 } });
 	t.db.transaction((tx) => {
-		users.forEach((id, i) =>
-			t.db.$client
-				.prepare('UPDATE season_participant SET band = ? WHERE user_id = ?')
-				.run(['U1200', '1200-1599', '1600-1999', '2000+'][i % 4], id)
-		);
 		for (let i = 0; i < TOURNAMENTS; i++) {
 			const id = `t${i + 1}`;
 			const startsAt = T0 + (7 + i * 5) * DAY;
@@ -71,8 +66,8 @@ beforeAll(() => {
 					.values({
 						id: `${id}-g${g}`,
 						tournamentId: id,
-						whiteId: order[g * 2]!,
-						blackId: order[g * 2 + 1]!,
+						whiteId: String(order[g * 2]!),
+						blackId: String(order[g * 2 + 1]!),
 						result: g % 3 === 0 ? 'draw' : g % 2 ? 'white' : 'black',
 						clocks: Array.from({ length: 60 }, (_, k) => 18000 - k * 120),
 						accuracy: { [order[g * 2]!]: 80 },
@@ -144,7 +139,7 @@ describe('portal read models on 600 players x 16 tournaments', () => {
 		['getSeasonBanner', () => getSeasonBanner(t.db, NOW)],
 		['getHome', () => getHome(t.db, NOW)],
 		['getStandings page of 50', () => getStandings(t.db, { pageSize: 50 }, NOW)],
-		['getStandings band + search', () => getStandings(t.db, { band: '2000+', q: 'u1' }, NOW)],
+		['getStandings search', () => getStandings(t.db, { q: 'u1' }, NOW)],
 		['getTournamentList finished', () => getTournamentList(t.db, { status: 'finished' }, NOW)],
 		[
 			'getTournament 100 of 600 results',

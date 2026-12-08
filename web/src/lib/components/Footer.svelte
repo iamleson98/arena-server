@@ -16,6 +16,5 @@
 				target="_blank">{t('footer.hocvui')}</a
 			>
 		</nav>
-		<p>{t('footer.disclaimer')}</p>
 	</div>
 </footer>

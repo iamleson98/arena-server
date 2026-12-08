@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { STEP_UP_ROUTES } from '../../src/lib/server/auth/admin-routes.ts';
 import { db } from '../../src/lib/server/db/index.ts';
 import { ORIGIN, makeEvent } from '../auth/harness.ts';
-import { auditActions, boot, freshCode, login, shutdown } from './helpers.ts';
+import { ADMIN, auditActions, boot, freshCode, login, shutdown } from './helpers.ts';
 import { act } from './helpers.ts';
 
 // Every form action under src/routes/admin, found by globbing the route files, so a new one cannot
@@ -33,15 +33,14 @@ afterEach(shutdown);
 
 describe('every admin form action asks for the step-up itself', () => {
 	it('finds the actions of the console', () => {
-		expect(actions.length).toBeGreaterThan(30);
+		expect(actions.length).toBeGreaterThan(25);
 		const names = actions.map((a) => `${a.route}?/${a.name}`);
 		expect(names).toEqual(
 			expect.arrayContaining([
-				'/admin/seasons/[id]?/createTournament',
+				'/admin/seasons/[id]?/update',
 				'/admin/participants?/disqualify',
 				'/admin/review/[seasonId]?/finalise',
-				'/admin/tournaments?/terminate',
-				'/admin/sync?/accept'
+				'/admin/review/[seasonId]?/award'
 			])
 		);
 	});
@@ -57,15 +56,15 @@ describe('every admin form action asks for the step-up itself', () => {
 				form: {},
 				locals: {
 					user: {
-						lichessId: 'boss',
-						username: 'boss',
-						title: null,
+						id: ADMIN,
+						displayName: 'Boss',
+						emailVerified: true,
 						roles: ['player', 'admin'],
 						permissions: ['admin:access']
 					},
 					session: {
 						id: 's',
-						userId: 'boss',
+						userId: ADMIN,
 						createdAt: Date.now(),
 						expiresAt: Date.now() + 3_600_000,
 						adminVerifiedUntil: null
@@ -92,31 +91,25 @@ describe('every admin form action asks for the step-up itself', () => {
 	);
 });
 
-// the irreversible prize and Lichess actions, with a form that is valid but for the code
+// the irreversible prize actions, with a form that is valid but for the code
 const IRREVERSIBLE = [
 	{
 		route: '/admin/participants',
 		name: 'disqualify',
-		form: { seasonId: 's', userId: 'ghost', reason: 'engine use' }
+		form: { seasonId: 's', userId: '9999', reason: 'engine use' }
 	},
 	{
 		route: '/admin/review/[seasonId]',
 		name: 'revoke',
 		params: { seasonId: 's' },
-		form: { userId: 'ghost', reason: 'banned by Lichess' }
+		form: { userId: '9999', reason: 'account disabled' }
 	},
 	{
 		route: '/admin/review/[seasonId]',
 		name: 'award',
 		params: { seasonId: 's' },
-		form: { userId: 'ghost', rank: '1', reason: 'forfeit', shared: '' }
-	},
-	{
-		route: '/admin/tournaments',
-		name: 'terminate',
-		form: { lichessId: 'abc', reason: 'wrong clock' }
-	},
-	{ route: '/admin/sync', name: 'accept', form: { tournamentId: 'x', reason: 'short count' } }
+		form: { userId: '9999', rank: '1', reason: 'forfeit', shared: '' }
+	}
 ] as const;
 
 describe('the irreversible actions check the authenticator code themselves', () => {

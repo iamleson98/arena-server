@@ -26,8 +26,8 @@ beforeEach(() => {
 	file = path.join(dir, 'arena.db');
 	server = openDatabase(file);
 	migrateDb(server);
-	seedUser(server, 'boss');
-	seedUser(server, 'admin1');
+	seedUser(server, 1);
+	seedUser(server, 900);
 });
 afterEach(() => {
 	server.$client.close();
@@ -36,7 +36,7 @@ afterEach(() => {
 
 const ENV = () => ({
 	DATABASE_PATH: file,
-	ADMIN_LICHESS_IDS: 'Boss, admin1',
+	ADMIN_USER_IDS: '1, 900',
 	ORIGIN: 'https://chess.example.org/'
 });
 
@@ -64,7 +64,7 @@ const codeFrom = (output: string): string => {
 
 describe('portal admin enrol', () => {
 	it('prints a one-time code once, stores only its hash and audits it', () => {
-		const result = portal(['admin', 'enrol', 'boss']);
+		const result = portal(['admin', 'enrol', '1']);
 		expect(result).toMatchObject({ status: 0, err: '' });
 		const code = codeFrom(result.out);
 		expect(result.out).toContain('15 minutes');
@@ -73,65 +73,65 @@ describe('portal admin enrol', () => {
 		const rows = server.select().from(adminEnrolCode).all();
 		expect(rows).toHaveLength(1);
 		expect(rows[0]).toMatchObject({
-			userId: 'boss',
+			userId: 1,
 			codeHash: sha256Hex(code.replace(/-/g, '')),
 			expiresAt: T0 + 15 * MINUTE
 		});
 		expect(JSON.stringify(rows)).not.toContain(code.replace(/-/g, ''));
 		const [entry] = auditRows(server);
-		expect(entry).toMatchObject({ action: 'admin.enrol.code_issued', target: 'boss' });
+		expect(entry).toMatchObject({ action: 'admin.enrol.code_issued', target: 'user:1' });
 		expect(entry!.actor).toMatch(/^cli(:|$)/);
 		expect(JSON.stringify(entry)).not.toContain(code.replace(/-/g, ''));
 	});
 
-	it('refuses an id outside ADMIN_LICHESS_IDS, a stranger and bad input, creating nothing', () => {
-		seedUser(server, 'player');
+	it('refuses an id outside ADMIN_USER_IDS, a stranger and bad input, creating nothing', () => {
+		seedUser(server, 5);
 		for (const [args, message] of [
-			[['admin', 'enrol', 'player'], 'not in ADMIN_LICHESS_IDS'],
-			[['admin', 'enrol', 'Not A Valid ID'], 'Lichess id']
+			[['admin', 'enrol', '5'], 'not in ADMIN_USER_IDS'],
+			[['admin', 'enrol', 'not-a-number'], 'a positive integer']
 		] as const) {
 			const result = portal([...args]);
 			expect(result.status, args.join(' ')).not.toBe(0);
 			expect(result.err).toContain(message);
 			expect(result.out).toBe('');
 		}
-		const nobody = portal(['admin', 'enrol', 'boss'], T0, { ...ENV(), ADMIN_LICHESS_IDS: '' });
+		const nobody = portal(['admin', 'enrol', '1'], T0, { ...ENV(), ADMIN_USER_IDS: '' });
 		expect(nobody).toMatchObject({ status: 1 });
 		expect(server.select().from(adminEnrolCode).all()).toEqual([]);
 	});
 
-	it('refuses an admin who has never signed in, a disabled one, and one already enrolled', () => {
-		const env = { ...ENV(), ADMIN_LICHESS_IDS: 'boss,admin1,ghost' };
-		const ghost = portal(['admin', 'enrol', 'ghost'], T0, env);
+	it('refuses an admin without an account, a disabled one, and one already enrolled', () => {
+		const env = { ...ENV(), ADMIN_USER_IDS: '1,900,901' };
+		const ghost = portal(['admin', 'enrol', '901'], T0, env);
 		expect(ghost).toMatchObject({ status: 1 });
-		expect(ghost.err).toContain('has not signed in');
+		expect(ghost.err).toContain('is not an account');
 
-		seedUser(server, 'ghost', { disabled: true });
-		expect(portal(['admin', 'enrol', 'ghost'], T0, env).err).toContain('disabled');
+		seedUser(server, 901, { disabled: true });
+		expect(portal(['admin', 'enrol', '901'], T0, env).err).toContain('disabled');
 
 		server
 			.insert(adminTotp)
 			.values({
-				userId: 'admin1',
+				userId: 900,
 				secretEnc: 'x',
 				lastStep: 0,
 				failedCount: 0,
 				enrolledAt: T0
 			})
 			.run();
-		const enrolled = portal(['admin', 'enrol', 'admin1']);
+		const enrolled = portal(['admin', 'enrol', '900']);
 		expect(enrolled).toMatchObject({ status: 1 });
-		expect(enrolled.err).toContain('admin reset admin1');
+		expect(enrolled.err).toContain('admin reset 900');
 		expect(server.select().from(adminEnrolCode).all()).toEqual([]);
 	});
 
 	it('runs end to end with a server that keeps running: code, enrolment, step-up, status, reset', () => {
-		const code = codeFrom(portal(['admin', 'enrol', 'boss']).out);
+		const code = codeFrom(portal(['admin', 'enrol', '1']).out);
 
 		// the server (its own connection, WAL) takes the code and finishes the enrolment
 		const now = T0 + 2 * MINUTE;
 		const started = beginEnrol(server, {
-			lichessId: 'boss',
+			userId: 1,
 			code,
 			accessEmail: null,
 			now,
@@ -140,9 +140,9 @@ describe('portal admin enrol', () => {
 		});
 		if (!started.ok) throw new Error(started.reason);
 		const secret = base32Decode(started.secretBase32)!;
-		const first = adminSession(server, 'boss', T0);
+		const first = adminSession(server, 1, T0);
 		const done = completeEnrol(server, {
-			lichessId: 'boss',
+			userId: 1,
 			pending: started.pending,
 			code: hotp(secret, stepAt(now)),
 			accessEmail: null,
@@ -153,7 +153,7 @@ describe('portal admin enrol', () => {
 		});
 		if (!done.ok) throw new Error(done.reason);
 		const verified = verifyStepUp(server, {
-			lichessId: 'boss',
+			userId: 1,
 			sessionId: sha256Hex(done.session.token),
 			code: hotp(secret, stepAt(now) + 1),
 			accessEmail: null,
@@ -166,16 +166,16 @@ describe('portal admin enrol', () => {
 		const status = portal(['admin', 'status'], now + 40_000);
 		expect(status.status).toBe(0);
 		expect(status.out).toMatch(
-			/^boss: allow-listed, has signed in, enrolled \d{4}-\d{2}-\d{2}T/m
+			/^1: allow-listed, account exists, enrolled \d{4}-\d{2}-\d{2}T/m
 		);
 		expect(status.out).toContain('0 pending code(s), 1 session(s), 1 stepped up');
-		expect(status.out).toMatch(/^admin1: allow-listed, has signed in, not enrolled/m);
+		expect(status.out).toMatch(/^900: allow-listed, account exists, not enrolled/m);
 		expect(status.out).not.toContain(started.secretBase32);
 
 		// enrolling again is refused until the TOTP is reset
-		expect(portal(['admin', 'enrol', 'boss'], now + 50_000).status).toBe(1);
+		expect(portal(['admin', 'enrol', '1'], now + 50_000).status).toBe(1);
 
-		const reset = portal(['admin', 'reset', 'boss'], now + 60_000);
+		const reset = portal(['admin', 'reset', '1'], now + 60_000);
 		expect(reset).toMatchObject({ status: 0 });
 		expect(reset.out).toContain('TOTP deleted');
 		expect(reset.out).toContain('1 session(s) revoked');
@@ -192,17 +192,17 @@ describe('portal admin enrol', () => {
 			'admin.reset'
 		]);
 		expect(auditRows(server).at(-1)).toMatchObject({
-			target: 'boss',
+			target: 'user:1',
 			payload: { hadTotp: true, sessionsRevoked: 1 }
 		});
 		// ... and an admin can enrol again afterwards
-		expect(portal(['admin', 'enrol', 'boss'], now + 70_000).status).toBe(0);
+		expect(portal(['admin', 'enrol', '1'], now + 70_000).status).toBe(0);
 	});
 });
 
 describe('portal admin reset and status', () => {
 	it('resets an account that has nothing enrolled without failing, and audits it', () => {
-		const result = portal(['admin', 'reset', 'admin1']);
+		const result = portal(['admin', 'reset', '900']);
 		expect(result).toMatchObject({ status: 0 });
 		expect(result.out).toContain('no TOTP was enrolled');
 		expect(auditRows(server).at(-1)).toMatchObject({
@@ -213,16 +213,16 @@ describe('portal admin reset and status', () => {
 
 	it('works for an id that is no longer allow-listed (a removed admin is still reset)', () => {
 		expect(
-			portal(['admin', 'reset', 'boss'], T0, { ...ENV(), ADMIN_LICHESS_IDS: 'admin1' }).status
+			portal(['admin', 'reset', '1'], T0, { ...ENV(), ADMIN_USER_IDS: '900' }).status
 		).toBe(0);
 	});
 
 	it('reports a lockout and a pending code in the status', () => {
-		portal(['admin', 'enrol', 'admin1'], T0);
+		portal(['admin', 'enrol', '900'], T0);
 		server
 			.insert(adminTotp)
 			.values({
-				userId: 'boss',
+				userId: 1,
 				secretEnc: 'x',
 				lastStep: 0,
 				failedCount: 2,
@@ -233,14 +233,14 @@ describe('portal admin reset and status', () => {
 		const { out } = portal(['admin', 'status'], T0 + MINUTE);
 		expect(out).toContain('LOCKED until');
 		expect(out).toContain('2 failed code(s)');
-		expect(out).toMatch(/^admin1: .*1 pending code\(s\)/m);
+		expect(out).toMatch(/^900: .*1 pending code\(s\)/m);
 	});
 
 	it('says that a permanent lockout needs `portal admin reset`', () => {
 		server
 			.insert(adminTotp)
 			.values({
-				userId: 'boss',
+				userId: 1,
 				secretEnc: 'x',
 				lastStep: 0,
 				failedCount: 0,
@@ -248,13 +248,13 @@ describe('portal admin reset and status', () => {
 				enrolledAt: T0
 			})
 			.run();
-		expect(portal(['admin', 'status']).out).toContain('LOCKED until "admin reset boss"');
-		expect(portal(['admin', 'reset', 'boss']).status).toBe(0);
+		expect(portal(['admin', 'status']).out).toContain('LOCKED until "admin reset 1"');
+		expect(portal(['admin', 'reset', '1']).status).toBe(0);
 		expect(server.select().from(adminTotp).all()).toEqual([]);
 	});
 
 	it('says so when there is no admin at all', () => {
-		const result = portal(['admin', 'status'], T0, { ...ENV(), ADMIN_LICHESS_IDS: '' });
+		const result = portal(['admin', 'status'], T0, { ...ENV(), ADMIN_USER_IDS: '' });
 		expect(result.out).toContain('no admin');
 	});
 });
@@ -265,9 +265,9 @@ describe('portal usage and environment', () => {
 		[['admin']],
 		[['admin', 'enrol']],
 		[['admin', 'enrol', 'a', 'b']],
-		[['admin', 'status', 'boss']],
-		[['admin', 'delete', 'boss']],
-		[['season', 'enrol', 'boss']]
+		[['admin', 'status', '1']],
+		[['admin', 'delete', '1']],
+		[['season', 'enrol', '1']]
 	])('prints the usage for %j and exits 2', (args) => {
 		const result = portal(args);
 		expect(result.status).toBe(2);
@@ -290,20 +290,20 @@ describe('portal usage and environment', () => {
 		expect(absent.status).toBe(2);
 		expect(absent.err).toContain('does not exist');
 		expect(existsSync(missing)).toBe(false);
-		const bad = portal(['admin', 'enrol', 'boss'], T0, {
+		const bad = portal(['admin', 'enrol', '1'], T0, {
 			...ENV(),
-			ADMIN_LICHESS_IDS: 'boss, not valid'
+			ADMIN_USER_IDS: '1, not valid'
 		});
 		expect(bad).toMatchObject({ status: 2 });
-		expect(bad.err).toContain('ADMIN_LICHESS_IDS');
+		expect(bad.err).toContain('ADMIN_USER_IDS');
 	});
 
 	it('refuses to run as root or as another user than the database owner', () => {
 		const me = process.getuid?.() ?? 1000;
-		const root = portal(['admin', 'enrol', 'boss'], T0, ENV(), 0);
+		const root = portal(['admin', 'enrol', '1'], T0, ENV(), 0);
 		expect(root.status).toBe(2);
 		expect(root.err).toContain('root');
-		const other = portal(['admin', 'enrol', 'boss'], T0, ENV(), me + 1);
+		const other = portal(['admin', 'enrol', '1'], T0, ENV(), me + 1);
 		expect(other.status).toBe(2);
 		expect(other.err).toContain('service user');
 		expect(other.out).toBe('');
@@ -319,18 +319,18 @@ describe('the real command', () => {
 				env: { PATH: process.env.PATH, ...ENV() },
 				encoding: 'utf8'
 			});
-		const enrol = run(['admin', 'enrol', 'boss']);
+		const enrol = run(['admin', 'enrol', '1']);
 		expect(enrol.status, enrol.stderr).toBe(0);
 		expect(enrol.stdout).toMatch(/([A-Z2-7]{4}-){7}[A-Z2-7]{4}/);
 		expect(server.select().from(adminEnrolCode).all()).toHaveLength(1);
-		const refused = run(['admin', 'enrol', 'nobody']);
+		const refused = run(['admin', 'enrol', '5']);
 		expect(refused.status).toBe(1);
-		expect(refused.stderr).toContain('not in ADMIN_LICHESS_IDS');
+		expect(refused.stderr).toContain('not in ADMIN_USER_IDS');
 		expect(
 			execFileSync(process.execPath, ['scripts/portal.ts', 'admin', 'status'], {
 				env: { PATH: process.env.PATH, ...ENV() },
 				encoding: 'utf8'
 			})
-		).toContain('boss: allow-listed');
+		).toContain('1: allow-listed');
 	});
 });

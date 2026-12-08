@@ -1,7 +1,5 @@
 <script lang="ts">
-	import AdminActionForm from '#lib/components/admin/AdminActionForm.svelte';
 	import Panel from '#lib/components/admin/Panel.svelte';
-	import { actionUrl } from '#lib/features/admin/format.js';
 	import { checklistOf, type ChecklistId } from '#lib/features/admin/review/model.js';
 	import { useI18n, type TranslationKey } from '#lib/i18n/index.js';
 	import type { FinalisePreview } from '#lib/server/standings/index.js';
@@ -13,12 +11,11 @@
 	// FINALISE stays disabled until all pass. It then asks for the fresh authenticator code and an
 	// acknowledgement that only an audited revocation can change the result afterwards.
 	let { preview, status }: { preview: FinalisePreview; status: string } = $props();
-	const { t, locale } = useI18n();
+	const { t } = useI18n();
 
 	const rows = $derived(checklistOf(preview.blocks));
 	const ready = $derived(rows.every((row) => row.ok));
 	let confirming = $state(false);
-	let notice = $state('');
 
 	const TITLE: Record<ChecklistId, TranslationKey> = {
 		in_review: 'adminseason.review.check.in_review',
@@ -26,7 +23,6 @@
 		window: 'adminseason.review.check.window',
 		settled: 'adminseason.review.check.settled',
 		resync: 'adminseason.review.check.resync',
-		profiles: 'adminseason.review.check.profiles',
 		bracket: 'adminseason.review.check.bracket',
 		appeals: 'adminseason.review.check.appeals',
 		ties: 'adminseason.review.check.ties'
@@ -38,8 +34,6 @@
 		review_window_too_short: 'adminseason.review.block.review_window_too_short',
 		tournament_not_settled: 'adminseason.review.block.tournament_not_settled',
 		final_resync_not_recent: 'adminseason.review.block.final_resync_not_recent',
-		top_profiles_not_checked: 'adminseason.review.block.top_profiles_not_checked',
-		top_profiles_not_recent: 'adminseason.review.block.top_profiles_not_recent',
 		bracket_pending: 'adminseason.review.block.bracket_pending',
 		appeals_open: 'adminseason.review.block.appeals_open',
 		podium_unresolved: 'adminseason.review.block.podium_unresolved'
@@ -53,11 +47,6 @@
 				return t('adminseason.review.detail.resync', {
 					stale: preview.staleTournaments,
 					total: preview.scoredTournaments
-				});
-			case 'profiles':
-				return t('adminseason.review.detail.profiles', {
-					stale: preview.staleProfiles,
-					total: preview.topProfiles
 				});
 			case 'bracket':
 				return t('adminseason.review.detail.bracket', { count: preview.bracketPending });
@@ -122,25 +111,6 @@
 	</ul>
 
 	<div class="mt-5 flex flex-wrap items-start gap-3">
-		<AdminActionForm
-			action={actionUrl('resync', locale)}
-			onsuccess={(data) => {
-				notice = t('adminseason.review.resync.done', {
-					count: (data as { requested: number }).requested
-				});
-			}}
-		>
-			{#snippet children({ busy })}
-				<SuiButton
-					type="submit"
-					variant="outline"
-					loading={busy}
-					data-testid="force-resync"
-				>
-					{t('adminseason.review.resync')}
-				</SuiButton>
-			{/snippet}
-		</AdminActionForm>
 		<SuiButton
 			color="error"
 			disabled={!ready}
@@ -150,13 +120,11 @@
 			{t('adminseason.review.finalise')}
 		</SuiButton>
 	</div>
-	<p class="text-text-muted mt-2 text-sm">{t('adminseason.review.resync.hint')}</p>
 	{#if !ready}
 		<p class="text-text-muted mt-1 text-sm" data-testid="finalise-disabled">
 			{t('adminseason.review.finalise.disabled')}
 		</p>
 	{/if}
-	{#if notice}<p class="text-success mt-2 text-sm" role="status">{notice}</p>{/if}
 </Panel>
 
 <ActionDialog

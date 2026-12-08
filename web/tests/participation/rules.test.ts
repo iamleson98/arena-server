@@ -20,6 +20,8 @@ import {
 	newDb
 } from './helpers.ts';
 
+const ALICE = 1;
+
 let db: Db;
 beforeEach(() => {
 	db = newDb();
@@ -95,19 +97,19 @@ describe('current rules and re-acceptance', () => {
 	});
 
 	it('acceptRules stores version and time once and audits it', () => {
-		addUser(db, 'alice');
+		addUser(db, ALICE);
 		addRules(db, 'v1', { effectiveAt: NOW - 10 * DAY });
 		addRules(db, 'v2', { effectiveAt: NOW - DAY, material: true });
-		addParticipant(db, 'alice');
+		addParticipant(db, ALICE);
 		const accept = (version: string) =>
-			acceptRules(db, { seasonId: SEASON_ID, userId: 'alice', version }, NOW);
+			acceptRules(db, { seasonId: SEASON_ID, userId: ALICE, version }, NOW);
 		expect(accept('v1')).toEqual({ ok: false, error: 'not_current' });
 		expect(accept('v2')).toEqual({ ok: true, changed: true });
 		expect(accept('v2')).toEqual({ ok: true, changed: false });
 		const row = db
 			.select()
 			.from(seasonParticipant)
-			.where(eq(seasonParticipant.userId, 'alice'))
+			.where(eq(seasonParticipant.userId, ALICE))
 			.get();
 		expect(row).toMatchObject({ rulesVersionAccepted: 'v2', rulesAcceptedAt: NOW });
 		expect(needsReacceptance(db, row!, NOW)).toBe(false);
@@ -115,20 +117,20 @@ describe('current rules and re-acceptance', () => {
 	});
 
 	it('only a pending or active participant can accept', () => {
-		addUser(db, 'alice');
+		addUser(db, ALICE);
 		addRules(db, 'v1');
-		expect(
-			acceptRules(db, { seasonId: SEASON_ID, userId: 'alice', version: 'v1' }, NOW)
-		).toEqual({
-			ok: false,
-			error: 'not_participant'
-		});
-		addParticipant(db, 'alice', 'removed');
-		expect(
-			acceptRules(db, { seasonId: SEASON_ID, userId: 'alice', version: 'v1' }, NOW)
-		).toEqual({
-			ok: false,
-			error: 'not_active'
-		});
+		expect(acceptRules(db, { seasonId: SEASON_ID, userId: ALICE, version: 'v1' }, NOW)).toEqual(
+			{
+				ok: false,
+				error: 'not_participant'
+			}
+		);
+		addParticipant(db, ALICE, 'removed');
+		expect(acceptRules(db, { seasonId: SEASON_ID, userId: ALICE, version: 'v1' }, NOW)).toEqual(
+			{
+				ok: false,
+				error: 'not_active'
+			}
+		);
 	});
 });

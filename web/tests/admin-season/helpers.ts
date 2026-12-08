@@ -5,6 +5,7 @@ import { handle } from '../../src/hooks.server.ts';
 import { sha256Hex } from '../../src/lib/server/auth/crypto.ts';
 import { createSession } from '../../src/lib/server/auth/sessions.ts';
 import { stepUpLimits } from '../../src/lib/server/auth/stepup/limits.ts';
+import { userActor } from '../../src/lib/server/db/ids.ts';
 import { closeDb, db } from '../../src/lib/server/db/index.ts';
 import { migrateDb } from '../../src/lib/server/db/migrate.ts';
 import {
@@ -16,11 +17,13 @@ import {
 } from '../../src/lib/server/db/schema.ts';
 import { ORIGIN, makeEvent, stubAuthEnv } from '../auth/harness.ts';
 import { codeAt, enrolAdmin } from '../auth/stepup-fixture.ts';
-import { FIXTURE_NOW, TEAM_ID } from '../mock-lichess/fixtures.ts';
 
-export const NOW = FIXTURE_NOW;
+export const NOW = Date.UTC(2026, 10, 17, 12, 0, 0);
 export const DAY = 86_400_000;
 export const SEASON = 'season-1';
+/** The enrolled admin's user id, and the audit actor it writes as. */
+export const ADMIN = 900;
+export const ADMIN_ACTOR = userActor(ADMIN);
 export { ORIGIN, codeAt };
 
 /** A migrated in-memory database, an enrolled admin and the clock stopped at `NOW`. */
@@ -28,7 +31,7 @@ export function boot(): void {
 	stubAuthEnv({ DATABASE_PATH: ':memory:' });
 	closeDb();
 	migrateDb(db());
-	enrolAdmin(db(), 'boss', NOW);
+	enrolAdmin(db(), ADMIN, NOW);
 	vi.useFakeTimers({ toFake: ['Date'] });
 	vi.setSystemTime(NOW);
 }
@@ -43,7 +46,7 @@ export function shutdown(): void {
 /** An admin session; `steppedUp` false is one that never passed the second factor. */
 export function login(steppedUp = true): string {
 	const { token } = createSession(db(), {
-		userId: 'boss',
+		userId: ADMIN,
 		admin: true,
 		userAgent: 'ua',
 		now: Date.now()
@@ -171,7 +174,7 @@ export const lastAudit = (action: string) =>
 		.filter((row) => row.action === action)
 		.at(-1);
 
-/** A live season on the mock Lichess' team, with a starting window around `NOW`. */
+/** A live season with a window around `NOW`. */
 export function addSeason(over: Partial<typeof season.$inferInsert> = {}): string {
 	const id = over.id ?? SEASON;
 	db()
@@ -184,7 +187,6 @@ export function addSeason(over: Partial<typeof season.$inferInsert> = {}): strin
 			endsAt: NOW + 60 * DAY,
 			status: 'live',
 			config: {},
-			teamId: TEAM_ID,
 			registration: 'open',
 			createdAt: NOW - 20 * DAY,
 			...over
@@ -193,15 +195,28 @@ export function addSeason(over: Partial<typeof season.$inferInsert> = {}): strin
 	return id;
 }
 
+/** The display name of player `id` unless a test picks one: `P1`, `P2`... */
+export const nameOf = (id: number): string => `P${id}`;
+
+/** A player (user `id`, named `P<id>` unless given a name) taking part in a season. */
 export function addPlayer(
-	id: string,
+	id: number,
 	status = 'active',
 	seasonId = SEASON,
 	over: Partial<typeof user.$inferInsert> = {}
 ): void {
+	const name = over.displayName ?? nameOf(id);
 	db()
 		.insert(user)
-		.values({ lichessId: id, username: id, createdAt: NOW - 100 * DAY, ...over })
+		.values({
+			id,
+			displayName: name,
+			nameKey: name.toLowerCase(),
+			birthDate: '2000-01-01',
+			rulesAcceptedAt: NOW - 100 * DAY,
+			createdAt: NOW - 100 * DAY,
+			...over
+		})
 		.onConflictDoNothing()
 		.run();
 	db()

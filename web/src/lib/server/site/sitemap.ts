@@ -21,14 +21,15 @@ export function publicPaths(db: Db): string[] {
 		.all() as { id: string }[];
 	const players = db.$client
 		.prepare(
-			`SELECT DISTINCT p.user_id AS id FROM season_participant p WHERE p.status = 'active'
+			`SELECT DISTINCT u.display_name AS name FROM season_participant p
+			 JOIN user u ON u.id = p.user_id WHERE p.status = 'active'
 			 ORDER BY p.user_id LIMIT 5000`
 		)
-		.all() as { id: string }[];
+		.all() as { name: string }[];
 	return [
 		...STATIC_PATHS,
 		...tournaments.map((t) => `/tournaments/${t.id}`),
-		...players.map((p) => `/players/${p.id}`)
+		...players.map((p) => `/players/${encodeURIComponent(p.name)}`)
 	];
 }
 

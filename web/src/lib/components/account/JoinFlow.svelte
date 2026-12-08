@@ -1,7 +1,6 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
 	import CheckIcon from '@lucide/svelte/icons/check';
-	import ExternalLinkIcon from '@lucide/svelte/icons/external-link';
 	import XIcon from '@lucide/svelte/icons/x';
 	import { onMount, untrack } from 'svelte';
 	import { fade, fly } from 'svelte/transition';
@@ -14,8 +13,7 @@
 		anyFail,
 		requirementsOf,
 		stageIndex,
-		stageOf,
-		teamState
+		stageOf
 	} from '#lib/features/join/steps.js';
 	import type { Block } from '#lib/features/rules/markdown.js';
 	import { useI18n, type TranslationKey } from '#lib/i18n/index.js';
@@ -37,7 +35,6 @@
 	let open = $state(true);
 	let checked = $state(false);
 	let initialInvite = $state('');
-	let rechecked = false;
 
 	const reduced = (): boolean =>
 		typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -48,46 +45,18 @@
 	const showStepper = $derived(
 		stage === 'done' || STEPS.includes(stage as (typeof STEPS)[number])
 	);
-	const season = $derived(view?.season ?? null);
 
 	onMount(() => {
 		initialInvite = readInvite();
 		void query.refresh();
 	});
 
-	// the team step waits for the organizer: poll while it is on screen (and while the profile is
-	// being read for the checklist); the poller pauses with the tab and backs off on errors
+	// the approval step waits for the organizer: poll while it is on screen; the poller pauses
+	// with the tab and backs off on errors
 	$effect(() => {
-		const waiting =
-			stage === 'team' || (stage === 'eligibility' && view !== null && !view.profileFresh);
-		if (!waiting) return;
+		if (stage !== 'approval') return;
 		return untrack(() => query.poll());
 	});
-
-	// the mirrored profile is too old: ask once for a fresh read
-	$effect(() => {
-		if (stage === 'eligibility' && view !== null && !view.profileFresh && !rechecked) {
-			rechecked = true;
-			void requestRecheck();
-		}
-	});
-
-	async function requestRecheck(): Promise<void> {
-		try {
-			await fetch('?/recheck', {
-				method: 'POST',
-				body: new FormData(),
-				headers: { 'x-sveltekit-action': 'true' }
-			});
-		} catch {
-			// the poll keeps trying; nothing to show for a failed nudge
-		}
-	}
-
-	async function recheckNow(): Promise<void> {
-		await requestRecheck();
-		await query.refresh();
-	}
 
 	async function joined(): Promise<void> {
 		clearInvite();
@@ -174,14 +143,8 @@
 								{t('account.join.signin.note')}
 							</p>
 							<p class="mt-3 text-sm">
-								<a
-									class="text-text underline"
-									href="https://lichess.org/signup"
-									target="_blank"
-									rel="noopener noreferrer"
-								>
+								<a class="text-text underline" href={localized('/signup')}>
 									{t('account.join.signup')}
-									<ExternalLinkIcon class="inline size-3.5" aria-hidden="true" />
 								</a>
 							</p>
 						{:else if stage === 'eligibility' && view}
@@ -191,10 +154,6 @@
 							{#if anyFail(view.eligibility)}
 								<p class="bg-surface-2 mt-3 rounded-2xl p-3 text-sm" role="alert">
 									{t('account.join.check.failed')}
-								</p>
-							{:else if !allPass(view.eligibility)}
-								<p class="text-text-muted mt-3 text-sm" role="status">
-									{t('account.join.check.reading')}
 								</p>
 							{/if}
 						{:else if stage === 'rules' && rules}
@@ -210,10 +169,9 @@
 						{:else if stage === 'rules'}
 							<h3 class="text-lg font-bold">{t('account.join.norules.title')}</h3>
 							<p class="text-text-muted mt-1">{t('account.join.norules.body')}</p>
-						{:else if stage === 'team'}
-							{@const state = teamState(view)}
-							<h3 class="text-lg font-bold">{t('account.join.team.title')}</h3>
-							<p class="text-text-muted mt-1">{t('account.join.team.body')}</p>
+						{:else if stage === 'approval'}
+							<h3 class="text-lg font-bold">{t('account.join.approval.title')}</h3>
+							<p class="text-text-muted mt-1">{t('account.join.approval.body')}</p>
 							<ul class="mt-2">
 								<li
 									class="border-border flex min-h-14 items-center gap-3 border-b py-2"
@@ -223,35 +181,9 @@
 									>
 										<span class="spin" aria-hidden="true"></span>
 									</span>
-									<b role="status"
-										>{t(`account.join.team.${state}` as TranslationKey)}</b
-									>
+									<b role="status">{t('account.join.approval.waiting')}</b>
 								</li>
 							</ul>
-							{#if state === 'awaiting_team' && season?.teamUrl}
-								<p class="mt-3">
-									<a
-										class="text-text underline"
-										href={season.teamUrl}
-										target="_blank"
-										rel="noopener noreferrer"
-									>
-										{t('account.join.team.open')}
-										<ExternalLinkIcon
-											class="inline size-3.5"
-											aria-hidden="true"
-										/>
-									</a>
-								</p>
-							{/if}
-							<p class="text-text-muted mt-3 text-sm">
-								<a
-									class="text-text underline"
-									href="https://lichess.org/signup"
-									target="_blank"
-									rel="noopener noreferrer">{t('account.join.signup')}</a
-								>
-							</p>
 						{:else if stage === 'done'}
 							<div class="flex items-center gap-3">
 								<span
@@ -288,42 +220,22 @@
 						>{t('account.join.signin.cta')}</LoginLink
 					>
 				{:else if stage === 'eligibility' && view}
-					<div class="flex gap-2">
-						<SuiButton
-							size="lg"
-							class="min-h-11 flex-1"
-							disabled={!allPass(view.eligibility)}
-							onclick={() => (checked = true)}
-						>
-							{allPass(view.eligibility) || anyFail(view.eligibility)
-								? t('account.join.continue')
-								: t('account.join.check.wait')}
-						</SuiButton>
-						{#if anyFail(view.eligibility)}
-							<SuiButton
-								variant="outline"
-								size="lg"
-								class="min-h-11"
-								onclick={() => void recheckNow()}
-							>
-								{t('account.join.check.again')}
-							</SuiButton>
-						{/if}
-					</div>
-				{:else if stage === 'team'}
+					<SuiButton
+						size="lg"
+						fullWidth
+						class="min-h-11"
+						disabled={!allPass(view.eligibility)}
+						onclick={() => (checked = true)}
+					>
+						{t('account.join.continue')}
+					</SuiButton>
+				{:else if stage === 'approval'}
 					<SuiButton size="lg" fullWidth class="min-h-11" disabled
-						>{t('account.join.team.waiting')}</SuiButton
+						>{t('account.join.approval.waiting')}</SuiButton
 					>
 				{:else if done}
 					<div class="grid gap-2">
-						<SuiButton
-							size="lg"
-							fullWidth
-							class="min-h-11"
-							href={season?.teamUrl ?? 'https://lichess.org'}
-							target="_blank"
-							rel="noopener noreferrer"
-						>
+						<SuiButton size="lg" fullWidth class="min-h-11" href={localized('/play')}>
 							{t('account.join.done.cta')}
 						</SuiButton>
 						<SuiButton

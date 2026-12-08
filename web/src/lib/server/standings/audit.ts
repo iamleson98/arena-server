@@ -15,15 +15,29 @@ export interface AuditEntry {
 }
 
 /** JSON with sorted object keys, so a row always hashes to the same text. */
-function canonical(value: unknown): string {
-	if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
+export function canonicalJson(value: unknown): string {
+	if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
 	if (value !== null && typeof value === 'object') {
 		const entries = Object.entries(value as Record<string, unknown>)
 			.filter(([, v]) => v !== undefined)
 			.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
-		return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonical(v)}`).join(',')}}`;
+		return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJson(v)}`).join(',')}}`;
 	}
 	return JSON.stringify(value) ?? 'null';
+}
+
+/** `hash = sha256(prev_hash || canonical({at, actor, action, target, payload}))`. */
+export function auditHash(prevHash: string, entry: AuditEntry): string {
+	const row = canonicalJson({
+		at: entry.at,
+		actor: entry.actor,
+		action: entry.action,
+		target: entry.target ?? null,
+		payload: entry.payload ?? {}
+	});
+	return createHash('sha256')
+		.update(prevHash + row)
+		.digest('hex');
 }
 
 /**
@@ -45,9 +59,7 @@ export function audit(conn: Conn, entry: AuditEntry): { seq: number; hash: strin
 		target: entry.target ?? null,
 		payload: entry.payload ?? {}
 	};
-	const hash = createHash('sha256')
-		.update(prevHash + canonical(row))
-		.digest('hex');
+	const hash = auditHash(prevHash, row);
 	const inserted = conn
 		.insert(auditLog)
 		.values({ ...row, prevHash, hash })

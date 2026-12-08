@@ -12,18 +12,11 @@ import {
 	addParticipant,
 	addRules,
 	addSeason,
-	addTournament,
 	addUser,
 	auditActions
 } from '../participation/helpers.ts';
 
-// The organizer context exists only while the sync engine runs: here it does.
-vi.mock('../../src/lib/server/organizer/context.ts', () => ({
-	organizerContext: () => ({
-		ok: true,
-		ctx: { db: db(), client: {}, tokens: {}, now: () => NOW }
-	})
-}));
+const BOB = 2;
 
 beforeEach(() => {
 	vi.useFakeTimers({ toFake: ['Date'] });
@@ -43,13 +36,12 @@ afterEach(() => {
 	}
 });
 
-describe('leaving the season with a running sync', () => {
-	it('refreshes the allow-lists through the organizer and audits it, behind the real hook', async () => {
-		addUser(db(), 'bob');
-		addParticipant(db(), 'bob');
-		addTournament(db(), 't1');
+describe('leaving the season', () => {
+	it('removes the player and audits it, behind the real hook', async () => {
+		addUser(db(), BOB);
+		addParticipant(db(), BOB);
 		const { token } = createSession(db(), {
-			userId: 'bob',
+			userId: BOB,
 			admin: false,
 			userAgent: null,
 			now: NOW
@@ -73,10 +65,8 @@ describe('leaving the season with a running sync', () => {
 			}) as Parameters<typeof handle>[0]['resolve']
 		});
 		expect(response.status).toBe(200);
-		expect(outcome).toEqual({ ok: true, followUp: 'refreshed' });
+		expect(outcome).toEqual({ ok: true });
 		expect(db().select().from(seasonParticipant).get()).toMatchObject({ status: 'removed' });
-		expect(auditActions(db())).toEqual(
-			expect.arrayContaining(['participation.leave', 'participation.allowlist_refresh'])
-		);
+		expect(auditActions(db())).toEqual(['participation.leave']);
 	});
 });

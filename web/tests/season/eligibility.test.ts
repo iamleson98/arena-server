@@ -16,12 +16,7 @@ function join(over: Partial<JoinRequest> = {}): JoinRequest {
 	return {
 		config: CONFIG,
 		seasonState: 'live',
-		account: {
-			createdAtLichess: NOW - 15 * DAY_MS,
-			ratedGames: 20,
-			disabled: false,
-			tosViolation: false
-		},
+		account: { disabled: false },
 		rulesAccepted: true,
 		invite: null,
 		now: NOW,
@@ -30,46 +25,17 @@ function join(over: Partial<JoinRequest> = {}): JoinRequest {
 }
 
 describe('joinEligibility', () => {
-	it('admits an account at exactly the thresholds', () => {
+	it('admits an account in good standing', () => {
 		expect(joinEligibility(join())).toEqual({ eligible: true, initialStatus: 'active' });
 	});
 
-	it('reports every failing reason and never guesses unknown data', () => {
+	it('reports every failing reason', () => {
 		const d = joinEligibility(
-			join({
-				seasonState: 'review',
-				account: {
-					createdAtLichess: null,
-					ratedGames: null,
-					disabled: true,
-					tosViolation: false
-				},
-				rulesAccepted: false
-			})
+			join({ seasonState: 'review', account: { disabled: true }, rulesAccepted: false })
 		);
 		expect(d).toEqual({
 			eligible: false,
-			reasons: [
-				'season_closed',
-				'account_not_in_good_standing',
-				'account_age_unknown',
-				'rated_games_unknown',
-				'rules_not_accepted'
-			]
-		});
-		const young = joinEligibility(
-			join({
-				account: {
-					createdAtLichess: NOW - 14 * DAY_MS + 1,
-					ratedGames: 19,
-					disabled: false,
-					tosViolation: false
-				}
-			})
-		);
-		expect(young).toEqual({
-			eligible: false,
-			reasons: ['account_too_young', 'too_few_rated_games']
+			reasons: ['season_closed', 'account_not_in_good_standing', 'rules_not_accepted']
 		});
 	});
 
@@ -114,7 +80,7 @@ function entry(i: number, startsAt: number, over: Partial<BreakdownEntry> = {}):
 	};
 }
 
-function row(userId: string, pointsNum: number, over: Partial<StandingRow> = {}): StandingRow {
+function row(userId: number, pointsNum: number, over: Partial<StandingRow> = {}): StandingRow {
 	const breakdown = over.breakdown ?? [
 		entry(1, T0 + DAY_MS),
 		entry(2, T0 + 8 * DAY_MS),
@@ -165,9 +131,9 @@ const eligibility = (r: StandingRow, over = {}) =>
 
 describe('podiumEligibility', () => {
 	it('needs enough counted tournaments and final-month activity', () => {
-		const r = row('a', 50);
+		const r = row(1, 50);
 		expect(eligibility(r)).toEqual([]);
-		const few = row('a', 50, { breakdown: r.breakdown.slice(0, 3) });
+		const few = row(1, 50, { breakdown: r.breakdown.slice(0, 3) });
 		expect(eligibility(few)).toEqual(['too_few_tournaments', 'no_final_month_tournament']);
 		expect(eligibility(r, { excluded: true, flagged: true })).toEqual(['excluded', 'flagged']);
 	});
@@ -176,7 +142,7 @@ describe('podiumEligibility', () => {
 		const early = [1, 2, 3, 4].map((i) => entry(i, T0 + i * 7 * DAY_MS));
 		for (const reason of ['weekly_cap', 'beyond_best_n'] as const) {
 			const dropped = entry(5, inFinalMonth, { counted: false, reason });
-			expect(eligibility(row('a', 50, { breakdown: [...early, dropped] }))).toEqual([]);
+			expect(eligibility(row(1, 50, { breakdown: [...early, dropped] }))).toEqual([]);
 		}
 		// A result that was never ranked (gated, excluded) is not activity.
 		const unranked = entry(5, inFinalMonth, {
@@ -184,11 +150,11 @@ describe('podiumEligibility', () => {
 			reason: 'not_portal',
 			rank: null
 		});
-		expect(eligibility(row('a', 50, { breakdown: [...early, unranked] }))).toEqual([
+		expect(eligibility(row(1, 50, { breakdown: [...early, unranked] }))).toEqual([
 			'no_final_month_tournament'
 		]);
 		// Just outside the window (30 days before the end) does not qualify; exactly on it does.
-		const edge = (at: number) => row('a', 50, { breakdown: [...early, entry(5, at)] });
+		const edge = (at: number) => row(1, 50, { breakdown: [...early, entry(5, at)] });
 		expect(eligibility(edge(SEASON.endsAt - 30 * DAY_MS - 1))).toEqual([
 			'no_final_month_tournament'
 		]);
@@ -197,8 +163,8 @@ describe('podiumEligibility', () => {
 
 	it('does not require the final month when the config drops it', () => {
 		const config = { ...CONFIG, finalMonthRequirement: { required: false, windowMs: 0 } };
-		const few = row('a', 50, {
-			breakdown: row('a', 0)
+		const few = row(1, 50, {
+			breakdown: row(1, 0)
 				.breakdown.slice(0, 4)
 				.map((b) => ({ ...b, startsAt: T0 }))
 		});
@@ -210,62 +176,52 @@ describe('podiumEligibility', () => {
 
 describe('podium', () => {
 	it('returns the top three with no tie', () => {
-		const p = podium(
-			table([row('a', 90), row('b', 80), row('c', 70), row('d', 60)]),
-			CONFIG,
-			SEASON
-		);
+		const p = podium(table([row(1, 90), row(2, 80), row(3, 70), row(4, 60)]), CONFIG, SEASON);
 		expect(p.places.map((x) => [x.place, x.userId])).toEqual([
-			[1, 'a'],
-			[2, 'b'],
-			[3, 'c']
+			[1, 1],
+			[2, 2],
+			[3, 3]
 		]);
 		expect(p.ties).toEqual([]);
 		expect(p.needsPlayoff).toBe(false);
 	});
 
 	it('skips ineligible and excluded users', () => {
-		const few = row('b', 80, { breakdown: [], countedCount: 0 });
+		const few = row(2, 80, { breakdown: [], countedCount: 0 });
 		const p = podium(
 			table(
-				[row('a', 90), few, row('c', 70), row('d', 60), row('e', 50)],
-				[{ userId: 'x', reason: 'tos_violation' }]
+				[row(1, 90), few, row(3, 70), row(4, 60), row(5, 50)],
+				[{ userId: 301, reason: 'disabled' }]
 			),
 			CONFIG,
 			SEASON
 		);
-		expect(p.places.map((x) => x.userId)).toEqual(['a', 'c', 'd']);
+		expect(p.places.map((x) => x.userId)).toEqual([1, 3, 4]);
 		expect(p.ineligible).toEqual([
-			{ userId: 'x', reasons: ['flagged'] },
-			{ userId: 'b', reasons: ['too_few_tournaments', 'no_final_month_tournament'] }
+			{ userId: 301, reasons: ['flagged'] },
+			{ userId: 2, reasons: ['too_few_tournaments', 'no_final_month_tournament'] }
 		]);
 	});
 
 	it('does not guess when the boundary of the top three is tied', () => {
-		const p = podium(
-			table([row('a', 90), row('b', 80), row('c', 80), row('d', 60)]),
-			CONFIG,
-			SEASON
-		);
-		expect(p.places.map((x) => [x.place, x.userId])).toEqual([[1, 'a']]);
-		expect(p.ties).toEqual([{ sharedPlace: 2, slots: 2, userIds: ['b', 'c'], pointsNum: 80 }]);
+		const p = podium(table([row(1, 90), row(2, 80), row(3, 80), row(4, 60)]), CONFIG, SEASON);
+		expect(p.places.map((x) => [x.place, x.userId])).toEqual([[1, 1]]);
+		expect(p.ties).toEqual([{ sharedPlace: 2, slots: 2, userIds: [2, 3], pointsNum: 80 }]);
 		expect(p.needsPlayoff).toBe(true);
 		const q = podium(
-			table([row('a', 90), row('b', 80), row('c', 70), row('d', 70), row('e', 70)]),
+			table([row(1, 90), row(2, 80), row(3, 70), row(4, 70), row(5, 70)]),
 			CONFIG,
 			SEASON
 		);
-		expect(q.places.map((x) => x.userId)).toEqual(['a', 'b']);
-		expect(q.ties).toEqual([
-			{ sharedPlace: 3, slots: 1, userIds: ['c', 'd', 'e'], pointsNum: 70 }
-		]);
+		expect(q.places.map((x) => x.userId)).toEqual([1, 2]);
+		expect(q.ties).toEqual([{ sharedPlace: 3, slots: 1, userIds: [3, 4, 5], pointsNum: 70 }]);
 	});
 
 	it('resolves a tie with the head-to-head mini-league over counted tournaments only', () => {
-		const t = table([row('a', 80), row('b', 80), row('c', 70)]);
+		const t = table([row(1, 80), row(2, 80), row(3, 70)]);
 		const g = (
-			white: string,
-			black: string,
+			white: number,
+			black: number,
 			result: 'white' | 'black' | 'draw',
 			tournamentId = 't1'
 		) => ({
@@ -276,46 +232,44 @@ describe('podium', () => {
 		});
 		// b beats a in a counted tournament; a's win is in a tournament that does not count.
 		const p = podium(t, CONFIG, SEASON, {
-			games: [g('b', 'a', 'white'), g('a', 'b', 'white', 'tx')]
+			games: [g(2, 1, 'white'), g(1, 2, 'white', 'tx')]
 		});
 		expect(p.places.map((x) => [x.place, x.userId, x.resolvedBy])).toEqual([
-			[1, 'b', 'head_to_head'],
-			[2, 'a', 'head_to_head'],
-			[3, 'c', 'points']
+			[1, 2, 'head_to_head'],
+			[2, 1, 'head_to_head'],
+			[3, 3, 'points']
 		]);
 		expect(p.needsPlayoff).toBe(false);
 		// Level on the mini-league: still tied.
-		const level = podium(t, CONFIG, SEASON, { games: [g('b', 'a', 'draw')] });
-		expect(level.ties).toEqual([
-			{ sharedPlace: 1, slots: 2, userIds: ['a', 'b'], pointsNum: 80 }
-		]);
+		const level = podium(t, CONFIG, SEASON, { games: [g(2, 1, 'draw')] });
+		expect(level.ties).toEqual([{ sharedPlace: 1, slots: 2, userIds: [1, 2], pointsNum: 80 }]);
 	});
 
 	it('uses an injected playoff result for what head-to-head left tied, and validates it', () => {
-		const t = table([row('a', 80), row('b', 80), row('c', 70)]);
-		const played = podium(t, CONFIG, SEASON, { playoff: () => [['b'], ['a']] });
+		const t = table([row(1, 80), row(2, 80), row(3, 70)]);
+		const played = podium(t, CONFIG, SEASON, { playoff: () => [[2], [1]] });
 		expect(played.places.map((x) => [x.place, x.userId, x.resolvedBy])).toEqual([
-			[1, 'b', 'playoff'],
-			[2, 'a', 'playoff'],
-			[3, 'c', 'points']
+			[1, 2, 'playoff'],
+			[2, 1, 'playoff'],
+			[3, 3, 'points']
 		]);
 		expect(podium(t, CONFIG, SEASON, { playoff: () => null }).needsPlayoff).toBe(true);
-		const garbage = podium(t, CONFIG, SEASON, { playoff: () => [['a'], ['zzz']] });
+		const garbage = podium(t, CONFIG, SEASON, { playoff: () => [[1], [399]] });
 		expect(garbage.ties).toEqual([
-			{ sharedPlace: 1, slots: 2, userIds: ['a', 'b'], pointsNum: 80 }
+			{ sharedPlace: 1, slots: 2, userIds: [1, 2], pointsNum: 80 }
 		]);
-		const partial = podium(table([row('a', 80), row('b', 80), row('c', 80)]), CONFIG, SEASON, {
-			playoff: () => [['c'], ['a', 'b']]
+		const partial = podium(table([row(1, 80), row(2, 80), row(3, 80)]), CONFIG, SEASON, {
+			playoff: () => [[3], [1, 2]]
 		});
-		expect(partial.places.map((x) => [x.place, x.userId])).toEqual([[1, 'c']]);
+		expect(partial.places.map((x) => [x.place, x.userId])).toEqual([[1, 3]]);
 		expect(partial.ties).toEqual([
-			{ sharedPlace: 2, slots: 2, userIds: ['a', 'b'], pointsNum: 80 }
+			{ sharedPlace: 2, slots: 2, userIds: [1, 2], pointsNum: 80 }
 		]);
 	});
 
 	it('ignores a tie that starts below the podium', () => {
 		const p = podium(
-			table([row('a', 90), row('b', 80), row('c', 70), row('d', 60), row('e', 60)]),
+			table([row(1, 90), row(2, 80), row(3, 70), row(4, 60), row(5, 60)]),
 			CONFIG,
 			SEASON
 		);
@@ -326,8 +280,8 @@ describe('podium', () => {
 describe('headToHead', () => {
 	const counted = new Set(['t1']);
 	const g = (
-		white: string,
-		black: string,
+		white: number,
+		black: number,
 		result: 'white' | 'black' | 'draw',
 		tournamentId = 't1'
 	) => ({
@@ -339,21 +293,22 @@ describe('headToHead', () => {
 
 	it('scores a mini-league 1 / 0.5 / 0 among the tied players only', () => {
 		const games = [
-			g('a', 'b', 'white'),
-			g('b', 'c', 'draw'),
-			g('c', 'a', 'white'), // c beats a
-			g('a', 'z', 'white'), // z is not in the league
-			g('a', 'b', 'black', 'tx') // not a counted tournament
+			g(1, 2, 'white'),
+			g(2, 3, 'draw'),
+			g(3, 1, 'white'), // c beats a
+			g(1, 326, 'white'), // z is not in the league
+			g(1, 2, 'black', 'tx') // not a counted tournament
 		];
 		// a: 1 + 0 = 1; b: 0 + 0.5 = 0.5; c: 0.5 + 1 = 1.5.
-		expect(headToHead(games, counted, ['a', 'b', 'c'])).toEqual([['c'], ['a'], ['b']]);
+		expect(headToHead(games, counted, [1, 2, 3])).toEqual([[3], [1], [2]]);
 	});
 
 	it('keeps level players in one tier and orders tiers best first', () => {
-		expect(
-			headToHead([g('a', 'b', 'draw'), g('c', 'a', 'white')], counted, ['a', 'b', 'c'])
-		).toEqual([['c'], ['a', 'b']]);
-		expect(headToHead([], counted, ['b', 'a'])).toEqual([['a', 'b']]);
-		expect(headToHead([g('a', 'b', 'draw')], counted, ['a', 'b'])).toEqual([['a', 'b']]);
+		expect(headToHead([g(1, 2, 'draw'), g(3, 1, 'white')], counted, [1, 2, 3])).toEqual([
+			[3],
+			[1, 2]
+		]);
+		expect(headToHead([], counted, [2, 1])).toEqual([[1, 2]]);
+		expect(headToHead([g(1, 2, 'draw')], counted, [1, 2])).toEqual([[1, 2]]);
 	});
 });

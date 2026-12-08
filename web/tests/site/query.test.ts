@@ -17,19 +17,19 @@ describe('standings query', () => {
 	it('falls back to defaults on anything odd', () => {
 		expect(parseStandingsQuery(q('tab=nope&page=-4&q=%20%20'))).toEqual({
 			tab: 'overall',
-			band: null,
 			q: '',
 			page: 1
 		});
 		expect(parseStandingsQuery(q('page=abc')).page).toBe(1);
 	});
 
-	it('keeps a band only on the bands tab and only when it exists', () => {
-		expect(parseStandingsQuery(q('tab=bands&band=2000%2B'), ['2000+', 'U1200']).band).toBe(
-			'2000+'
-		);
-		expect(parseStandingsQuery(q('tab=bands&band=zzz'), ['2000+']).band).toBeNull();
-		expect(parseStandingsQuery(q('tab=live&band=2000%2B')).band).toBeNull();
+	it('knows the overall and live tabs only, and ignores a band', () => {
+		expect(parseStandingsQuery(q('tab=live&band=2000%2B'))).toEqual({
+			tab: 'live',
+			q: '',
+			page: 1
+		});
+		expect(parseStandingsQuery(q('tab=bands')).tab).toBe('overall');
 	});
 
 	it('clips the search and the page', () => {
@@ -40,19 +40,13 @@ describe('standings query', () => {
 
 	it('writes only what differs from the defaults', () => {
 		expect(standingsSearch({ tab: 'overall', q: '', page: 1 })).toBe('');
-		expect(standingsSearch({ tab: 'bands', band: '2000+', q: 'an', page: 3 })).toBe(
-			'?tab=bands&band=2000%2B&q=an&page=3'
-		);
+		expect(standingsSearch({ tab: 'live', q: 'an', page: 3 })).toBe('?tab=live&q=an&page=3');
 	});
 });
 
-const row = (userId: string, rank: number, projected: number | null): StandingsRow => ({
-	userId,
-	username: userId,
-	title: null,
+const row = (name: string, rank: number, projected: number | null): StandingsRow => ({
+	name,
 	rank,
-	bandRank: rank,
-	band: null,
 	pointsNum: 10,
 	points: 1,
 	countedCount: 1,
@@ -74,8 +68,8 @@ const row = (userId: string, rank: number, projected: number | null): StandingsR
 describe('live tab', () => {
 	it('orders by projected rank, unprojected rows last, and pages locally', () => {
 		const rows = [row('a', 1, 3), row('b', 2, 1), row('c', 3, null), row('d', 4, 2)];
-		expect(liveTabRows(rows, 1, 3).map((r) => r.userId)).toEqual(['b', 'd', 'a']);
-		expect(liveTabRows(rows, 2, 3).map((r) => r.userId)).toEqual(['c']);
+		expect(liveTabRows(rows, 1, 3).map((r) => r.name)).toEqual(['b', 'd', 'a']);
+		expect(liveTabRows(rows, 2, 3).map((r) => r.name)).toEqual(['c']);
 	});
 
 	it('shows projected points and the rank change on the live tab', () => {

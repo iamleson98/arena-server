@@ -48,6 +48,36 @@ seeds `data/e2e.db` this way before it starts the server.
 `SCREENSHOTS=1 bun run test:e2e -- tests/e2e/public/screenshots.spec.ts` writes full-page screenshots of the
 public pages (375, 768, 1280 wide, both themes) to the gitignored `tests/e2e/screenshots-public/`.
 
+## Playing locally against a real arena-server
+
+The play pages (`/play`, `/c`, `/game/<id>`, `/watch`) talk to arena-server directly from the
+browser. `scripts/arena-dev.ts` runs one from the arena-server repository (default
+`../../arena-server`, or `ARENA_SERVER_DIR`) with a dev configuration in `data/arena-dev/`: a
+self-signed certificate, a resume key and an Ed25519 ticket key whose public half is in the
+arena keyring; the portal origins are on its Origin allow list.
+
+```bash
+bun run arena:dev -- --build          # cargo build --release -p arena-server, then start it
+# (--fresh wipes its database, --memory uses --dev-memory-journal, --port 4190 by default)
+
+PUBLIC_ARENA_URL=/__arena ARENA_DEV_PROXY=https://127.0.0.1:4190 ARENA_DEV_TICKETS=true \
+ARENA_DEV_KEY_FILE=data/arena-dev/ticket-ed25519.pem bun run dev
+```
+
+Open `http://localhost:3003/play?u=1` in one window and `/play?u=2` in another (a private
+window, or another browser profile: `?u=` picks the dev user of a tab), pick 5+3 in both, and
+watch from a third window without `?u=` at `/watch`. The dev server proxies `/__arena` to the
+arena's TLS port, so the browser never meets the self-signed certificate. Tickets come from the
+DEV-ONLY route `POST /api/dev/ticket` (404 in production builds and without
+`ARENA_DEV_TICKETS=true`); slice 1b replaces it with `POST /api/play/ticket`.
+
+`bun run test:e2e:arena` runs the same flow in Playwright against the real binary (it skips,
+saying how to build it, when `target/release/arena` is missing; `PLAYWRIGHT_CHANNEL=chrome` uses
+the installed Chrome).
+
+In production `PUBLIC_ARENA_URL` is the arena origin (`https://play.<domain>`), set both when
+building (it joins the CSP `connect-src`) and when running.
+
 ## Operations: the admin console
 
 - **Second factor.** Every admin mutation, and reading finalist evidence, needs a TOTP step-up of at

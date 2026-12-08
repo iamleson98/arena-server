@@ -19,7 +19,7 @@ import {
 } from './world.ts';
 
 let t: TestDb;
-let users: string[];
+let users: number[];
 beforeEach(() => {
 	t = tempDb();
 	users = seedSeason(t.db, { status: 'scheduled' });

@@ -7,6 +7,7 @@ import { migrateDb } from '../src/lib/server/db/migrate.ts';
 
 const GENESIS = '0'.repeat(64);
 const EXPECTED_TABLES = [
+	'account_token',
 	'admin_enrol_code',
 	'admin_totp',
 	'announcement',
@@ -14,13 +15,12 @@ const EXPECTED_TABLES = [
 	'audit_log',
 	'evidence_snapshot',
 	'flag_report',
+	'identity',
 	'lichess_snapshot',
 	'oauth_state',
-	'organizer_intent',
-	'organizer_token',
 	'outbox',
+	'password_credential',
 	'podium_watch',
-	'rating_history_snapshot',
 	'rules_version',
 	'season',
 	'season_invite',
@@ -33,13 +33,20 @@ const EXPECTED_TABLES = [
 	'sync_job',
 	'sync_run',
 	'sync_state',
-	'team_member',
 	'tournament',
 	'tournament_game',
 	'tournament_result',
 	'trophy',
 	'user'
 ];
+
+/** Users `a`, `b`, `c` of the seeds below are ids 1, 2, 3. */
+const USERS = [
+	[1, 'a'],
+	[2, 'b'],
+	[3, 'c']
+] as const;
+const UID: Record<string, number> = { a: 1, b: 2, c: 3 };
 
 let dir: string;
 let database: Db;
@@ -58,16 +65,19 @@ afterEach(() => {
 
 function seedSeasonAndUsers() {
 	run(
-		`INSERT INTO season (id, name, perfs, starts_at, ends_at, config, team_id, created_at)
-		 VALUES ('s1', 'Season 1', '["blitz"]', 1, 2, '{}', 'team', 1)`
+		`INSERT INTO season (id, name, perfs, starts_at, ends_at, config, created_at)
+		 VALUES ('s1', 'Season 1', '["blitz"]', 1, 2, '{}', 1)`
 	);
-	for (const id of ['a', 'b', 'c'])
-		run(`INSERT INTO user (lichess_id, username, created_at) VALUES ('${id}', '${id}', 1)`);
+	for (const [id, name] of USERS)
+		run(
+			`INSERT INTO user (id, display_name, name_key, birth_date, rules_accepted_at, created_at)
+			 VALUES (${id}, '${name}', '${name}', '2000-01-01', 1, 1)`
+		);
 }
 
 const trophy = (id: string, user: string, rank: number, revoked = 'NULL') =>
 	`INSERT INTO trophy (id, season_id, user_id, rank, awarded_at, revoked_at)
-	 VALUES ('${id}', 's1', '${user}', ${rank}, 1, ${revoked})`;
+	 VALUES ('${id}', 's1', ${UID[user]}, ${rank}, 1, ${revoked})`;
 
 describe('migrations on an empty database', () => {
 	it('create every table of ARCHITECTURE section 3', () => {
@@ -117,7 +127,7 @@ describe('audit_log triggers', () => {
 
 const trophyShared = (id: string, user: string, rank: number, shared: number) =>
 	`INSERT INTO trophy (id, season_id, user_id, rank, awarded_at, shared)
-	 VALUES ('${id}', 's1', '${user}', ${rank}, 1, ${shared})`;
+	 VALUES ('${id}', 's1', ${UID[user]}, ${rank}, 1, ${shared})`;
 
 describe('trophy uniqueness', () => {
 	it('allows one active holder per rank and one rank per player', () => {
@@ -213,12 +223,12 @@ describe('season_invite', () => {
 		invite('i1', '1');
 		run(
 			`INSERT INTO season_participant (season_id, user_id, joined_at, invite_id)
-			 VALUES ('s1', 'a', 1, 'i1')`
+			 VALUES ('s1', 1, 1, 'i1')`
 		);
 		expect(() =>
 			run(
 				`INSERT INTO season_participant (season_id, user_id, joined_at, invite_id)
-				 VALUES ('s1', 'b', 1, 'nope')`
+				 VALUES ('s1', 2, 1, 'nope')`
 			)
 		).toThrow(/FOREIGN/);
 		const row = database.$client.prepare(`SELECT registration FROM season`).get();
@@ -235,15 +245,7 @@ describe('S2c columns', () => {
 			.map((r) => (r as { name: string }).name);
 
 	it('exist, and tournament.multiplier is gone', () => {
-		expect(columns('team_member')).toEqual([
-			'team_id',
-			'user_id',
-			'joined_at',
-			'left_at',
-			'last_seen_at'
-		]);
 		expect(columns('season_live')).toEqual(['season_id', 'payload', 'computed_at']);
-		expect(columns('user')).toEqual(expect.arrayContaining(['ratings', 'ratings_synced_at']));
 		expect(columns('tournament_result')).toEqual(
 			expect.arrayContaining(['games_played', 'tie_break', 'absent'])
 		);
@@ -264,7 +266,7 @@ describe('S2c columns', () => {
 		);
 		run(
 			`INSERT INTO tournament_result (tournament_id, user_id, lichess_rank, fetched_at)
-			 VALUES ('t', 'a', 1, 1)`
+			 VALUES ('t', 1, 1, 1)`
 		);
 		expect(
 			database.$client
@@ -302,6 +304,50 @@ describe('migration paths', () => {
 			expect(schemaOf(upgraded)).toEqual(schemaOf(database));
 		} finally {
 			upgraded.$client.close();
+		}
+	});
+
+	it('clears every Lichess-era account and keeps seasons, tournaments and the audit chain', () => {
+		const before = path.join(dir, 'before');
+		cpSync('./drizzle', before, { recursive: true });
+		const journalFile = path.join(before, 'meta', '_journal.json');
+		const journal = JSON.parse(readFileSync(journalFile, 'utf8'));
+		journal.entries = journal.entries.filter((entry: { tag: string }) => entry.tag < '0010');
+		writeFileSync(journalFile, JSON.stringify(journal));
+
+		const old = openDatabase(path.join(dir, 'lichess.db'));
+		try {
+			migrateDb(old, before);
+			const exec = (sql: string) => old.$client.prepare(sql).run();
+			exec(
+				`INSERT INTO season (id, name, perfs, starts_at, ends_at, config, team_id, created_at)
+				 VALUES ('s1', 'Season 1', '["blitz"]', 1, 2, '{}', 'team', 1)`
+			);
+			exec(
+				`INSERT INTO user (lichess_id, username, created_at) VALUES ('magnus', 'Magnus', 1)`
+			);
+			exec(
+				`INSERT INTO trophy (id, season_id, user_id, rank, awarded_at)
+				 VALUES ('t1', 's1', 'magnus', 1, 1)`
+			);
+			exec(
+				`INSERT INTO session (id, user_id, created_at, expires_at, last_seen_at)
+				 VALUES ('s', 'magnus', 1, 2, 1)`
+			);
+			const audits = old.$client.prepare('SELECT count(*) AS n FROM audit_log').get();
+
+			migrateDb(old);
+			const count = (table: string) =>
+				(old.$client.prepare(`SELECT count(*) AS n FROM ${table}`).get() as { n: number })
+					.n;
+			expect([count('user'), count('trophy'), count('session')]).toEqual([0, 0, 0]);
+			expect(count('season')).toBe(1);
+			expect(old.$client.prepare('SELECT count(*) AS n FROM audit_log').get()).toEqual(
+				audits
+			);
+			expect(schemaOf(old)).toEqual(schemaOf(database));
+		} finally {
+			old.$client.close();
 		}
 	});
 });

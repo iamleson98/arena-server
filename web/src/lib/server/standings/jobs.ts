@@ -3,9 +3,6 @@ import type { Db } from '../db/connection.ts';
 import { season, seasonLive } from '../db/schema.ts';
 import { logger } from '../http/logger.ts';
 import { yieldToLoop } from '../sync/mirror.ts';
-import { RECOMPUTE_TOURNAMENT_PREFIX } from '../sync/jobs/tournamentFinalize.ts';
-import { RECOMPUTE_FLAG_PREFIX } from '../sync/jobs/userProfiles.ts';
-import { deleteState, getState, listState } from '../sync/state.ts';
 import type { JobDefinition } from '../sync/types.ts';
 import { seasonClockJob } from './clock.ts';
 import { ensureSubscribed, liveDirty, officialDirty } from './dirty.ts';
@@ -27,24 +24,9 @@ const openSeasons = (db: Db, statuses: string[]): string[] =>
 		.all()
 		.map((s) => s.id);
 
-interface RecomputeFlag {
-	at: number;
-	seasonId?: string | null;
-}
-
-const parseFlag = (value: string): RecomputeFlag => {
-	try {
-		const parsed = JSON.parse(value) as Partial<RecomputeFlag>;
-		return { at: typeof parsed.at === 'number' ? parsed.at : 0, seasonId: parsed.seasonId };
-	} catch {
-		return { at: 0 };
-	}
-};
-
 /**
- * Recomputes the official standings of the open seasons when `recompute:t:*` or `recompute:flag:*`
- * keys exist (or a final-results event fired), consuming the keys in the same transaction as the
- * rewrite. Debounced: a burst of re-syncs causes one recompute.
+ * Recomputes the official standings of the open seasons after a final-results event. Debounced: a
+ * burst of changes causes one recompute.
  */
 export const standingsRecomputeJob: JobDefinition = {
 	name: 'standings_recompute',
@@ -54,26 +36,13 @@ export const standingsRecomputeJob: JobDefinition = {
 	async run({ db, now }) {
 		ensureSubscribed();
 		const at = now();
-		const keys = [
-			...listState(db, RECOMPUTE_TOURNAMENT_PREFIX),
-			...listState(db, RECOMPUTE_FLAG_PREFIX)
-		].map((k) => ({ key: k.key, value: k.value, ...parseFlag(k.value) }));
-		const times = keys.map((k) => k.at);
-		if (officialDirty.firstAt !== null) times.push(officialDirty.firstAt);
-		if (officialDirty.lastAt !== null) times.push(officialDirty.lastAt);
-		if (times.length === 0) return { items: 0, skipped: true };
-		if (
-			at - Math.max(...times) < RECOMPUTE_DEBOUNCE_MS &&
-			at - Math.min(...times) < RECOMPUTE_MAX_WAIT_MS
-		) {
+		const { firstAt, lastAt } = officialDirty;
+		if (firstAt === null || lastAt === null) return { items: 0, skipped: true };
+		if (at - lastAt < RECOMPUTE_DEBOUNCE_MS && at - firstAt < RECOMPUTE_MAX_WAIT_MS) {
 			return { items: 0, skipped: true };
 		}
 		await yieldToLoop();
 		const open = openSeasons(db, ['live', 'closing', 'review']);
-		// A flag without a season (a profile change) can touch any open season.
-		const anySeason = keys.some((k) => !k.seasonId);
-		for (const k of keys) if (k.seasonId) officialDirty.mark(k.seasonId, k.at);
-		if (anySeason) officialDirty.mark(null, at);
 		officialDirty.expand(open);
 		let items = 0;
 		for (const id of open.filter((s) => officialDirty.has(s))) {
@@ -100,12 +69,7 @@ export const standingsRecomputeJob: JobDefinition = {
 			}
 			await yieldToLoop();
 		}
-		// Consumed keys go; one rewritten by a sync while this job yielded stays for the next round.
-		// Keys and marks naming a season that is not open have nothing left to rewrite.
-		db.transaction((tx) => {
-			for (const { key, value } of keys)
-				if (getState(tx, key) === value) deleteState(tx, key);
-		});
+		// Marks naming a season that is not open have nothing left to rewrite.
 		for (const id of officialDirty.seasonIds())
 			if (!open.includes(id)) officialDirty.forget(id);
 		return { items };

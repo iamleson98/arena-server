@@ -11,7 +11,6 @@ import {
 import {
 	APPEAL_STATUS_KEYS,
 	FLAG_STATUS_KEYS,
-	INTENT_STATUS_KEYS,
 	INVITE_STATE_KEYS,
 	PARTICIPANT_STATUS_KEYS,
 	REGISTRATION_KEYS,
@@ -21,11 +20,6 @@ import {
 	pageHref,
 	statusLabel
 } from '../../src/lib/features/admin/seasons/common.ts';
-import {
-	PENDING_KEYS,
-	PLAN_ERROR_KEYS,
-	formatClock
-} from '../../src/lib/features/admin/seasons/plan.ts';
 import {
 	CHECKLIST,
 	METRICS,
@@ -49,8 +43,8 @@ import { DEFAULT_SEASON_CONFIG } from '../../src/lib/server/season/index.ts';
 import { mergeConfig } from '../../src/lib/server/seasons/index.ts';
 import { schemaMessages } from '../../src/lib/features/admin/seasons/common.ts';
 import { translate } from '../../src/lib/i18n/index.ts';
-import { NOW } from './helpers.ts';
 
+const NOW = Date.UTC(2026, 10, 17, 12, 0, 0);
 const m = schemaMessages((key) => translate('en', key));
 
 describe('confirmation forms', () => {
@@ -83,23 +77,31 @@ describe('confirmation forms', () => {
 		expect(inviteFormSchema(m).safeParse({ maxUses: 0, expiresAt: '' }).success).toBe(false);
 		expect(inviteFormSchema(m).safeParse({ expiresAt: 'tomorrow' }).success).toBe(false);
 		expect(
+			tieFormSchema(m).safeParse({ kind: 'playoff', order: '12, 7', note: 'link' }).success
+		).toBe(true);
+		expect(
 			tieFormSchema(m).safeParse({ kind: 'playoff', order: 'a,b', note: 'link' }).success
+		).toBe(false);
+		expect(
+			tieFormSchema(m).safeParse({ kind: 'shared', order: '', note: 'link' }).success
 		).toBe(true);
 		expect(tieFormSchema(m).safeParse({ kind: 'coin', order: '', note: 'link' }).success).toBe(
 			false
 		);
-		expect(
+		const award = (userId: string, rank = '2') =>
 			awardFormSchema(m).safeParse({
-				userId: 'u1',
-				rank: '2',
+				userId,
+				rank,
 				shared: false,
 				reason: 'forfeit',
 				stepUpCode: '123456'
-			}).success
-		).toBe(true);
+			});
+		const ok = award('42');
+		expect(ok.success && ok.data.userId).toBe(42);
+		for (const bad of ['u1', '0', '-3', '1.5', '']) expect(award(bad).success, bad).toBe(false);
 		expect(
 			awardFormSchema(m).safeParse({
-				userId: 'u1',
+				userId: '1',
 				rank: '4',
 				shared: false,
 				reason: 'forfeit',
@@ -112,10 +114,8 @@ describe('confirmation forms', () => {
 describe('the season form', () => {
 	it('accepts the defaults and maps them onto the stored config unchanged', () => {
 		const values = defaultValues(NOW, null);
-		expect(seasonFormSchema(m).safeParse(values).success).toBe(false); // name and team are blank
-		expect(
-			seasonFormSchema(m).safeParse({ ...values, name: 'Winter', teamId: 'team-1' }).success
-		).toBe(true);
+		expect(seasonFormSchema(m).safeParse(values).success).toBe(false); // the name is blank
+		expect(seasonFormSchema(m).safeParse({ ...values, name: 'Winter' }).success).toBe(true);
 		const patch = patchFromValues(values);
 		expect(patch.ok).toBe(true);
 		if (!patch.ok) return;
@@ -128,12 +128,8 @@ describe('the season form', () => {
 		expect(resolved.eligibility).toEqual(DEFAULT_SEASON_CONFIG.eligibility);
 		expect(resolved.finalMonthRequirement).toEqual(DEFAULT_SEASON_CONFIG.finalMonthRequirement);
 		expect(resolved.closingCapMs).toBe(DEFAULT_SEASON_CONFIG.closingCapMs);
-		expect(resolved.bands).toEqual(DEFAULT_SEASON_CONFIG.bands);
-		const templates = (
-			merged.stored as { templates: { arena: { weekdays: number[]; startMinute: number } } }
-		).templates;
-		expect(templates.arena.weekdays).toEqual([3, 6]);
-		expect(templates.arena.startMinute).toBe(20 * 60 + 30);
+		expect(merged.stored).not.toHaveProperty('bands');
+		expect(merged.stored).not.toHaveProperty('templates');
 	});
 
 	it('reports a list it cannot read instead of guessing, and rejects a bad time', () => {
@@ -142,28 +138,11 @@ describe('the season form', () => {
 			ok: false,
 			field: 'pointsTable'
 		});
-		expect(patchFromValues({ ...values, bands: 'only-a-name' })).toEqual({
-			ok: false,
-			field: 'bands'
-		});
 		expect(seasonFormSchema(m).safeParse({ ...values, startsAt: '31/12/2026' }).success).toBe(
-			false
-		);
-		expect(seasonFormSchema(m).safeParse({ ...values, arenaTime: '25:00' }).success).toBe(
 			false
 		);
 		expect(seasonFormSchema(m).safeParse({ ...values, registration: 'secret' }).success).toBe(
 			false
-		);
-	});
-
-	it('turns the templates off and reads a pinned swiss start as an ICT time', () => {
-		const values = defaultValues(NOW, null);
-		const off = patchFromValues({ ...values, arenaEnabled: false, swissEnabled: false });
-		expect(off.ok && off.patch.templates).toEqual({ arena: null, swiss: null });
-		const pinned = patchFromValues({ ...values, swissStartsAt: '2027-02-27T20:30' });
-		expect(pinned.ok && pinned.patch.templates?.swiss?.startsAt).toBe(
-			Date.UTC(2027, 1, 27, 13, 30)
 		);
 	});
 
@@ -172,10 +151,6 @@ describe('the season form', () => {
 		expect(new Set(names).size).toBe(names.length);
 		const keys = [
 			...names.flatMap((name) => [`adminseason.f.${name}`, `adminseason.f.${name}.hint`]),
-			'adminseason.f.arenaDays',
-			'adminseason.f.arenaDays.hint',
-			'adminseason.f.arenaEnabled',
-			'adminseason.f.swissEnabled',
 			...SECTIONS.flatMap((s) => [`adminseason.sec.${s.id}`, `adminseason.sec.${s.id}.desc`])
 		];
 		for (const key of keys) {
@@ -201,8 +176,6 @@ describe('the finalise checklist', () => {
 		'review_window_too_short',
 		'tournament_not_settled',
 		'final_resync_not_recent',
-		'top_profiles_not_checked',
-		'top_profiles_not_recent',
 		'bracket_pending',
 		'appeals_open',
 		'podium_unresolved'
@@ -252,13 +225,10 @@ describe('words and links', () => {
 			SEASON_STATUS_KEYS,
 			PARTICIPANT_STATUS_KEYS,
 			REGISTRATION_KEYS,
-			INTENT_STATUS_KEYS,
 			TOURNAMENT_STATUS_KEYS,
 			APPEAL_STATUS_KEYS,
 			FLAG_STATUS_KEYS,
-			INVITE_STATE_KEYS,
-			PLAN_ERROR_KEYS,
-			PENDING_KEYS
+			INVITE_STATE_KEYS
 		]) {
 			for (const key of Object.values(keys)) {
 				expect(Object.hasOwn(en, key), key).toBe(true);
@@ -275,7 +245,7 @@ describe('words and links', () => {
 			'invalid_window',
 			'invalid_config',
 			'unknown_rules_version',
-			'team_in_use',
+			'season_overlap',
 			'unknown_season',
 			'season_final',
 			'field_locked',
@@ -284,9 +254,6 @@ describe('words and links', () => {
 			'conflict',
 			'expired_already',
 			'unknown_invite',
-			'sync_not_running',
-			'unknown_intent',
-			'not_retryable',
 			'not_participant',
 			'not_pending',
 			'already_dq',
@@ -308,6 +275,7 @@ describe('words and links', () => {
 			'not_final',
 			'rank_taken',
 			'already_holds',
+			'account_disabled',
 			'generic'
 		];
 		for (const code of codes) {
@@ -323,7 +291,5 @@ describe('words and links', () => {
 			'/admin/participants?season=s1&lang=en'
 		);
 		expect(pageHref('/admin/seasons', {}, 'vi')).toBe('/admin/seasons');
-		expect(formatClock(300, 0)).toBe('5+0');
-		expect(formatClock(15, 1)).toBe('0.25+1');
 	});
 });

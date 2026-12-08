@@ -5,7 +5,15 @@ import {
 	accessGateSettings,
 	isProductionLike
 } from './access/settings.ts';
-import { AuthConfigError, adminIds, deployment, oauthSettings, type Env } from './config.ts';
+import { mailSettings } from '../mail/config.ts';
+import {
+	AuthConfigError,
+	adminIds,
+	deployment,
+	googleClient,
+	maxPendingStates,
+	type Env
+} from './config.ts';
 import { adminSecretKeys, stepUpMs } from './stepup/config.ts';
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', '[::1]', 'localhost']);
@@ -16,7 +24,8 @@ const REQUIRED_ADDRESS_HEADER = 'cf-connecting-ip';
  * is not the supported shape of DECISIONS D-21: listening on loopback only, the client address
  * taken from `CF-Connecting-IP`, no `X-Forwarded-For` depth, ORIGIN already in normalised form.
  * Anything else lets a client spoof its address (rate limits, bans) or reach the app directly.
- * The admin console needs its own secrets as well: `ADMIN_SECRET_KEY` (seals TOTP secrets), a
+ * Account mail needs SMTP (`MAIL_TRANSPORT=smtp`); Google sign-in, when `GOOGLE_CLIENT_ID` is
+ * set, needs its secret file and the exact redirect URL. The admin console needs its own secrets as well: `ADMIN_SECRET_KEY` (seals TOTP secrets), a
  * valid `ADMIN_STEPUP_MINUTES` (at most 5), and the Cloudflare Access settings (`ACCESS_AUD`,
  * `ACCESS_TEAM_DOMAIN`). `ADMIN_ACCESS_GATE=off` is refused in production; the only way to run
  * without that second gate is `ADMIN_ACCESS_GATE_OFF_UNTIL` (at most 24 h ahead), which logs a
@@ -46,9 +55,11 @@ export function assertStartup(env: Env = process.env, now: number = Date.now()):
 				'ORIGIN must be the bare origin (scheme and host, no path or trailing slash)'
 			);
 		}
-		oauthSettings(env);
+		maxPendingStates(env);
+		googleClient(env);
 		adminIds(env);
 	});
+	check(() => mailSettings(env));
 	check(() => adminSecretKeys(env));
 	check(() => stepUpMs(env));
 	check(() => {

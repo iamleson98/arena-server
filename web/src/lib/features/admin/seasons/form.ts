@@ -4,7 +4,7 @@ import type { SeasonFormValues } from '#lib/schemas/admin-season.js';
 // the labels and the plain-language explanation of a field are `adminseason.f.<name>` and
 // `adminseason.f.<name>.hint`, the section's `adminseason.sec.<id>` and `.desc`.
 
-export type FieldKind = 'text' | 'number' | 'bool' | 'select' | 'time' | 'datetime' | 'textarea';
+export type FieldKind = 'text' | 'number' | 'bool' | 'select' | 'datetime';
 type Name = keyof SeasonFormValues & string;
 
 export interface FieldSpec {
@@ -13,15 +13,11 @@ export interface FieldSpec {
 	step?: number;
 	/** Select values, in order. */
 	options?: readonly string[];
-	/** Shown only while the section's switch is on (the templates). */
-	needsSwitch?: boolean;
 }
 
 export interface SectionSpec {
 	id: string;
 	fields: readonly FieldSpec[];
-	/** The switch that turns the whole section on (a template that may be absent). */
-	switch?: Name;
 }
 
 export const SECTIONS: readonly SectionSpec[] = [
@@ -30,7 +26,6 @@ export const SECTIONS: readonly SectionSpec[] = [
 		fields: [
 			{ name: 'name', kind: 'text' },
 			{ name: 'perfs', kind: 'text' },
-			{ name: 'teamId', kind: 'text' },
 			{ name: 'registration', kind: 'select', options: ['open', 'approval', 'invite_only'] },
 			{ name: 'rulesVersion', kind: 'select' },
 			{ name: 'startsAt', kind: 'datetime' },
@@ -54,8 +49,6 @@ export const SECTIONS: readonly SectionSpec[] = [
 	{
 		id: 'eligibility',
 		fields: [
-			{ name: 'minAccountAgeDays', kind: 'number', step: 1 },
-			{ name: 'minRatedGames', kind: 'number', step: 1 },
 			{ name: 'requireRulesAccepted', kind: 'bool' },
 			{ name: 'finalMonthRequired', kind: 'bool' },
 			{ name: 'finalMonthWindowDays', kind: 'number', step: 1 }
@@ -65,56 +58,10 @@ export const SECTIONS: readonly SectionSpec[] = [
 		id: 'review',
 		fields: [
 			{ name: 'reviewHoldDays', kind: 'number', step: 1 },
-			{ name: 'closingCapHours', kind: 'number', step: 0.5 },
-			{ name: 'berserkable', kind: 'bool' },
-			{ name: 'bands', kind: 'textarea' }
-		]
-	},
-	{
-		id: 'arena',
-		switch: 'arenaEnabled',
-		fields: [
-			{ name: 'arenaName', kind: 'text', needsSwitch: true },
-			{ name: 'arenaTime', kind: 'time', needsSwitch: true },
-			{ name: 'arenaMinutes', kind: 'number', step: 5, needsSwitch: true },
-			{ name: 'arenaClockMinutes', kind: 'number', step: 0.25, needsSwitch: true },
-			{ name: 'arenaIncrement', kind: 'number', step: 1, needsSwitch: true },
-			{ name: 'arenaRated', kind: 'bool', needsSwitch: true },
-			{ name: 'arenaBerserkable', kind: 'bool', needsSwitch: true }
-		]
-	},
-	{
-		id: 'swiss',
-		switch: 'swissEnabled',
-		fields: [
-			{ name: 'swissName', kind: 'text', needsSwitch: true },
-			{
-				name: 'swissWeekday',
-				kind: 'select',
-				options: ['0', '1', '2', '3', '4', '5', '6'],
-				needsSwitch: true
-			},
-			{ name: 'swissTime', kind: 'time', needsSwitch: true },
-			{ name: 'swissStartsAt', kind: 'datetime', needsSwitch: true },
-			{ name: 'swissRounds', kind: 'number', step: 1, needsSwitch: true },
-			{ name: 'swissInterval', kind: 'number', step: 1, needsSwitch: true },
-			{ name: 'swissClockMinutes', kind: 'number', step: 0.25, needsSwitch: true },
-			{ name: 'swissIncrement', kind: 'number', step: 1, needsSwitch: true },
-			{ name: 'swissRated', kind: 'bool', needsSwitch: true }
+			{ name: 'closingCapHours', kind: 'number', step: 0.5 }
 		]
 	}
 ];
-
-/** The weekday boxes of the arena template, Sunday first (the numbering the stored config uses). */
-export const WEEKDAY_FIELDS = [
-	'arenaDay0',
-	'arenaDay1',
-	'arenaDay2',
-	'arenaDay3',
-	'arenaDay4',
-	'arenaDay5',
-	'arenaDay6'
-] as const satisfies readonly Name[];
 
 /** After the season is live only these may change (the server enforces it; this only disables the rest). */
 export const ALWAYS_EDITABLE: readonly Name[] = ['name', 'registration'];

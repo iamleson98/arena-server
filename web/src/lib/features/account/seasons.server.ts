@@ -9,7 +9,7 @@ import type { SeasonRow } from '#lib/server/standings/loader.js';
 // organizer opens the next season while the previous one is in review, the appeal window of the
 // previous one is still running (Rules 7.3). The user id always comes from the session.
 
-const isParticipant = (db: Db, seasonId: string, userId: string): boolean =>
+const isParticipant = (db: Db, seasonId: string, userId: number): boolean =>
 	db
 		.select({ userId: seasonParticipant.userId })
 		.from(seasonParticipant)
@@ -20,7 +20,7 @@ const isParticipant = (db: Db, seasonId: string, userId: string): boolean =>
 export const joinSeasonRow = (db: Db): SeasonRow | undefined => pickSeason(db);
 
 /** The season whose review is running, preferring the one this player took part in. */
-export function appealSeasonRow(db: Db, userId: string): SeasonRow | undefined {
+export function appealSeasonRow(db: Db, userId: number): SeasonRow | undefined {
 	const reviews = db
 		.select()
 		.from(season)
@@ -33,7 +33,7 @@ export function appealSeasonRow(db: Db, userId: string): SeasonRow | undefined {
 const PRIORITY = ['live', 'scheduled', 'closing', 'review'];
 
 /** The not yet final season this player takes part in (live before scheduled before the rest). */
-export function participantSeasonRow(db: Db, userId: string): SeasonRow | undefined {
+export function participantSeasonRow(db: Db, userId: number): SeasonRow | undefined {
 	const mine = db
 		.select()
 		.from(season)

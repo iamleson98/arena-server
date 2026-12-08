@@ -7,7 +7,6 @@ import {
 	appeal as appealAction,
 	join,
 	leave,
-	recheck,
 	withdraw
 } from '../../src/lib/features/account/actions.server.ts';
 import type { EligibilityItem, ParticipationView } from '../../src/lib/features/account/types.ts';
@@ -15,14 +14,7 @@ import { authLimits } from '../../src/lib/server/auth/rate-limit.ts';
 import { createSession } from '../../src/lib/server/auth/sessions.ts';
 import { closeDb, db } from '../../src/lib/server/db/index.ts';
 import { migrateDb } from '../../src/lib/server/db/migrate.ts';
-import {
-	appeal,
-	auditLog,
-	season,
-	seasonParticipant,
-	syncState,
-	user
-} from '../../src/lib/server/db/schema.ts';
+import { appeal, auditLog, season, seasonParticipant } from '../../src/lib/server/db/schema.ts';
 import { logger } from '../../src/lib/server/http/logger.ts';
 import { createInvite } from '../../src/lib/server/seasons/index.ts';
 import { GET as participation } from '../../src/routes/api/me/participation/+server.ts';
@@ -34,7 +26,6 @@ import {
 	addParticipant,
 	addRules,
 	addSeason,
-	addTeamMember,
 	addUser
 } from '../participation/helpers.ts';
 
@@ -86,8 +77,14 @@ async function visit(
 	};
 }
 
-const login = (id: string): string => {
-	addUser(db(), id);
+const ALICE = 1;
+const BOB = 2;
+const CAROL = 3;
+const DAVE = 4;
+const BANNED = 5;
+
+const login = (id: number, over: Parameters<typeof addUser>[2] = {}): string => {
+	addUser(db(), id, over);
 	return createSession(db(), { userId: id, admin: false, userAgent: null, now: NOW }).token;
 };
 
@@ -130,98 +127,61 @@ describe('GET /api/me/participation', () => {
 	});
 
 	it('returns the season, the checklist and the next step for a signed-in player', async () => {
-		const token = login('alice');
+		const token = login(ALICE);
 		const { response, body } = await visit(
 			{ url: `${ORIGIN}/api/me/participation`, token },
 			participation as Handler
 		);
-		console.log(JSON.stringify(await body()));
 		expect(response.status).toBe(200);
 		expect(response.headers.get('cache-control')).toMatch(/no-store/);
 		const view = await body();
 		expect(view).toMatchObject({
 			authenticated: true,
 			serverNow: NOW,
-			user: { lichessId: 'alice' },
+			user: { name: 'P1' },
 			season: { id: SEASON_ID, joinable: true, registration: 'open' },
 			participation: null,
-			profileFresh: true,
 			rulesVersion: 'v1',
 			inviteRequired: false,
-			appealOpen: false
+			appealOpen: false,
+			flagged: false
 		});
 		expect(
 			view.eligibility.map((i: { key: string; status: string }) => [i.key, i.status])
 		).toEqual([
-			['accountAge', 'pass'],
-			['ratedGames', 'pass'],
 			['goodStanding', 'pass'],
 			['rulesAccepted', 'unknown']
 		]);
 		expect(JSON.stringify(view)).not.toMatch(/token|password|hash/i);
 	});
 
-	it('marks every row unknown when the mirrored profile is stale and fail when a rule is not met', async () => {
-		const stale = login('stale');
-		db()
-			.update(user)
-			.set({ lastProfileSyncAt: NOW - 30 * 3_600_000 })
-			.where(eq(user.lichessId, 'stale'))
-			.run();
-		let view = await (
-			await visit(
-				{ url: `${ORIGIN}/api/me/participation`, token: stale },
-				participation as Handler
-			)
-		).body();
-		expect(view.profileFresh).toBe(false);
-		expect(view.eligibility.slice(0, 3).map((i: { status: string }) => i.status)).toEqual([
-			'unknown',
-			'unknown',
-			'unknown'
-		]);
-
-		addUser(db(), 'newbie', {
-			createdAtLichess: NOW - 2 * DAY,
-			ratings: { blitz: 1200, ratedGames: 3 }
-		});
-		const token = createSession(db(), {
-			userId: 'newbie',
-			admin: false,
-			userAgent: null,
-			now: NOW
-		}).token;
-		view = await (
-			await visit({ url: `${ORIGIN}/api/me/participation`, token }, participation as Handler)
-		).body();
-		expect(view.eligibility.slice(0, 3).map((i: { status: string }) => i.status)).toEqual([
-			'fail',
-			'fail',
-			'pass'
-		]);
-		expect(view.eligibility[0]).toMatchObject({ need: 14, have: 2 });
-		expect(view.eligibility[1]).toMatchObject({ need: 20, have: 3 });
+	it('signs a disabled account out instead of showing its checklist', async () => {
+		const token = login(BANNED, { disabled: true });
+		const result = await visit(
+			{ url: `${ORIGIN}/api/me/participation`, token },
+			participation as Handler
+		);
+		expect(result.response.status).toBe(401);
+		expect(await result.body()).toEqual({ authenticated: false });
 	});
 
-	it('reports participation, the team and a pending re-acceptance', async () => {
-		const token = login('bob');
-		addParticipant(db(), 'bob');
-		addTeamMember(db(), 'bob');
+	it('reports participation and a pending re-acceptance', async () => {
+		const token = login(BOB);
+		addParticipant(db(), BOB);
 		addRules(db(), 'v2', { material: true, effectiveAt: NOW - DAY });
 		const view = await (
 			await visit({ url: `${ORIGIN}/api/me/participation`, token }, participation as Handler)
 		).body();
 		expect(view.participation).toMatchObject({
 			status: 'active',
-			inTeam: true,
 			needsReacceptance: true,
 			nextStep: 'participation.next.accept_rules'
 		});
 	});
 
 	it('offers an appeal during review to a removed player and shows the existing one', async () => {
-		const token = login('carol');
-		addParticipant(db(), 'carol', 'removed');
+		const token = login(CAROL);
+		addParticipant(db(), CAROL, 'removed');
 		db()
 			.update(season)
 			.set({ status: 'review', reviewEndsAt: NOW + 3 * DAY })
@@ -247,8 +207,8 @@ describe('GET /api/me/participation', () => {
 
 describe('two seasons: one in review, the next already open', () => {
 	it('keeps the appeal, its view and the withdrawal on the season under review', async () => {
-		const token = login('carol');
-		addParticipant(db(), 'carol', 'removed');
+		const token = login(CAROL);
+		addParticipant(db(), CAROL, 'removed');
 		db()
 			.update(season)
 			.set({ status: 'review', reviewEndsAt: NOW + 3 * DAY })
@@ -259,8 +219,7 @@ describe('two seasons: one in review, the next already open', () => {
 			name: 'Season 2',
 			status: 'scheduled',
 			startsAt: NOW + 5 * DAY,
-			endsAt: NOW + 90 * DAY,
-			teamId: 'team-two'
+			endsAt: NOW + 90 * DAY
 		});
 		const url = `${ORIGIN}/api/me/participation`;
 		let view = await (await visit({ url, token }, participation as Handler)).body();
@@ -292,15 +251,14 @@ describe('two seasons: one in review, the next already open', () => {
 	});
 
 	it('leaves the season the player is in, not the newest one', async () => {
-		const token = login('bob');
-		addParticipant(db(), 'bob');
+		const token = login(BOB);
+		addParticipant(db(), BOB);
 		addSeason(db(), {
 			id: 'season-2',
 			name: 'Season 2',
 			status: 'scheduled',
 			startsAt: NOW + 5 * DAY,
-			endsAt: NOW + 90 * DAY,
-			teamId: 'team-two'
+			endsAt: NOW + 90 * DAY
 		});
 		const { response } = await visit(
 			{ ...form({ confirm: 'true' }), url: `${ORIGIN}/me`, token },
@@ -319,7 +277,7 @@ describe('actions', () => {
 		visit({ ...form(fields), token }, run);
 
 	it('refuses a foreign Origin before any action runs', async () => {
-		const token = login('alice');
+		const token = login(ALICE);
 		const { response, outcome } = await visit(
 			{ ...joinForm(), token, origin: 'https://evil.example' },
 			join as Handler
@@ -330,7 +288,7 @@ describe('actions', () => {
 	});
 
 	it('needs a session: 401 and no write', async () => {
-		login('alice');
+		login(ALICE);
 		const { response, body } = await action(undefined, joinForm().form!, join as Handler);
 		expect(response.status).toBe(401);
 		expect((await body()).code).toBe('unauthenticated');
@@ -338,13 +296,13 @@ describe('actions', () => {
 	});
 
 	it('joins with the accepted rules version, records it and audits it', async () => {
-		const token = login('alice');
+		const token = login(ALICE);
 		const { response, body } = await action(token, joinForm().form!, join as Handler);
 		expect(response.status).toBe(200);
 		expect(await body()).toMatchObject({ ok: true, status: 'active' });
 		const row = db().select().from(seasonParticipant).get();
 		expect(row).toMatchObject({
-			userId: 'alice',
+			userId: ALICE,
 			status: 'active',
 			rulesVersionAccepted: 'v1'
 		});
@@ -358,7 +316,7 @@ describe('actions', () => {
 	});
 
 	it('refuses a rules version that is no longer current and an unticked box', async () => {
-		const token = login('alice');
+		const token = login(ALICE);
 		let result = await action(token, joinForm({ rulesVersion: 'v0' }).form!, join as Handler);
 		expect(result.response.status).toBe(409);
 		expect((await result.body()).code).toBe('not_current');
@@ -368,27 +326,16 @@ describe('actions', () => {
 		expect(db().select().from(seasonParticipant).all()).toHaveLength(0);
 	});
 
-	it('explains an ineligible join with the reasons and writes nothing', async () => {
-		addUser(db(), 'newbie', {
-			createdAtLichess: NOW - DAY,
-			ratings: { blitz: 1200, ratedGames: 1 }
-		});
-		const token = createSession(db(), {
-			userId: 'newbie',
-			admin: false,
-			userAgent: null,
-			now: NOW
-		}).token;
+	it('refuses a join from a disabled account (signed out) and writes nothing', async () => {
+		const token = login(BANNED, { disabled: true });
 		const { response, body } = await action(token, joinForm().form!, join as Handler);
-		expect(response.status).toBe(422);
-		const data = await body();
-		expect(data.code).toBe('not_eligible');
-		expect(data.reasons).toEqual(['account_too_young', 'too_few_rated_games']);
+		expect(response.status).toBe(401);
+		expect((await body()).code).toBe('unauthenticated');
 		expect(db().select().from(seasonParticipant).all()).toHaveLength(0);
 	});
 
 	it('rate limits join attempts per user', async () => {
-		const token = login('alice');
+		const token = login(ALICE);
 		let last = 0;
 		for (let i = 0; i < 10; i += 1) {
 			last = (await action(token, joinForm({ rulesVersion: 'v0' }).form!, join as Handler))
@@ -398,8 +345,8 @@ describe('actions', () => {
 	});
 
 	it('re-accepts a newer rules version', async () => {
-		const token = login('bob');
-		addParticipant(db(), 'bob');
+		const token = login(BOB);
+		addParticipant(db(), BOB);
 		addRules(db(), 'v2', { material: true, effectiveAt: NOW - DAY });
 		const { response } = await action(
 			token,
@@ -411,37 +358,23 @@ describe('actions', () => {
 	});
 
 	it('leaves the season only with the confirmation', async () => {
-		const token = login('bob');
-		addParticipant(db(), 'bob');
+		const token = login(BOB);
+		addParticipant(db(), BOB);
 		let result = await action(token, { confirm: 'false' }, leave as Handler);
 		expect(result.response.status).toBe(400);
 		result = await action(token, { confirm: 'true' }, leave as Handler);
 		expect(result.response.status).toBe(200);
-		// no sync engine in this process: the queued kick finishes it, said as a note, not an error
-		expect(await result.body()).toMatchObject({ ok: true, followUp: 'queued' });
+		expect(await result.body()).toEqual({ ok: true });
 		expect(db().select().from(seasonParticipant).get()).toMatchObject({
 			status: 'removed',
 			reason: 'left'
 		});
 	});
 
-	it('asks for a profile re-check without writing anything else', async () => {
-		const token = login('alice');
-		const { response } = await visit({ ...form({}), token }, recheck as Handler);
-		expect(response.status).toBe(200);
-		expect(
-			db()
-				.select()
-				.from(syncState)
-				.all()
-				.some((r) => r.key.includes('alice'))
-		).toBe(true);
-	});
-
 	it("withdraws only the player's own open appeal", async () => {
-		const token = login('carol');
-		login('dave');
-		addParticipant(db(), 'carol', 'dq');
+		const token = login(CAROL);
+		login(DAVE);
+		addParticipant(db(), CAROL, 'dq');
 		db()
 			.update(season)
 			.set({ status: 'review', reviewEndsAt: NOW + DAY })
@@ -451,7 +384,7 @@ describe('actions', () => {
 		expect(sent.response.status).toBe(200);
 		const id = db().select().from(appeal).get()!.id;
 		const otherToken = createSession(db(), {
-			userId: 'dave',
+			userId: DAVE,
 			admin: false,
 			userAgent: null,
 			now: NOW
@@ -465,8 +398,8 @@ describe('actions', () => {
 	});
 
 	it('answers an appeal outside the review window with a typed error', async () => {
-		const token = login('carol');
-		addParticipant(db(), 'carol', 'dq');
+		const token = login(CAROL);
+		addParticipant(db(), CAROL, 'dq');
 		const { response, body } = await action(
 			token,
 			{ text: 'too early' },
@@ -503,7 +436,7 @@ describe('invitation codes', () => {
 		if (!invite.ok) throw new Error('invite');
 		const wrong = 'WrongCode_1234567890';
 		const lines = capture();
-		const token = login('alice');
+		const token = login(ALICE);
 
 		await visit(
 			{ url: `${ORIGIN}/join/${invite.code}` },

@@ -19,21 +19,25 @@ export const SYSTEM_ACTOR = 'system:standings';
 /** `sync_state` key of the last podium seen in review, to audit the diff. */
 export const podiumKey = (seasonId: string) => `season_podium:${seasonId}`;
 
-/** Season games between two of `userIds` inside counted tournaments, for the head-to-head tie-break. */
+/**
+ * Season games between two of `userIds` inside counted tournaments, for the head-to-head tie-break.
+ * `tournament_game` keeps the player ids as text (the decimal user id).
+ */
 function loadH2HGames(
 	conn: Conn,
 	tournamentIds: readonly string[],
-	userIds: readonly string[]
+	userIds: readonly number[]
 ): H2HGame[] {
 	if (tournamentIds.length === 0 || userIds.length < 2) return [];
+	const ids = userIds.map(String);
 	return conn
 		.select()
 		.from(tournamentGame)
 		.where(
 			and(
 				inArray(tournamentGame.tournamentId, [...tournamentIds]),
-				inArray(tournamentGame.whiteId, [...userIds]),
-				inArray(tournamentGame.blackId, [...userIds])
+				inArray(tournamentGame.whiteId, ids),
+				inArray(tournamentGame.blackId, ids)
 			)
 		)
 		.all()
@@ -42,8 +46,8 @@ function loadH2HGames(
 				? [
 						{
 							tournamentId: g.tournamentId,
-							whiteId: g.whiteId,
-							blackId: g.blackId,
+							whiteId: Number(g.whiteId),
+							blackId: Number(g.blackId),
 							result: g.result
 						}
 					]

@@ -1,9 +1,6 @@
 <script module lang="ts">
 	export type TableRow = {
-		userId: string;
-		username: string;
-		title: string | null;
-		band: string | null;
+		name: string;
 		rank: number;
 		points: number;
 		countedCount: number;
@@ -22,7 +19,6 @@
 	import RankDelta from './RankDelta.svelte';
 	import RankMedal from './RankMedal.svelte';
 	import Sparkline from './Sparkline.svelte';
-	import TitleChip from './TitleChip.svelte';
 	import { goto } from '$app/navigation';
 
 	let { rows, caption }: { rows: TableRow[]; caption: string } = $props();
@@ -79,14 +75,12 @@
 {/snippet}
 {#snippet playerCell(row: TableRow)}
 	<a
-		href={localized(`/players/${row.userId}`)}
+		href={localized(`/players/${encodeURIComponent(row.name)}`)}
 		class="flex min-h-11 items-center gap-2.5 rounded-lg"
 		data-testid="table-player"
 	>
-		<PlayerAvatar userId={row.userId} username={row.username} size={36} />
-		<span class="text-text font-semibold">{row.username}</span>
-		<TitleChip title={row.title} />
-		{#if row.band}<span class="text-text-muted text-xs">{row.band}</span>{/if}
+		<PlayerAvatar name={row.name} size={36} />
+		<span class="text-text font-semibold">{row.name}</span>
 		{#if row.me}<span class="text-primary text-xs font-bold">{t('site.you')}</span>{/if}
 	</a>
 {/snippet}
@@ -105,12 +99,12 @@
 	<SuiDataTable
 		data={rows}
 		{columns}
-		rowId={(row) => row.userId}
+		rowId={(row) => row.name}
 		pagination="none"
 		virtual={false}
 		maxHeight={6000}
 		size="md"
 		emptyText={t('site.standings.empty')}
-		onRowClick={(row) => goto(localized(`/players/${row.userId}`))}
+		onRowClick={(row) => goto(localized(`/players/${encodeURIComponent(row.name)}`))}
 	/>
 </div>

@@ -55,18 +55,14 @@
 				<a
 					href={localized('/me')}
 					class="inline-flex size-11 items-center justify-center rounded-full"
-					aria-label={t('site.account', { name: me.user.username })}
+					aria-label={t('site.account', { name: me.user.displayName })}
 				>
 					<span aria-hidden="true">
-						<PlayerAvatar
-							userId={me.user.lichessId}
-							username={me.user.username}
-							size={36}
-						/>
+						<PlayerAvatar name={me.user.displayName} size={36} />
 					</span>
 				</a>
 			{:else}
-				<SuiButton href={localized('/me')} size="sm" class="min-h-11"
+				<SuiButton href={localized('/signin')} size="sm" class="min-h-11"
 					>{t('topbar.signIn')}</SuiButton
 				>
 			{/if}

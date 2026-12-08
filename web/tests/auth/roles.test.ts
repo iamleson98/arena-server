@@ -10,13 +10,13 @@ import {
 import { adminIds } from '../../src/lib/server/auth/config.ts';
 
 const NOW = 1_800_000_000_000;
-const ADMINS = adminIds({ ADMIN_LICHESS_IDS: ' Boss ,admin1,,' });
+const ADMINS = adminIds({ ADMIN_USER_IDS: ' 1 ,900,,' });
 
-const player = buildAuthUser({ lichessId: 'magnus', username: 'Magnus', title: null }, ADMINS);
-const admin = buildAuthUser({ lichessId: 'boss', username: 'Boss', title: null }, ADMINS);
+const player = buildAuthUser({ id: 7, displayName: 'Magnus' }, true, ADMINS);
+const admin = buildAuthUser({ id: 1, displayName: 'Boss' }, true, ADMINS);
 const sessionOf = (adminVerifiedUntil: number | null): AuthSession => ({
 	id: 'hash',
-	userId: 'x',
+	userId: 7,
 	createdAt: NOW,
 	expiresAt: NOW + 1,
 	adminVerifiedUntil
@@ -35,9 +35,11 @@ function refusal(run: () => unknown): { status: number; code?: string } {
 
 describe('roles and permissions', () => {
 	it('gives everyone the player role and only allow-listed ids admin', () => {
-		expect(adminIds({ ADMIN_LICHESS_IDS: ' Boss ,admin1,,' })).toEqual(
-			new Set(['boss', 'admin1'])
-		);
+		expect(adminIds({ ADMIN_USER_IDS: ' 1 ,900,,' })).toEqual(new Set([1, 900]));
+		expect(() => adminIds({ ADMIN_USER_IDS: '1,boss' })).toThrow(/ADMIN_USER_IDS/);
+		expect(() => adminIds({ ADMIN_USER_IDS: '0' })).toThrow(/ADMIN_USER_IDS/);
+		expect(() => adminIds({ ADMIN_USER_IDS: '9007199254740992' })).toThrow(/ADMIN_USER_IDS/);
+		expect(player).toMatchObject({ id: 7, displayName: 'Magnus', emailVerified: true });
 		expect(player.roles).toEqual(['player']);
 		expect(admin.roles).toEqual(['player', 'admin']);
 		expect(hasPermission(player, 'season:join')).toBe(true);
@@ -48,8 +50,9 @@ describe('roles and permissions', () => {
 
 	it('has no admins when the allow-list is empty', () => {
 		const nobody = buildAuthUser(
-			{ lichessId: 'boss', username: 'Boss', title: null },
-			adminIds({ ADMIN_LICHESS_IDS: '' })
+			{ id: 1, displayName: 'Boss' },
+			true,
+			adminIds({ ADMIN_USER_IDS: '' })
 		);
 		expect(hasPermission(nobody, 'admin:access')).toBe(false);
 	});

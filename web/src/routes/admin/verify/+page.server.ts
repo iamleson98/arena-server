@@ -16,7 +16,7 @@ export const load: PageServerLoad = (event) => {
 	const user = requireAdmin(event, { stepUp: false });
 	const lang = adminPageLang(event.url);
 	const returnTo = stepUpLanding(event.url.searchParams.get('returnTo'));
-	if (!getTotp(db(), user.lichessId)) {
+	if (!getTotp(db(), user.id)) {
 		redirect(
 			303,
 			`${ENROL_PATH}?${new URLSearchParams({ returnTo, ...(lang === 'vi' ? {} : { lang }) })}`

@@ -1,6 +1,6 @@
 import { error } from '@sveltejs/kit';
 
-/** `player` is everyone's default; `admin` comes only from the `ADMIN_LICHESS_IDS` allow-list. */
+/** `player` is everyone's default; `admin` comes only from the `ADMIN_USER_IDS` allow-list. */
 export const ROLES = ['player', 'admin'] as const;
 export type Role = (typeof ROLES)[number];
 
@@ -14,9 +14,11 @@ const ROLE_PERMISSIONS: Record<Role, readonly Permission[]> = {
 };
 
 export type AuthUser = {
-	lichessId: string;
-	username: string;
-	title: string | null;
+	/** The integer user id (the arena ticket `sub`); server-side only, never shown. */
+	id: number;
+	displayName: string;
+	/** An identity carries a proven email address: required before rated play. */
+	emailVerified: boolean;
 	roles: Role[];
 	permissions: Permission[];
 };
@@ -24,25 +26,23 @@ export type AuthUser = {
 export type AuthSession = {
 	/** The stored identifier (SHA-256 of the cookie token): server-side use only, never logged. */
 	id: string;
-	userId: string;
+	userId: number;
 	createdAt: number;
 	expiresAt: number;
 	/** Until when the last admin step-up (second factor) counts; `null` until one happened. */
 	adminVerifiedUntil: number | null;
 };
 
-type UserRow = { lichessId: string; username: string; title: string | null };
+type UserRow = { id: number; displayName: string };
 
-export function buildAuthUser(row: UserRow, admins: ReadonlySet<string>): AuthUser {
-	const roles: Role[] = admins.has(row.lichessId) ? ['player', 'admin'] : ['player'];
+export function buildAuthUser(
+	row: UserRow,
+	emailVerified: boolean,
+	admins: ReadonlySet<number>
+): AuthUser {
+	const roles: Role[] = admins.has(row.id) ? ['player', 'admin'] : ['player'];
 	const permissions = [...new Set(roles.flatMap((role) => ROLE_PERMISSIONS[role]))];
-	return {
-		lichessId: row.lichessId,
-		username: row.username,
-		title: row.title,
-		roles,
-		permissions
-	};
+	return { id: row.id, displayName: row.displayName, emailVerified, roles, permissions };
 }
 
 export const hasPermission = (user: AuthUser, permission: Permission): boolean =>

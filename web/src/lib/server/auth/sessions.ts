@@ -1,6 +1,6 @@
-import { eq, sql } from 'drizzle-orm';
+import { and, eq, isNotNull, sql } from 'drizzle-orm';
 import type { Db } from '../db/connection.ts';
-import { session, user } from '../db/schema.ts';
+import { identity, session, user } from '../db/schema.ts';
 import { randomToken, sha256Hex } from './crypto.ts';
 import { buildAuthUser, type AuthSession, type AuthUser } from './roles.ts';
 
@@ -31,7 +31,7 @@ const expiryFor = (admin: boolean, createdAt: number, now: number): number => {
 };
 
 export type NewSession = {
-	userId: string;
+	userId: number;
 	admin: boolean;
 	userAgent: string | null;
 	now: number;
@@ -139,13 +139,29 @@ export const revokeSession = (conn: Conn, id: string): void => {
 };
 
 /** "Sign out everywhere": every session of the user, this one included. */
-export const revokeAllSessions = (conn: Conn, userId: string): number =>
+export const revokeAllSessions = (conn: Conn, userId: number): number =>
 	conn.delete(session).where(eq(session.userId, userId)).run().changes;
+
+/** Every session of the user except `keepId` (a password change keeps the browser that made it). */
+export const revokeOtherSessions = (conn: Conn, userId: number, keepId: string): number =>
+	conn
+		.delete(session)
+		.where(and(eq(session.userId, userId), sql`${session.id} <> ${keepId}`))
+		.run().changes;
+
+/** True when one of the user's identities carries a proven email address. */
+export const hasVerifiedEmail = (conn: Conn, userId: number): boolean =>
+	conn
+		.select({ userId: identity.userId })
+		.from(identity)
+		.where(and(eq(identity.userId, userId), isNotNull(identity.emailVerifiedAt)))
+		.limit(1)
+		.get() !== undefined;
 
 /**
  * Finds the session for a cookie token. Expired, over-age, idle or unknown sessions are
- * `invalid` (and the stored row is removed). A disabled or flagged user is signed out and all
- * their sessions are revoked. A live player session slides (30 idle days, capped at 90 in all)
+ * `invalid` (and the stored row is removed). A disabled user is signed out and all their
+ * sessions are revoked. A live player session slides (30 idle days, capped at 90 in all)
  * only on `activity.slide`, at most once a minute; polling never extends it. An admin session
  * is idle after 1 h without an `/admin/**` request (`activity.adminPath`) and ends 8 h after
  * sign-in whatever happens.
@@ -153,25 +169,29 @@ export const revokeAllSessions = (conn: Conn, userId: string): number =>
 export function resolveSession(
 	conn: Conn,
 	token: string,
-	admins: ReadonlySet<string>,
+	admins: ReadonlySet<number>,
 	now: number,
 	activity: Activity
 ): ResolvedSession {
 	if (!TOKEN_SHAPE.test(token)) return { status: 'invalid' };
 	const id = sha256Hex(token);
 	const row = conn
-		.select({ session, user })
+		.select({
+			session,
+			user: { id: user.id, displayName: user.displayName, disabled: user.disabled },
+			verified: sql<number>`exists (select 1 from ${identity} where ${identity.userId} = ${user.id} and ${identity.emailVerifiedAt} is not null)`
+		})
 		.from(session)
-		.innerJoin(user, eq(user.lichessId, session.userId))
+		.innerJoin(user, eq(user.id, session.userId))
 		.where(eq(session.id, id))
 		.get();
 	if (!row) return { status: 'invalid' };
 
-	if (row.user.disabled || row.user.tosViolation) {
-		revokeAllSessions(conn, row.user.lichessId);
+	if (row.user.disabled) {
+		revokeAllSessions(conn, row.user.id);
 		return { status: 'invalid' };
 	}
-	const authUser = buildAuthUser(row.user, admins);
+	const authUser = buildAuthUser(row.user, row.verified === 1, admins);
 	const admin = authUser.roles.includes('admin');
 	const { idleMs, absoluteMs } = sessionLimits(admin);
 	const { createdAt, expiresAt, lastSeenAt, adminActiveAt } = row.session;
@@ -197,7 +217,7 @@ export function resolveSession(
 		status: 'valid',
 		session: {
 			id,
-			userId: row.user.lichessId,
+			userId: row.user.id,
 			createdAt,
 			expiresAt: set.expiresAt ?? expiresAt,
 			adminVerifiedUntil: row.session.adminVerifiedUntil

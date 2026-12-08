@@ -12,12 +12,12 @@
 					...view.places.map((p) => ({
 						key: `p${p.place}`,
 						place: p.place,
-						text: p.username
+						text: p.name
 					})),
 					...view.ties.map((tie) => ({
 						key: `t${tie.place}`,
 						place: tie.place,
-						text: `${tie.usernames.join(' = ')} (${t('adminseason.podium.tied')})`
+						text: `${tie.names.join(' = ')} (${t('adminseason.podium.tied')})`
 					}))
 				].sort((a, b) => a.place - b.place)
 			: [];

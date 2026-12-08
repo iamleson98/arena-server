@@ -77,15 +77,15 @@ afterEach(() => {
 });
 
 const user = (permissions: AuthUser['permissions'] = ['admin:access']): AuthUser => ({
-	lichessId: 'boss',
-	username: 'boss',
-	title: null,
+	id: 1,
+	displayName: 'admin1',
+	emailVerified: true,
 	roles: ['player', 'admin'],
 	permissions
 });
 const sessionWith = (adminVerifiedUntil: number | null): AuthSession => ({
 	id: 'x',
-	userId: 'boss',
+	userId: 1,
 	createdAt: T0,
 	expiresAt: T0 + 8 * HOUR,
 	adminVerifiedUntil
@@ -211,7 +211,7 @@ describe('requireAdmin with a step-up', () => {
 	});
 
 	it('accepts a step-up until adminVerifiedUntil and not a millisecond longer', () => {
-		expect(requireAdmin(guarded(T0 + 1), { stepUp: true }, T0).lichessId).toBe('boss');
+		expect(requireAdmin(guarded(T0 + 1), { stepUp: true }, T0).id).toBe(1);
 		for (const verifiedUntil of [null, T0, T0 - 1]) {
 			expect(() => requireAdmin(guarded(verifiedUntil), { stepUp: true }, T0)).toThrow(
 				expect.objectContaining({
@@ -220,7 +220,7 @@ describe('requireAdmin with a step-up', () => {
 				})
 			);
 		}
-		expect(requireAdmin(guarded(null), { stepUp: false }, T0).lichessId).toBe('boss');
+		expect(requireAdmin(guarded(null), { stepUp: false }, T0).id).toBe(1);
 	});
 });
 
@@ -258,7 +258,7 @@ describe('stepUpRedirect, stepUpFailure and the landing path', () => {
 			'//evil.example',
 			'https://evil.example/x',
 			'/\\evil.example',
-			'/auth/login',
+			'/auth/google',
 			'/api/me',
 			'/admin/verify',
 			'/admin/verify?returnTo=/x',
@@ -316,7 +316,7 @@ const post = (path: string, token: string, form: Record<string, string>): EventI
 
 function setup() {
 	enrolAdmin(db());
-	return adminSession(db(), 'boss', T0);
+	return adminSession(db(), 1, T0);
 }
 
 describe('POST /admin/verify through the hook', () => {
@@ -384,7 +384,7 @@ describe('POST /admin/verify through the hook', () => {
 		'//evil.example/x',
 		'https://evil.example/x',
 		'/\\evil.example',
-		'/auth/login',
+		'/auth/google',
 		'/admin/verify',
 		'javascript:alert(1)',
 		''
@@ -454,7 +454,7 @@ describe('POST /admin/verify through the hook', () => {
 		expect(dead.response.status).toBe(401);
 
 		// a new sign-in is still locked out: the right code does not help
-		const second = adminSession(db(), 'boss', Date.now());
+		const second = adminSession(db(), 1, Date.now());
 		const locked = await verify(second.token, { code: codeAt(Date.now()), returnTo: '/admin' });
 		expect(locked.result).toMatchObject({ value: { status: 429, data: { code: 'locked' } } });
 		expect(db().select().from(session).get()?.adminVerifiedUntil).toBeNull();
@@ -529,10 +529,10 @@ describe('POST /admin/verify through the hook', () => {
 		);
 		expect(anonymous.reached).toBe(false);
 		expect(anonymous.response.status).toBe(401);
-		seedUser(db(), 'magnus');
+		seedUser(db(), 7);
 		const { createSession } = await import('../../src/lib/server/auth/sessions.ts');
 		const { token } = createSession(db(), {
-			userId: 'magnus',
+			userId: 7,
 			admin: false,
 			userAgent: null,
 			now: T0
@@ -603,8 +603,8 @@ describe('/admin/enrol through the hook', () => {
 		);
 
 	it('needs the CLI code: a stolen session alone cannot enrol', async () => {
-		seedUser(db(), 'boss');
-		const { token } = adminSession(db(), 'boss', T0);
+		seedUser(db(), 1);
+		const { token } = adminSession(db(), 1, T0);
 		for (const code of ['', 'A'.repeat(32), 'ABCD-EFGH', 'not a code']) {
 			const refused = await enrolRequest(token, 'begin', { code });
 			expect(refused.result).toMatchObject({
@@ -613,8 +613,8 @@ describe('/admin/enrol through the hook', () => {
 		}
 		expect(db().select().from(adminTotp).all()).toEqual([]);
 		// a session of someone else does not use the code either
-		seedUser(db(), 'admin1');
-		const { code } = issueEnrolCode(db(), { lichessId: 'admin1', actor: 'cli:ops', now: T0 });
+		seedUser(db(), 900);
+		const { code } = issueEnrolCode(db(), { userId: 900, actor: 'cli:ops', now: T0 });
 		const wrongUser = await enrolRequest(token, 'begin', { code });
 		expect(wrongUser.result).toMatchObject({
 			value: { status: 400, data: { code: 'invalid_code' } }
@@ -622,9 +622,9 @@ describe('/admin/enrol through the hook', () => {
 	});
 
 	it('enrols end to end: code, secret shown once, first code, TOTP stored, session stepped up', async () => {
-		seedUser(db(), 'boss');
-		const { token } = adminSession(db(), 'boss', T0);
-		const { code } = issueEnrolCode(db(), { lichessId: 'boss', actor: 'cli:ops', now: T0 });
+		seedUser(db(), 1);
+		const { token } = adminSession(db(), 1, T0);
+		const { code } = issueEnrolCode(db(), { userId: 1, actor: 'cli:ops', now: T0 });
 
 		const begun = await enrolRequest(token, 'begin', { code: code.toLowerCase() });
 		const { started } = (
@@ -632,7 +632,7 @@ describe('/admin/enrol through the hook', () => {
 				value: { started: { secretBase32: string; otpauthUri: string; pending: string } };
 			}
 		).value;
-		expect(started.otpauthUri).toContain('otpauth://totp/Chess%20Arena:boss');
+		expect(started.otpauthUri).toContain('otpauth://totp/Chess%20Arena:user-1');
 		expect(db().select().from(adminTotp).all()).toEqual([]);
 		const secret = base32Decode(started.secretBase32)!;
 
@@ -670,7 +670,7 @@ describe('/admin/enrol through the hook', () => {
 			location: '/admin/seasons/1'
 		});
 		expect(done.set[0]!.value).not.toBe(token);
-		expect(db().select().from(adminTotp).get()).toMatchObject({ userId: 'boss' });
+		expect(db().select().from(adminTotp).get()).toMatchObject({ userId: 1 });
 		expect(db().select().from(session).get()?.adminVerifiedUntil).toBe(T0 + 6 * MINUTE);
 
 		// the page now says "already enrolled", and a new CLI code cannot overwrite the TOTP
@@ -684,7 +684,7 @@ describe('/admin/enrol through the hook', () => {
 		);
 		expect(page.result).toMatchObject({ value: { enrolled: true } });
 		const again = issueEnrolCode(db(), {
-			lichessId: 'boss',
+			userId: 1,
 			actor: 'cli:ops',
 			now: T0 + MINUTE
 		});
@@ -707,9 +707,9 @@ describe('/admin/enrol through the hook', () => {
 
 describe('logs and audit never carry secrets', () => {
 	it('keeps codes, secrets, tokens and cookies out of every log line and audit row', async () => {
-		seedUser(db(), 'boss');
-		const { token } = adminSession(db(), 'boss', T0);
-		const { code } = issueEnrolCode(db(), { lichessId: 'boss', actor: 'cli:ops', now: T0 });
+		seedUser(db(), 1);
+		const { token } = adminSession(db(), 1, T0);
+		const { code } = issueEnrolCode(db(), { userId: 1, actor: 'cli:ops', now: T0 });
 		const begun = await request(post('/admin/enrol?/begin', token, { code }), (event) =>
 			enrolActions.begin(event as never)
 		);
@@ -874,10 +874,10 @@ describe("hook refusals speak SvelteKit's action protocol to an enhanced form", 
 			error: { code: 'unauthenticated' }
 		});
 
-		seedUser(db(), 'magnus');
+		seedUser(db(), 7);
 		const { createSession } = await import('../../src/lib/server/auth/sessions.ts');
 		const player = createSession(db(), {
-			userId: 'magnus',
+			userId: 7,
 			admin: false,
 			userAgent: null,
 			now: T0
@@ -1044,7 +1044,7 @@ describe('requireFreshCode: an authenticator code for an irreversible action', (
 	});
 
 	it('still needs the step-up itself and an admin: it never stands in for requireAdmin', async () => {
-		seedUser(db(), 'boss');
+		seedUser(db(), 1);
 		const made = makeEvent({
 			url: `${ORIGIN}/admin/seasons/9/finalise`,
 			method: 'POST',
@@ -1085,7 +1085,7 @@ describe('what handleError logs for database errors', () => {
 		} as unknown as Parameters<typeof handleError>[0]);
 
 	it('cuts the bound parameters of a failed query (drizzle: "\\nparams:") out of the log', () => {
-		const { id } = (seedUser(db(), 'boss'), adminSession(db(), 'boss', T0));
+		const { id } = (seedUser(db(), 1), adminSession(db(), 1, T0));
 		// the shape drizzle's DrizzleQueryError has: the SQL, then the bound values on their own line
 		const failed = Object.assign(
 			new Error(

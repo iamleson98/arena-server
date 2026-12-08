@@ -6,8 +6,11 @@ import { eq } from 'drizzle-orm';
 import sharp from 'sharp';
 import { DEFAULT_DATABASE_PATH, openDatabase, type Db } from '../src/lib/server/db/connection.ts';
 import { migrateDb } from '../src/lib/server/db/migrate.ts';
+import { userActor } from '../src/lib/server/db/ids.ts';
 import {
 	announcement,
+	identity,
+	passwordCredential,
 	rulesVersion,
 	season,
 	seasonParticipant,
@@ -22,10 +25,10 @@ import {
 	adminTotp
 } from '../src/lib/server/db/schema.ts';
 import { randomToken, sha256Hex } from '../src/lib/server/auth/crypto.ts';
+import { hashPassword } from '../src/lib/server/auth/password.ts';
 import { sealTotpSecret } from '../src/lib/server/auth/stepup/secret-box.ts';
 import { adminSecretKey } from '../src/lib/server/auth/stepup/config.ts';
 import { base32Encode } from '../src/lib/server/auth/stepup/base32.ts';
-import { DEFAULT_BANDS } from '../src/lib/server/season/bands.ts';
 import { recomputeSeason, refreshLive } from '../src/lib/server/standings/recompute.ts';
 import { addFinalSnapshot, addResults, shuffled } from '../tests/standings/world.ts';
 
@@ -85,16 +88,21 @@ const GIVEN = [
 	'ha'
 ];
 const FAMILY = ['nguyen', 'tran', 'le', 'pham', 'hoang', 'vu', 'dang', 'bui', 'do', 'ngo'];
-const TITLES: Record<number, string> = { 0: 'FM', 2: 'CM', 5: 'CM', 9: 'NM', 13: 'NM', 21: 'WFM' };
 const PLAYER_INDEX = 11;
-const PLAYER_ID = 'demo_player';
-const VISITOR_ID = 'demo_visitor';
-const ADMIN_ID = 'demo_admin';
+const PLAYER_NAME = 'demo_player';
+const VISITOR_NAME = 'demo_visitor';
+const ADMIN_NAME = 'demo_admin';
+/** The demo player's password (tests/e2e/account signs in with it). */
+const PLAYER_PASSWORD = 'demo-password-2026';
+// The admin is inserted first (id 1, `ADMIN_USER_IDS=1` in the Playwright configs), the players
+// next (ids 2..41), the visitor last.
+const ADMIN_ID = 1;
+const FIRST_PLAYER_ID = 2;
 
 interface Player {
-	id: string;
-	username: string;
-	title: string | null;
+	id: number;
+	name: string;
+	/** Playing strength, only to order the demo results. */
 	rating: number;
 }
 const players: Player[] = Array.from({ length: 40 }, (_, i) => {
@@ -102,17 +110,14 @@ const players: Player[] = Array.from({ length: 40 }, (_, i) => {
 	const given = GIVEN[(i * 3 + Math.floor(i / 5)) % GIVEN.length]!;
 	const year = 2003 + ((i * 5) % 12);
 	const base = i % 3 === 0 ? `${family}${given}${year}` : `${given}_${family}${(i * 13) % 97}`;
-	const username = i === PLAYER_INDEX ? PLAYER_ID : base;
 	return {
-		id: username.toLowerCase(),
-		username,
-		title: TITLES[i] ?? null,
+		id: FIRST_PLAYER_ID + i,
+		name: i === PLAYER_INDEX ? PLAYER_NAME : base,
 		rating: Math.round(2150 - i * 27 - between(0, 40))
 	};
 });
-
-const bandOf = (rating: number): string =>
-	DEFAULT_BANDS.find((b) => rating >= b.min && (b.max === null || rating <= b.max))!.key;
+const PLAYER_ID = FIRST_PLAYER_ID + PLAYER_INDEX;
+const VISITOR_ID = FIRST_PLAYER_ID + players.length;
 
 // ---- rules, seasons ----
 db.insert(rulesVersion)
@@ -128,7 +133,7 @@ db.insert(rulesVersion)
 
 const PREV = 'season-1';
 const CURR = 'season-2';
-const seasonBase = { perfs: ['blitz'], config: {}, teamId: 'hocvui-chess', rulesVersion: '1.0' };
+const seasonBase = { perfs: ['blitz'], config: {}, rulesVersion: '1.0' };
 db.insert(season)
 	.values({
 		...seasonBase,
@@ -155,33 +160,39 @@ db.insert(season)
 	.run();
 
 // ---- users and participants ----
-const insertUser = (id: string, username: string, title: string | null, rating: number | null) =>
-	db
-		.insert(user)
+// Every account signs in with a password identity at `<name>@demo.test`, already verified.
+const insertUser = (id: number, name: string) => {
+	const createdAt = NOW - between(70, 400) * DAY;
+	const email = `${name.toLowerCase()}@demo.test`;
+	db.insert(user)
 		.values({
-			lichessId: id,
-			username,
-			title,
-			createdAtLichess: NOW - between(200, 2500) * DAY,
-			lastProfileSyncAt: NOW - 20 * MINUTE,
-			ratings:
-				rating === null
-					? null
-					: {
-							blitz: rating,
-							bullet: rating - between(30, 120),
-							rapid: rating - between(-40, 90),
-							'peak90.blitz': rating + between(0, 30),
-							ratedGames: between(120, 4000)
-						},
-			ratingsSyncedAt: NOW - 20 * MINUTE,
-			createdAt: NOW - 70 * DAY
+			id,
+			displayName: name,
+			nameKey: name.toLowerCase(),
+			birthDate: `${between(1975, 2008)}-0${between(1, 9)}-1${between(0, 9)}`,
+			rulesVersion: '1.0',
+			rulesAcceptedAt: createdAt,
+			createdAt
 		})
 		.run();
+	db.insert(identity)
+		.values({
+			provider: 'password',
+			subject: email,
+			userId: id,
+			email,
+			emailVerifiedAt: createdAt,
+			createdAt
+		})
+		.run();
+};
 
-for (const p of players) insertUser(p.id, p.username, p.title, p.rating);
-insertUser(VISITOR_ID, 'demo_visitor', null, 1500);
-insertUser(ADMIN_ID, 'demo_admin', null, null);
+insertUser(ADMIN_ID, ADMIN_NAME);
+for (const p of players) insertUser(p.id, p.name);
+insertUser(VISITOR_ID, VISITOR_NAME);
+db.insert(passwordCredential)
+	.values({ userId: PLAYER_ID, hash: await hashPassword(PLAYER_PASSWORD), updatedAt: NOW })
+	.run();
 
 const join = (seasonId: string, p: Player, joinedAt: number) =>
 	db
@@ -192,10 +203,7 @@ const join = (seasonId: string, p: Player, joinedAt: number) =>
 			joinedAt,
 			rulesVersionAccepted: '1.0',
 			rulesAcceptedAt: joinedAt,
-			status: 'active',
-			band: bandOf(p.rating),
-			ratingAtJoin: p.rating,
-			ratingPeak90: p.rating + 20
+			status: 'active'
 		})
 		.run();
 players.forEach((p, i) => join(CURR, p, NOW - (59 - (i % 20)) * DAY));
@@ -203,12 +211,12 @@ players.slice(0, 14).forEach((p) => join(PREV, p, NOW - 235 * DAY));
 
 // ---- tournaments of the live season ----
 const strength = new Map(players.map((p) => [p.id, p.rating]));
-const order = (ids: readonly string[]): string[] =>
+const order = (ids: readonly number[]): number[] =>
 	[...ids]
 		.map((id) => ({ id, s: (strength.get(id) ?? 1500) + between(-260, 260) }))
 		.sort((a, b) => b.s - a.s)
 		.map((x) => x.id);
-const field = (share: number): string[] =>
+const field = (share: number): number[] =>
 	shuffled(
 		players.map((p) => p.id),
 		between(1, 9999)
@@ -246,7 +254,7 @@ const addTournament = (
 				status === 'finished'
 					? startsAt + (format.minutes ?? 100) * MINUTE + 3 * MINUTE
 					: null,
-			conditions: { teamMember: { teamId: 'hocvui-chess' }, minAccountAgeInDays: 14 },
+			conditions: { minAccountAgeInDays: 14 },
 			createdByPortal: true,
 			perf: format.perf,
 			fieldSize: null
@@ -271,7 +279,7 @@ addResults(db, running, order(field(0.6)), { final: false, fetchedAt: NOW - 30_0
 );
 
 // ---- sync health: static demo jobs that never turn stale on their own ----
-for (const name of ['tournaments_discover', 'tournament_live', 'tournament_finalize']) {
+for (const name of ['standings_recompute', 'live_projection']) {
 	db.insert(syncJob)
 		.values({ name, cadenceMs: DAY, nextRunAt: NOW + DAY, enabled: true })
 		.run();
@@ -318,7 +326,7 @@ db.insert(announcement)
 		textEn: 'Special weekend Blitz Arena: double bonus for the top 3!',
 		startsAt: NOW - DAY,
 		endsAt: NOW + 5 * DAY,
-		authorId: ADMIN_ID,
+		authorId: userActor(ADMIN_ID),
 		createdAt: NOW - DAY
 	})
 	.run();
@@ -429,7 +437,7 @@ db.insert(adminTotp)
 	})
 	.run();
 // Same shape as auth/sessions.ts createSession: the cookie holds the token, the row its SHA-256.
-const open = (userId: string, admin: boolean) => {
+const open = (userId: number, admin: boolean) => {
 	const token = randomToken(32);
 	const expiresAt = NOW + (admin ? 8 * HOUR : 90 * DAY);
 	db.insert(session)
@@ -469,7 +477,7 @@ writeFileSync(
 	JSON.stringify(
 		{
 			cookies,
-			users: { player: PLAYER_ID, visitor: VISITOR_ID, admin: ADMIN_ID },
+			users: { player: PLAYER_NAME, visitor: VISITOR_NAME, admin: ADMIN_NAME },
 			adminTotpBase32: base32Encode(totpSecret)
 		},
 		null,

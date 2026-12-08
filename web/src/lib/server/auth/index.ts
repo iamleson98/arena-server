@@ -3,29 +3,56 @@ export { accessEmailPolicy, accessGate, resetAccessGate } from './access/gate.ts
 export { adminGate } from './admin-gate.ts';
 export { attachSession } from './attach.ts';
 export {
+	accountView,
+	changePasswordSafely,
+	completeGoogleSignup,
+	completePasswordReset,
+	completeSignup,
+	confirmEmailChange,
+	googleSignIn,
+	googleSignupPending,
+	linkGoogle,
+	normaliseEmail,
+	requestEmailChange,
+	requestPasswordReset,
+	requestSignup,
+	signIn,
+	signOutEverywhere,
+	type AccountView,
+	type MailContext,
+	type ProfileProblem
+} from './accounts.ts';
+export {
 	AuthConfigError,
 	adminIds,
 	allowedOrigin,
 	deployment,
-	oauthSettings,
+	googleClient,
+	googleEnabled,
+	maxPendingStates,
+	parseUserId,
 	type Deployment,
-	type OAuthSettings
+	type OidcClient
 } from './config.ts';
 export { cookieOptions, readCookie } from './cookies.ts';
 export { checkRequestOrigin, verifySameOrigin } from './csrf.ts';
 export { clientKey, truncateUserAgent } from './ip.ts';
+export { nameError, nameKey, normaliseName, NAME_MAX_CHARS, type NameError } from './names.ts';
 export {
 	AUTH_FAILURES,
 	OAUTH_STATE_TTL_MS,
-	beginLogin,
-	completeLogin,
-	lichessPaused,
+	beginOidc,
+	completeOidc,
+	jwksFor,
 	type AuthFailure
-} from './oauth.ts';
+} from './oidc.ts';
+export { PASSWORD_MAX_CHARS, PASSWORD_MIN_CHARS, type PasswordProblem } from './password.ts';
 export {
 	GLOBAL,
+	addressKey,
 	authLimits,
 	serviceBusy,
+	signinBackoff,
 	takeAll,
 	tooManyRequests,
 	unknownClient
@@ -46,6 +73,7 @@ export {
 export { safeErrorMessage, scrubSecrets } from './scrub.ts';
 export {
 	createSession,
+	hasVerifiedEmail,
 	resolveSession,
 	revokeAllSessions,
 	revokeSession,

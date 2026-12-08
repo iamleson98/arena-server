@@ -39,19 +39,10 @@
 		type: keyof typeof FOLLOW_UP_KEYS;
 		changed: boolean;
 		closedReports: number;
-		lichessFlagStays: boolean;
+		accountDisabled: boolean;
 		podium: { before: PodiumView | null; after: PodiumView | null };
 	};
 	let report = $state<(Report & { appealId: string }) | null>(null);
-
-	const flagText = (flags: ('disabled' | 'tosViolation')[]) =>
-		flags
-			.map((flag) =>
-				flag === 'disabled'
-					? t('adminseason.flag.disabled')
-					: t('adminseason.flag.tosViolation')
-			)
-			.join(', ');
 </script>
 
 {#if notice}
@@ -70,7 +61,7 @@
 			>
 				<div class="flex flex-wrap items-start justify-between gap-2">
 					<div>
-						<h2 class="text-text text-base">{appeal.username}</h2>
+						<h2 class="text-text text-base">{appeal.displayName}</h2>
 						<p class="text-text-muted text-sm">
 							{t('adminseason.appeals.sent')}: <AdminTime at={appeal.createdAt} />
 						</p>
@@ -146,11 +137,9 @@
 							<b class="text-text">{t(FOLLOW_UP_KEYS[proposal.type])}</b>
 						</p>
 						<p class="text-text-muted text-sm">{t(FOLLOW_UP_BODY[proposal.type])}</p>
-						{#if proposal.lichessFlags.length > 0}
-							<p class="text-warn text-sm" data-testid="lichess-binding">
-								{t('adminseason.appeals.lichessBinding', {
-									flags: flagText(proposal.lichessFlags)
-								})}
+						{#if proposal.accountDisabled}
+							<p class="text-warn text-sm" data-testid="account-disabled">
+								{t('adminseason.appeals.accountDisabled')}
 							</p>
 						{/if}
 						<PodiumDiff before={proposal.before} after={proposal.after} />
@@ -180,8 +169,8 @@
 					>
 						<b class="text-text">{t('adminseason.appeals.report.title')}</b>
 						<PodiumDiff before={report.podium.before} after={report.podium.after} />
-						{#if report.lichessFlagStays}
-							<p class="text-warn">{t('adminseason.appeals.report.flagStays')}</p>
+						{#if report.accountDisabled}
+							<p class="text-warn">{t('adminseason.appeals.report.disabledStays')}</p>
 						{/if}
 					</div>
 				{/if}

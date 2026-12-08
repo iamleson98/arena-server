@@ -6,17 +6,14 @@ import {
 	podiumWatch,
 	season,
 	seasonStanding,
-	trophy,
-	user
+	trophy
 } from '../../src/lib/server/db/schema.ts';
 import { GENESIS_HASH, audit } from '../../src/lib/server/standings/audit.ts';
 import {
 	disqualify,
 	finaliseSeason,
-	requestFreshResyncForReview,
 	revokeTrophy
 } from '../../src/lib/server/standings/service.ts';
-import { listState } from '../../src/lib/server/sync/state.ts';
 import {
 	DAY,
 	ENDS_AT,
@@ -33,9 +30,9 @@ import {
 
 const NOW = ENDS_AT + 30 * DAY;
 let t: TestDb;
-let users: string[];
+let users: number[];
 
-/** A season in review, frozen, with a race whose re-syncs and profile checks are fresh. */
+/** A season in review, frozen, with a race whose final re-syncs are fresh. */
 function review(options: { race?: boolean } = {}): void {
 	t.db
 		.update(season)
@@ -44,10 +41,6 @@ function review(options: { race?: boolean } = {}): void {
 		.run();
 	if (options.race !== false) seedRace(t.db, users);
 	for (const id of ['t1', 't2', 't3', 't4', 't5']) addFinalSnapshot(t.db, id, NOW - 600_000);
-	t.db
-		.update(user)
-		.set({ lastProfileSyncAt: NOW - 300_000 })
-		.run();
 }
 
 beforeEach(() => {
@@ -81,29 +74,14 @@ describe('finaliseSeason', () => {
 		expect(t.db.select().from(auditLog).all()).toHaveLength(0);
 	});
 
-	it('is blocked without a recent final re-sync, and requests one per scored tournament', () => {
+	it('is blocked without a recent final re-sync', () => {
 		review();
 		t.db.$client.prepare('DELETE FROM lichess_snapshot').run();
 		for (const id of ['t1', 't2', 't3', 't4', 't5'])
 			addFinalSnapshot(t.db, id, NOW - 2 * 3_600_000);
 		const out = finaliseSeason(t.db, SEASON_ID, 'owner', undefined, NOW);
-		expect(out).toMatchObject({ kind: 'blocked', resyncRequested: 5 });
-		expect(out.kind === 'blocked' && out.reasons).toContain('final_resync_not_recent');
-		expect(listState(t.db, 'resync_forced:')).toHaveLength(5);
+		expect(out.kind === 'blocked' && out.reasons).toEqual(['final_resync_not_recent']);
 		expect(status()).toBe('review');
-	});
-
-	it('is blocked until the top 20 profiles were re-checked within the hour', () => {
-		review();
-		t.db
-			.update(user)
-			.set({ lastProfileSyncAt: NOW - 2 * 3_600_000 })
-			.run();
-		const out = finaliseSeason(t.db, SEASON_ID, 'owner', undefined, NOW);
-		expect(out.kind === 'blocked' && out.reasons).toContain('top_profiles_not_recent');
-		t.db.update(user).set({ lastProfileSyncAt: null }).run();
-		const missing = finaliseSeason(t.db, SEASON_ID, 'owner', undefined, NOW);
-		expect(missing.kind === 'blocked' && missing.reasons).toContain('top_profiles_not_checked');
 	});
 
 	it('is blocked while a rating-capped result waits for its snapshot', () => {
@@ -156,7 +134,7 @@ describe('finaliseSeason', () => {
 			.insert(seasonStanding)
 			.values({
 				seasonId: SEASON_ID,
-				userId: 'u10',
+				userId: 10,
 				points: 9999,
 				breakdown: [],
 				rank: 1,
@@ -170,15 +148,15 @@ describe('finaliseSeason', () => {
 	});
 
 	describe('a top-3 tie', () => {
-		/** u01 and u02 swap first and second in two races: equal points, no head-to-head games. */
+		/** Users 1 and 2 swap first and second in two races: equal points, no head-to-head games. */
 		function tied(): void {
 			t.db.delete(seasonStanding).run();
 			review({ race: false });
 			const rest = users.slice(2);
 			addTournament(t.db, 'a', { startsAt: T0 + 60 * DAY });
-			addResults(t.db, 'a', ['u01', 'u02', ...rest]);
+			addResults(t.db, 'a', [1, 2, ...rest]);
 			addTournament(t.db, 'b', { startsAt: T0 + 67 * DAY });
-			addResults(t.db, 'b', ['u02', 'u01', ...rest]);
+			addResults(t.db, 'b', [2, 1, ...rest]);
 			addFinalSnapshot(t.db, 'a', NOW - 600_000);
 			addFinalSnapshot(t.db, 'b', NOW - 600_000);
 		}
@@ -196,7 +174,7 @@ describe('finaliseSeason', () => {
 				t.db,
 				SEASON_ID,
 				'owner',
-				{ kind: 'shared', auditRef: '999', userIds: ['u01', 'u02'] },
+				{ kind: 'shared', auditRef: '999', userIds: [1, 2] },
 				NOW
 			);
 			expect(out.kind).toBe('blocked');
@@ -214,14 +192,14 @@ describe('finaliseSeason', () => {
 				t.db,
 				SEASON_ID,
 				'owner',
-				{ kind: 'shared', auditRef: String(ref.seq), userIds: ['u01', 'u02'] },
+				{ kind: 'shared', auditRef: String(ref.seq), userIds: [1, 2] },
 				NOW
 			);
 			expect(out.kind).toBe('ok');
 			expect(trophies().map((x) => [x.userId, x.rank, x.shared])).toEqual([
-				['u01', 1, true],
-				['u02', 1, true],
-				['u03', 3, false]
+				[1, 1, true],
+				[2, 1, true],
+				[3, 3, false]
 			]);
 		});
 
@@ -240,16 +218,16 @@ describe('finaliseSeason', () => {
 				{
 					kind: 'playoff',
 					auditRef: String(ref.seq),
-					userIds: ['u01', 'u02'],
-					tiers: [['u02'], ['u01']]
+					userIds: [1, 2],
+					tiers: [[2], [1]]
 				},
 				NOW
 			);
 			expect(out.kind).toBe('ok');
 			expect(trophies().map((x) => [x.userId, x.rank, x.shared])).toEqual([
-				['u02', 1, false],
-				['u01', 2, false],
-				['u03', 3, false]
+				[2, 1, false],
+				[1, 2, false],
+				[3, 3, false]
 			]);
 		});
 	});
@@ -258,7 +236,7 @@ describe('finaliseSeason', () => {
 describe('disqualify', () => {
 	it('excludes, audits with the actor and recomputes', () => {
 		seedRace(t.db, users);
-		expect(disqualify(t.db, SEASON_ID, 'u01', 'engine', 'owner', NOW)).toEqual({
+		expect(disqualify(t.db, SEASON_ID, 1, 'engine', 'owner', NOW)).toEqual({
 			ok: true,
 			changed: true
 		});
@@ -267,16 +245,16 @@ describe('disqualify', () => {
 			.from(auditLog)
 			.where(eq(auditLog.action, 'season.disqualify'))
 			.get()!;
-		expect(entry).toMatchObject({ actor: 'owner', target: 'u01' });
+		expect(entry).toMatchObject({ actor: 'owner', target: 'user:1' });
 		expect(entry.payload).toMatchObject({ reason: 'engine' });
 		expect(
-			t.db.select().from(seasonStanding).where(eq(seasonStanding.userId, 'u01')).all()
+			t.db.select().from(seasonStanding).where(eq(seasonStanding.userId, 1)).all()
 		).toHaveLength(0);
-		expect(disqualify(t.db, SEASON_ID, 'u01', 'engine', 'owner', NOW)).toEqual({
+		expect(disqualify(t.db, SEASON_ID, 1, 'engine', 'owner', NOW)).toEqual({
 			ok: true,
 			changed: false
 		});
-		expect(disqualify(t.db, SEASON_ID, 'ghost', 'x', 'owner', NOW)).toEqual({
+		expect(disqualify(t.db, SEASON_ID, 999, 'x', 'owner', NOW)).toEqual({
 			ok: false,
 			error: 'not_participant'
 		});
@@ -284,7 +262,7 @@ describe('disqualify', () => {
 
 	it('refuses once the season is final', () => {
 		t.db.update(season).set({ status: 'final' }).run();
-		expect(disqualify(t.db, SEASON_ID, 'u01', 'x', 'owner', NOW)).toEqual({
+		expect(disqualify(t.db, SEASON_ID, 1, 'x', 'owner', NOW)).toEqual({
 			ok: false,
 			error: 'season_final'
 		});
@@ -325,23 +303,10 @@ describe('revokeTrophy', () => {
 	});
 });
 
-describe('requestFreshResyncForReview', () => {
-	it('flags only finished tournaments that still score', () => {
-		seedRace(t.db, users, 2);
-		addTournament(t.db, 'late', {
-			startsAt: ENDS_AT - DAY,
-			finishedAt: ENDS_AT + 5 * 3_600_000
-		});
-		addTournament(t.db, 'running', { startsAt: ENDS_AT - DAY, status: 'started' });
-		expect(requestFreshResyncForReview(t.db, SEASON_ID, NOW)).toBe(2);
-		expect(requestFreshResyncForReview(t.db, 'nope', NOW)).toBe(0);
-	});
-});
-
 describe('audit chain', () => {
 	it('links every entry to the previous hash, starting from the genesis hash', () => {
 		review();
-		disqualify(t.db, SEASON_ID, 'u03', 'x', 'owner', NOW - 5);
+		disqualify(t.db, SEASON_ID, 3, 'x', 'owner', NOW - 5);
 		finaliseSeason(t.db, SEASON_ID, 'owner', undefined, NOW);
 		const rows = t.db.select().from(auditLog).orderBy(asc(auditLog.seq)).all();
 		expect(rows.length).toBeGreaterThan(1);

@@ -21,12 +21,12 @@
 		trophies: TrophyRow[];
 		watch: WatchRow[];
 		suggestions: Suggestion[];
-		candidates: { userId: string; rank: number }[];
-		names: Record<string, string>;
+		candidates: { userId: number; rank: number }[];
+		names: Record<number, string>;
 	} = $props();
 	const { t } = useI18n();
 
-	const name = (id: string) => names[id] ?? id;
+	const name = (id: number) => names[id] ?? String(id);
 	let revoking = $state<TrophyRow | null>(null);
 	let revokeOpen = $state(false);
 	let awardOpen = $state(false);
@@ -42,7 +42,10 @@
 		)
 	);
 	const options = $derived(
-		candidates.map((c) => ({ userId: c.userId, label: `${c.rank}. ${name(c.userId)}` }))
+		candidates.map((c) => ({
+			userId: String(c.userId),
+			label: `${c.rank}. ${name(c.userId)}`
+		}))
 	);
 	const suggestionFor = (rank: number) => suggestions.find((s) => s.rank === rank);
 </script>
@@ -112,7 +115,7 @@
 						size="sm"
 						onclick={() => {
 							awardRank = rank;
-							awardUser = suggestion?.userId ?? '';
+							awardUser = suggestion ? String(suggestion.userId) : '';
 							awardOpen = true;
 						}}
 						data-testid="award-open"
@@ -170,7 +173,7 @@
 	title={t('adminseason.review.revoke.title', { name: revoking ? name(revoking.userId) : '' })}
 	description={t('adminseason.review.revoke.body')}
 	confirmLabel={t('adminseason.review.revoke')}
-	hidden={{ seasonId, userId: revoking?.userId ?? '' }}
+	hidden={{ seasonId, userId: revoking ? String(revoking.userId) : '' }}
 	testid="trophy-revoke-form"
 	onsuccess={() => {
 		notice = t('adminseason.review.revoke.done');

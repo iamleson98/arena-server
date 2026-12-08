@@ -32,7 +32,7 @@ function standings(over: Partial<ScoringInput>) {
 	return res.value;
 }
 
-const row = (rows: readonly StandingRow[], userId: string): StandingRow => {
+const row = (rows: readonly StandingRow[], userId: number): StandingRow => {
 	const found = rows.find((r) => r.userId === userId);
 	if (!found) throw new Error(`no row ${userId}`);
 	return found;
@@ -114,31 +114,31 @@ describe('tournamentPoints', () => {
 
 	it('closes ranks up when a user is disqualified, flagged or excluded, keeping the field', () => {
 		const participants = [
-			...fillerPlayers().filter((p) => !['f01', 'f02', 'f03'].includes(p.userId)),
-			player('f01', { status: 'dq' }),
-			player('f02', { tosViolation: true }),
-			player('f03')
+			...fillerPlayers().filter((p) => ![101, 102, 103].includes(p.userId)),
+			player(101, { status: 'dq' }),
+			player(102, { disabled: true }),
+			player(103)
 		];
 		const s = score({
 			tournament: tour('t1'),
 			results: race('t1', [], 30),
 			participants,
-			exclusions: [{ userId: 'f03', reason: 'owner' }]
+			exclusions: [{ userId: 103, reason: 'owner' }]
 		});
 		expect(s.entries.slice(0, 3).map((e) => [e.userId, e.rank, e.reason])).toEqual([
-			['f01', null, 'excluded'],
-			['f02', null, 'excluded'],
-			['f03', null, 'excluded']
+			[101, null, 'excluded'],
+			[102, null, 'excluded'],
+			[103, null, 'excluded']
 		]);
-		expect(s.entries[3]).toMatchObject({ userId: 'f04', rank: 1, pointsNum: 750_000 });
-		expect(s.entries[4]).toMatchObject({ userId: 'f05', rank: 2, pointsNum: 540_000 });
+		expect(s.entries[3]).toMatchObject({ userId: 104, rank: 1, pointsNum: 750_000 });
+		expect(s.entries[4]).toMatchObject({ userId: 105, rank: 2, pointsNum: 540_000 });
 		expect(s.field).toBe(30);
 	});
 
 	it('field counts everyone ever accepted who played; pending never counts', () => {
 		// 8 players, the first one removed later: still a field of 8, so everyone is paid.
 		const removed = fillerPlayers().map((p) =>
-			p.userId === 'f01' ? { ...p, status: 'removed' as const } : p
+			p.userId === 101 ? { ...p, status: 'removed' as const } : p
 		);
 		const s = score({
 			tournament: tour('t1'),
@@ -147,10 +147,10 @@ describe('tournamentPoints', () => {
 		});
 		expect(s.field).toBe(8);
 		expect(s.gate).toBeNull();
-		expect(s.entries[0]).toMatchObject({ userId: 'f01', rank: null, reason: 'not_active' });
-		expect(s.entries[1]).toMatchObject({ userId: 'f02', rank: 1, pointsNum: 25 * 8 * 1000 });
+		expect(s.entries[0]).toMatchObject({ userId: 101, rank: null, reason: 'not_active' });
+		expect(s.entries[1]).toMatchObject({ userId: 102, rank: 1, pointsNum: 25 * 8 * 1000 });
 		const pending = fillerPlayers().map((p) =>
-			p.userId === 'f01' ? { ...p, status: 'pending' as const } : p
+			p.userId === 101 ? { ...p, status: 'pending' as const } : p
 		);
 		const p = score({
 			tournament: tour('t1'),
@@ -177,15 +177,15 @@ describe('tournamentPoints', () => {
 
 	it('does not rank users without a game or who are not active participants', () => {
 		const results = race('t1', [], 12).map((r) =>
-			r.userId === 'f01' ? { ...r, played: false } : r
+			r.userId === 101 ? { ...r, played: false } : r
 		);
 		const participants = fillerPlayers().map((p) =>
-			p.userId === 'f02' ? { ...p, status: 'removed' as const } : p
+			p.userId === 102 ? { ...p, status: 'removed' as const } : p
 		);
 		const s = score({ tournament: tour('t1'), results, participants });
-		expect(s.entries[0]).toMatchObject({ userId: 'f01', reason: 'not_played' });
-		expect(s.entries[1]).toMatchObject({ userId: 'f02', reason: 'not_active' });
-		expect(s.entries[2]).toMatchObject({ userId: 'f03', rank: 1 });
+		expect(s.entries[0]).toMatchObject({ userId: 101, reason: 'not_played' });
+		expect(s.entries[1]).toMatchObject({ userId: 102, reason: 'not_active' });
+		expect(s.entries[2]).toMatchObject({ userId: 103, rank: 1 });
 		expect(s.field).toBe(11); // f01 never played; f02 (removed) did
 	});
 
@@ -198,20 +198,20 @@ describe('tournamentPoints', () => {
 		const participants = [
 			...fillerPlayers(),
 			// Rises above the cap only after the tournament: keeps the result.
-			player('a', { ratingHistory: [at(0, 1500), at(20, 2000)] }),
+			player(1, { ratingHistory: [at(0, 1500), at(20, 2000)] }),
 			// 1850 before the tournament: void.
-			player('b', { ratingHistory: [at(0, 1500), at(5, 1850)] }),
+			player(2, { ratingHistory: [at(0, 1500), at(5, 1850)] }),
 			// 1800 equals the cap: allowed.
-			player('e', { ratingHistory: [at(10, 1800)] })
+			player(5, { ratingHistory: [at(10, 1800)] })
 		];
 		const s = score({
 			tournament: tour('t1', { bracketCap: 1800, startsAt: T0 + 10 * DAY_MS }),
-			results: race('t1', ['b', 'a', 'e'], 30),
+			results: race('t1', [2, 1, 5], 30),
 			participants
 		});
-		expect(s.entries[0]).toMatchObject({ userId: 'b', reason: 'bracket_void', rank: null });
-		expect(s.entries[1]).toMatchObject({ userId: 'a', rank: 1, pointsNum: 750_000 });
-		expect(s.entries[2]).toMatchObject({ userId: 'e', rank: 2, pointsNum: 540_000 });
+		expect(s.entries[0]).toMatchObject({ userId: 2, reason: 'bracket_void', rank: null });
+		expect(s.entries[1]).toMatchObject({ userId: 1, rank: 1, pointsNum: 750_000 });
+		expect(s.entries[2]).toMatchObject({ userId: 5, rank: 2, pointsNum: 540_000 });
 	});
 
 	it('bracket: unknown history keeps the rank slot, pays 0 and nobody moves up', () => {
@@ -222,24 +222,24 @@ describe('tournamentPoints', () => {
 		});
 		const participants = [
 			...fillerPlayers(),
-			player('a', { ratingHistory: [at(0, 1500)] }),
-			player('c', { ratingHistory: [] }),
+			player(1, { ratingHistory: [at(0, 1500)] }),
+			player(3, { ratingHistory: [] }),
 			// Only a rating from before the season: outside the window, so unknown.
-			player('d', { ratingHistory: [at(-1, 2000)] })
+			player(4, { ratingHistory: [at(-1, 2000)] })
 		];
 		const s = score({
 			tournament: tour('t1', { bracketCap: 1800, startsAt: T0 + 10 * DAY_MS }),
-			results: race('t1', ['c', 'd', 'a'], 30),
+			results: race('t1', [3, 4, 1], 30),
 			participants
 		});
 		expect(s.entries[0]).toMatchObject({
-			userId: 'c',
+			userId: 3,
 			rank: 1,
 			pointsNum: 0,
 			reason: 'bracket_pending'
 		});
-		expect(s.entries[1]).toMatchObject({ userId: 'd', rank: 2, reason: 'bracket_pending' });
-		expect(s.entries[2]).toMatchObject({ userId: 'a', rank: 3, pointsNum: 15 * 30 * 1000 });
+		expect(s.entries[1]).toMatchObject({ userId: 4, rank: 2, reason: 'bracket_pending' });
+		expect(s.entries[2]).toMatchObject({ userId: 1, rank: 3, pointsNum: 15 * 30 * 1000 });
 		expect(s.bracketPending).toBe(2);
 	});
 
@@ -262,7 +262,7 @@ describe('tournamentPoints', () => {
 				results: [
 					{
 						tournamentId: 'zz',
-						userId: 'f01',
+						userId: 101,
 						lichessRank: 0,
 						played: true,
 						rating: null
@@ -303,16 +303,16 @@ describe('tournamentPoints', () => {
 			input({ tournaments: [tour('t1', { bracketCap: Number.NaN })] }),
 			input({
 				participants: [
-					player('a', { ratingHistory: [{ perf: 'blitz', at: 1, rating: Number.NaN }] })
+					player(1, { ratingHistory: [{ perf: 'blitz', at: 1, rating: Number.NaN }] })
 				]
 			}),
-			input({ participants: [player('a', { joinedAt: Number.NaN })] }),
+			input({ participants: [player(1, { joinedAt: Number.NaN })] }),
 			input({
 				tournaments: [tour('t1')],
 				results: [
 					{
 						tournamentId: 't1',
-						userId: 'f01',
+						userId: 101,
 						lichessRank: 1,
 						played: true,
 						rating: Number.NaN
@@ -345,11 +345,11 @@ describe('seasonStandings', () => {
 	const week = (n: number) => T0 + n * 7 * DAY_MS + DAY_MS;
 
 	it('applies the weekly cap, keeping the best three of a week', () => {
-		const placements: [string, string[]][] = [
-			['t1', ['f01', 'f02', 'f03', 'a']],
-			['t2', ['a']],
-			['t3', ['f01', 'a']],
-			['t4', ['f01', 'f02', 'a']]
+		const placements: [string, number[]][] = [
+			['t1', [101, 102, 103, 1]],
+			['t2', [1]],
+			['t3', [101, 1]],
+			['t4', [101, 102, 1]]
 		];
 		const tournaments = placements.map(([id], i) =>
 			tour(id, { startsAt: week(0) + i * HOUR_MS })
@@ -358,9 +358,9 @@ describe('seasonStandings', () => {
 		const s = standings({
 			tournaments,
 			results,
-			participants: [...fillerPlayers(), player('a')]
+			participants: [...fillerPlayers(), player(1)]
 		});
-		const a = row(s.rows, 'a');
+		const a = row(s.rows, 1);
 		expect(a.pointsNum).toBe((25 + 18 + 15) * 30_000);
 		const capped = a.breakdown.filter((b) => b.reason === 'weekly_cap');
 		expect(capped.map((b) => [b.tournamentId, b.pointsNum])).toEqual([['t1', 12 * 30_000]]);
@@ -369,37 +369,37 @@ describe('seasonStandings', () => {
 
 	it('breaks equal values by lower tournament id, not by start time', () => {
 		const config = { ...CONFIG, weeklyCap: 1 };
-		// Same week, same value (rank 1 of 30): 'a' starts later than 'b' but has the lower id.
+		// Same week, same value (rank 1 of 30): 'ta' starts later than 'tb' but has the lower id.
 		const tournaments = [
-			tour('b', { startsAt: week(0) }),
-			tour('a', { startsAt: week(0) + HOUR_MS })
+			tour('tb', { startsAt: week(0) }),
+			tour('ta', { startsAt: week(0) + HOUR_MS })
 		];
 		const s = standings({
 			config,
 			tournaments,
-			results: [...race('a', ['x']), ...race('b', ['x'])],
-			participants: [...fillerPlayers(), player('x')]
+			results: [...race('ta', [301]), ...race('tb', [301])],
+			participants: [...fillerPlayers(), player(301)]
 		});
-		const x = row(s.rows, 'x');
-		expect(x.breakdown.find((b) => b.tournamentId === 'a')?.counted).toBe(true);
-		expect(x.breakdown.find((b) => b.tournamentId === 'b')?.reason).toBe('weekly_cap');
+		const x = row(s.rows, 301);
+		expect(x.breakdown.find((b) => b.tournamentId === 'ta')?.counted).toBe(true);
+		expect(x.breakdown.find((b) => b.tournamentId === 'tb')?.reason).toBe('weekly_cap');
 	});
 
 	it('takes the best N across weeks and says why the rest did not count', () => {
 		const config = { ...CONFIG, bestN: 2 };
 		const tournaments = [0, 1, 2].map((i) => tour(`t${i}`, { startsAt: week(i) }));
 		const results = [
-			...race('t0', ['f01', 'a']),
-			...race('t1', ['f01', 'f02', 'f03', 'a']),
-			...race('t2', ['a'])
+			...race('t0', [101, 1]),
+			...race('t1', [101, 102, 103, 1]),
+			...race('t2', [1])
 		];
 		const s = standings({
 			config,
 			tournaments,
 			results,
-			participants: [...fillerPlayers(), player('a')]
+			participants: [...fillerPlayers(), player(1)]
 		});
-		const a = row(s.rows, 'a');
+		const a = row(s.rows, 1);
 		expect(a.pointsNum).toBe((25 + 18) * 30_000);
 		expect(a.countedCount).toBe(2);
 		expect(a.breakdown.find((b) => b.tournamentId === 't1')).toMatchObject({
@@ -417,59 +417,56 @@ describe('seasonStandings', () => {
 		const monday = T0 + 7 * DAY_MS - 6 * HOUR_MS; // Sunday 18:00 UTC = Monday 01:00 ICT
 		const base = {
 			tournaments: [tour('t1', { startsAt: sunday }), tour('t2', { startsAt: monday })],
-			results: [...race('t1', ['a']), ...race('t2', ['a'])],
-			participants: [...fillerPlayers(), player('a')]
+			results: [...race('t1', [1]), ...race('t2', [1])],
+			participants: [...fillerPlayers(), player(1)]
 		};
 		const ict = standings({ ...base, config: { ...CONFIG, weeklyCap: 1 } });
-		expect(row(ict.rows, 'a').pointsNum).toBe(2 * 25 * 30_000);
+		expect(row(ict.rows, 1).pointsNum).toBe(2 * 25 * 30_000);
 		const utc = standings({ ...base, config: { ...CONFIG, weeklyCap: 1, weekOffsetMs: 0 } });
-		expect(row(utc.rows, 'a').pointsNum).toBe(25 * 30_000);
+		expect(row(utc.rows, 1).pointsNum).toBe(25 * 30_000);
 	});
 
 	it('moves everyone up when a user is disqualified and removes them from the standings', () => {
 		const base = {
 			tournaments: [tour('t1')],
-			results: race('t1', ['a', 'b', 'c']),
-			participants: [...fillerPlayers(), player('a'), player('b'), player('c')]
+			results: race('t1', [1, 2, 3]),
+			participants: [...fillerPlayers(), player(1), player(2), player(3)]
 		};
 		const before = standings(base);
-		expect(row(before.rows, 'b').pointsNum).toBe(18 * 30_000);
-		const after = standings({ ...base, exclusions: [{ userId: 'a', reason: 'cheating' }] });
-		expect(row(after.rows, 'b').pointsNum).toBe(25 * 30_000);
-		expect(row(after.rows, 'c').pointsNum).toBe(18 * 30_000);
-		expect(after.rows.some((r) => r.userId === 'a')).toBe(false);
-		expect(after.excluded).toEqual([{ userId: 'a', reason: 'cheating' }]);
+		expect(row(before.rows, 2).pointsNum).toBe(18 * 30_000);
+		const after = standings({ ...base, exclusions: [{ userId: 1, reason: 'cheating' }] });
+		expect(row(after.rows, 2).pointsNum).toBe(25 * 30_000);
+		expect(row(after.rows, 3).pointsNum).toBe(18 * 30_000);
+		expect(after.rows.some((r) => r.userId === 1)).toBe(false);
+		expect(after.excluded).toEqual([{ userId: 1, reason: 'cheating' }]);
 	});
 
 	it('breaks ties by first places, podiums, average rank, then lower user id, never join time', () => {
 		// x: one win (25). y: ranks 3 and 5 (15 + 10 = 25).
 		const tournaments = [tour('t1', { startsAt: week(0) }), tour('t2', { startsAt: week(1) })];
-		const results = [
-			...race('t1', ['x', 'f01', 'y']),
-			...race('t2', ['f01', 'f02', 'f03', 'f04', 'y'])
-		];
+		const results = [...race('t1', [301, 101, 302]), ...race('t2', [101, 102, 103, 104, 302])];
 		const participants = [
 			...fillerPlayers(),
-			player('x', { joinedAt: T0 + 9 }),
-			player('y', { joinedAt: T0 })
+			player(301, { joinedAt: T0 + 9 }),
+			player(302, { joinedAt: T0 })
 		];
 		const s = standings({ tournaments, results, participants });
-		expect(row(s.rows, 'x').pointsNum).toBe(row(s.rows, 'y').pointsNum);
-		expect(row(s.rows, 'x').rank).toBeLessThan(row(s.rows, 'y').rank);
+		expect(row(s.rows, 301).pointsNum).toBe(row(s.rows, 302).pointsNum);
+		expect(row(s.rows, 301).rank).toBeLessThan(row(s.rows, 302).rank);
 
 		// u1 and u2 swap first and second: identical points, wins, podiums, average rank.
 		const swap = standings({
 			tournaments,
-			results: [...race('t1', ['u2', 'u1']), ...race('t2', ['u1', 'u2'])],
+			results: [...race('t1', [202, 201]), ...race('t2', [201, 202])],
 			participants: [
 				...fillerPlayers(),
-				player('u1', { joinedAt: T0 + 5 }),
-				player('u2', { joinedAt: T0 })
+				player(201, { joinedAt: T0 + 5 }),
+				player(202, { joinedAt: T0 })
 			]
 		});
-		expect(row(swap.rows, 'u1').pointsNum).toBe(row(swap.rows, 'u2').pointsNum);
-		expect(row(swap.rows, 'u1').rank).toBe(1);
-		expect(row(swap.rows, 'u2').rank).toBe(2);
+		expect(row(swap.rows, 201).pointsNum).toBe(row(swap.rows, 202).pointsNum);
+		expect(row(swap.rows, 201).rank).toBe(1);
+		expect(row(swap.rows, 202).rank).toBe(2);
 	});
 
 	it('exact arithmetic: three participation results at field 10 tie one at field 30', () => {
@@ -477,32 +474,32 @@ describe('seasonStandings', () => {
 		const config = { ...CONFIG, pointsTable: [] };
 		const tournaments = [0, 1, 2, 3].map((i) => tour(`t${i}`, { startsAt: week(i) }));
 		const results = [
-			...race('t0', ['A'], 10),
-			...race('t1', ['A'], 10),
-			...race('t2', ['A'], 10),
-			...race('t3', ['B'], 30)
+			...race('t0', [7], 10),
+			...race('t1', [7], 10),
+			...race('t2', [7], 10),
+			...race('t3', [8], 30)
 		];
 		const s = standings({
 			config,
 			tournaments,
 			results,
-			participants: [...fillerPlayers(), player('A'), player('B')]
+			participants: [...fillerPlayers(), player(7), player(8)]
 		});
-		expect(row(s.rows, 'A').pointsNum).toBe(3 * (1 * 10 * 1000)); // 30000
-		expect(row(s.rows, 'B').pointsNum).toBe(1 * 30 * 1000); // 30000
-		expect(pts(row(s.rows, 'A').pointsNum)).toBe(1);
+		expect(row(s.rows, 7).pointsNum).toBe(3 * (1 * 10 * 1000)); // 30000
+		expect(row(s.rows, 8).pointsNum).toBe(1 * 30 * 1000); // 30000
+		expect(pts(row(s.rows, 7).pointsNum)).toBe(1);
 		// A truly tied on points; A leads only through the chain (3 first places vs 1).
-		expect(row(s.rows, 'A').rank).toBeLessThan(row(s.rows, 'B').rank);
+		expect(row(s.rows, 7).rank).toBeLessThan(row(s.rows, 8).rank);
 		expect(s.pointsDen).toBe(DEN);
 	});
 
 	it('shows why a result did not count and lists every result of a gated tournament', () => {
 		const s = standings({
 			tournaments: [tour('t1', { createdByPortal: false })],
-			results: race('t1', ['a']),
-			participants: [...fillerPlayers(), player('a')]
+			results: race('t1', [1]),
+			participants: [...fillerPlayers(), player(1)]
 		});
-		const a = row(s.rows, 'a');
+		const a = row(s.rows, 1);
 		expect(a.pointsNum).toBe(0);
 		expect(a.breakdown).toEqual([
 			expect.objectContaining({
@@ -518,28 +515,26 @@ describe('seasonStandings', () => {
 	it('a finished tournament without final results scores nothing officially', () => {
 		const s = standings({
 			tournaments: [tour('t1', { finalized: false })],
-			results: race('t1', ['a']),
-			participants: [...fillerPlayers(), player('a')]
+			results: race('t1', [1]),
+			participants: [...fillerPlayers(), player(1)]
 		});
-		expect(row(s.rows, 'a').pointsNum).toBe(0);
-		expect(row(s.rows, 'a').breakdown[0]?.reason).toBe('not_finalized');
+		expect(row(s.rows, 1).pointsNum).toBe(0);
+		expect(row(s.rows, 1).breakdown[0]?.reason).toBe('not_finalized');
 	});
 
 	it('ignores results of users who never joined through the portal', () => {
 		const s = standings({
 			tournaments: [tour('t1')],
-			results: race('t1', ['ghost', 'a'], 31),
-			participants: [...fillerPlayers(), player('a')]
+			results: race('t1', [170, 1], 31),
+			participants: [...fillerPlayers(), player(1)]
 		});
 		// Field 30 (ghost is not a participant); a is the first active player.
-		expect(row(s.rows, 'a').pointsNum).toBe(750_000);
-		expect(s.rows.some((r) => r.userId === 'ghost')).toBe(false);
+		expect(row(s.rows, 1).pointsNum).toBe(750_000);
+		expect(s.rows.some((r) => r.userId === 170)).toBe(false);
 	});
 
 	it('scores 60 tournaments x 300 players well within a generous time bound', () => {
-		const participants = Array.from({ length: 300 }, (_, i) =>
-			player(`p${String(i).padStart(3, '0')}`)
-		);
+		const participants = Array.from({ length: 300 }, (_, i) => player(i + 1));
 		const tournaments = Array.from({ length: 60 }, (_, i) =>
 			tour(`t${String(i).padStart(2, '0')}`, { startsAt: T0 + i * DAY_MS })
 		);

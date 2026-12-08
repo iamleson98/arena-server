@@ -13,7 +13,6 @@
 	import { SuiDateTimePicker } from '#lib/sui/date/index.js';
 	import { SuiForm, createSuiForm, suiEnhance } from '#lib/sui/form/index.js';
 	import { SuiTextarea } from '#lib/sui/input/index.js';
-	import { SuiSwitch } from '#lib/sui/switch/index.js';
 	import type { PageProps } from './$types';
 
 	let { data }: PageProps = $props();
@@ -25,10 +24,10 @@
 			window: t('admin.ann.err.window'),
 			windowOrder: t('admin.ann.err.window_order')
 		}),
-		{ initialValues: { textVi: '', textEn: '', startsAt: '', endsAt: '', sendTeamPm: false } }
+		{ initialValues: { textVi: '', textEn: '', startsAt: '', endsAt: '' } }
 	);
 
-	let created = $state<{ teamMessageQueued: boolean } | null>(null);
+	let created = $state(false);
 	const STATE_TONE = { active: 'ok', scheduled: 'warn', ended: 'muted' } as const;
 	const active = $derived(data.announcements.filter((a) => a.state !== 'ended'));
 	const past = $derived(data.announcements.filter((a) => a.state === 'ended'));
@@ -85,7 +84,7 @@
 				role="status"
 				data-testid="announcement-created"
 			>
-				{created.teamMessageQueued ? t('admin.ann.created.withPm') : t('admin.ann.created')}
+				{t('admin.ann.created')}
 			</p>
 		{/if}
 		<SuiForm
@@ -96,12 +95,8 @@
 			formErrorTitle={t('admin.ui.problem')}
 			class="grid gap-4"
 			{@attach suiEnhance(form, adminEnhance, {
-				onsuccess: onlySuccess((result) => {
-					created = {
-						teamMessageQueued:
-							(result.data as { teamMessageQueued?: boolean } | undefined)
-								?.teamMessageQueued === true
-					};
+				onsuccess: onlySuccess(() => {
+					created = true;
 					form.reset();
 				})
 			})}
@@ -148,14 +143,6 @@
 					clearable
 				/>
 			</div>
-			<SuiSwitch
-				field={form.fields.sendTeamPm}
-				label={t('admin.ann.f.teamPm')}
-				subText={data.teamConfigured
-					? t('admin.ann.f.teamPmHint')
-					: t('admin.ann.f.teamPmOff')}
-				disabled={!data.teamConfigured}
-			/>
 			<div>
 				<SuiButton
 					type="submit"

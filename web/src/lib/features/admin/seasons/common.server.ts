@@ -7,10 +7,10 @@ import { stepUpRedirect } from '#lib/server/auth/stepup/redirect.js';
 import { adminPageLang } from '#lib/server/auth/stepup/page.js';
 import { requireFreshCode } from '#lib/server/auth/stepup/http.js';
 import { db } from '#lib/server/db/index.js';
+import { userActor } from '#lib/server/db/ids.js';
 import { season } from '#lib/server/db/schema.js';
 import { pickSeason } from '#lib/server/portal/common.js';
 import { sql } from 'drizzle-orm';
-import type { CreateOutcome, ManageOutcome, Outcome } from '#lib/server/organizer/index.js';
 
 // Server helpers of the season console: the language, the admin guards in the order the admin
 // README demands, and the one shape every refusal takes.
@@ -31,7 +31,7 @@ export const messagesFor = (lang: Locale) => schemaMessages(translator(lang));
 
 /** An action's first line: an admin with a fresh step-up, whose id is the actor of every audit row. */
 export const actionActor = (event: AdminEvent): string =>
-	requireAdmin(event, { stepUp: true }).lichessId;
+	userActor(requireAdmin(event, { stepUp: true }).id);
 
 /** A console page whose GET shows no evidence: an admin session (the step-up is for what it changes). */
 export const openAdmin = (event: AdminEvent): AuthUser => requireAdmin(event, { stepUp: false });
@@ -98,31 +98,3 @@ export function selectedSeason(url: URL) {
 export function notFound(): never {
 	error(404, { message: 'Not found' });
 }
-
-/** One organizer answer, in the shape the page shows: a status and the raw code behind it. */
-export interface OrganizerResult {
-	status:
-		'confirmed' | 'pending' | 'failed' | 'abandoned' | 'refused' | 'unchanged' | 'unavailable';
-	detail: string | null;
-}
-
-/** The sync engine (the one request lane) is not running in this process: nothing was sent to Lichess. */
-export const ENGINE_OFF: OrganizerResult = { status: 'unavailable', detail: 'sync_not_running' };
-
-export const resultOf = (outcome: Outcome | ManageOutcome | CreateOutcome): OrganizerResult => {
-	switch (outcome.status) {
-		case 'confirmed':
-			return { status: 'confirmed', detail: null };
-		case 'unchanged':
-			return { status: 'unchanged', detail: null };
-		case 'pending':
-			return { status: 'pending', detail: outcome.reason };
-		case 'refused':
-			return {
-				status: 'refused',
-				detail: 'reason' in outcome ? outcome.reason : outcome.errors.join(', ')
-			};
-		default:
-			return { status: outcome.status, detail: outcome.error };
-	}
-};

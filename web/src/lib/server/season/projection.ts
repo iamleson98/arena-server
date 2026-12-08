@@ -19,7 +19,7 @@ export interface ProjectedBreakdownEntry extends BreakdownEntry {
 export interface ProjectedStandingRow {
 	/** Rank by `pointsIfEndedNowNum` with the usual tie-break chain. */
 	rank: number;
-	userId: string;
+	userId: number;
 	officialRank: number | null;
 	officialPointsNum: number;
 	pointsIfEndedNowNum: number;

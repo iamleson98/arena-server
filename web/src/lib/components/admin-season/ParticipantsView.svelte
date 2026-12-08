@@ -31,8 +31,7 @@
 		seasons,
 		season,
 		model,
-		filters,
-		bands
+		filters
 	}: {
 		seasons: { id: string; name: string; status: string }[];
 		season: {
@@ -43,8 +42,7 @@
 			frozen: boolean;
 		};
 		model: AdminParticipantsModel;
-		filters: { status: string; band: string; q: string };
-		bands: string[];
+		filters: { status: string; q: string };
 	} = $props();
 	const { t, locale } = useI18n();
 
@@ -60,8 +58,10 @@
 	let bulkOpen = $state(false);
 	let notice = $state('');
 
+	// the table's selection holds row ids, which are text
+	const isSelected = (row: Row) => selected.includes(String(row.userId));
 	const pendingSelected = $derived(
-		model.rows.filter((row) => selected.includes(row.userId) && row.status === 'pending')
+		model.rows.filter((row) => isSelected(row) && row.status === 'pending')
 	);
 
 	const href = (page: number) =>
@@ -70,7 +70,6 @@
 			{
 				season: season.id,
 				status: filters.status,
-				band: filters.band,
 				q: filters.q,
 				size: model.paging.pageSize === 50 ? '' : model.paging.pageSize,
 				page: page === 1 ? '' : page
@@ -78,30 +77,17 @@
 			locale
 		);
 
-	/** One sentence for the Lichess side of a change (allow-lists), empty when nothing was needed. */
-	const lichessText = (info: unknown): string => {
-		const lichess = info as { refreshed: number; failed: number; pending: boolean } | null;
-		if (!lichess) return '';
-		if (lichess.pending) return t('adminseason.notice.lichessPending');
-		if (lichess.refreshed + lichess.failed === 0) return '';
-		return t('adminseason.notice.lichess', { ok: lichess.refreshed, failed: lichess.failed });
-	};
 	const say = (key: Parameters<typeof t>[0], data: unknown) => {
-		const body = data as { lichess?: unknown; approved?: number; skipped?: number } | undefined;
-		notice = [
-			t(key, { approved: body?.approved ?? 0, skipped: body?.skipped ?? 0 }),
-			lichessText(body?.lichess)
-		]
-			.filter((part) => part !== '')
-			.join(' ');
+		const body = data as { approved?: number; skipped?: number } | undefined;
+		notice = t(key, { approved: body?.approved ?? 0, skipped: body?.skipped ?? 0 });
 		selected = [];
 		sheetOpen = false;
 	};
 
 	const csvColumns: SuiCsvColumn<Row>[] = [
-		{ id: 'username', header: 'username', value: (row) => row.username },
+		{ id: 'userId', header: 'userId', value: (row) => String(row.userId) },
+		{ id: 'name', header: 'name', value: (row) => row.name },
 		{ id: 'status', header: 'status', value: (row) => row.status },
-		{ id: 'band', header: 'band', value: (row) => row.band ?? '' },
 		{ id: 'joinedAt', header: 'joinedAt', value: (row) => new Date(row.joinedAt).toISOString() }
 	];
 	const exportCsv = () =>
@@ -118,11 +104,6 @@
 			id: 'status',
 			header: t('adminseason.participants.col.status'),
 			cell: ({ row }) => renderSnippet(statusCell, row.original)
-		}),
-		col.display({
-			id: 'band',
-			header: t('adminseason.participants.col.band'),
-			cell: ({ row }) => row.original.band ?? '-'
 		}),
 		col.display({
 			id: 'rank',
@@ -155,17 +136,14 @@
 		else if (kind === 'disqualify') dqOpen = true;
 		else reinstateOpen = true;
 	};
-	const hidden = $derived({ seasonId: season.id, userId: open?.userId ?? '' });
+	const hidden = $derived({ seasonId: season.id, userId: open ? String(open.userId) : '' });
 </script>
 
 {#snippet playerCell(row: Row)}
 	<div class="flex flex-wrap items-center gap-1.5">
-		<span class="text-text font-medium">{row.username}</span>
-		{#if row.title}<span class="text-text-muted text-xs">{row.title}</span>{/if}
-		{#if row.disabled || row.tosViolation}
-			<span class="text-danger text-xs font-semibold"
-				>{t('adminseason.participants.lichessFlag')}</span
-			>
+		<span class="text-text font-medium">{row.name}</span>
+		{#if row.disabled}
+			<span class="text-danger text-xs font-semibold">{t('adminseason.flag.disabled')}</span>
 		{/if}
 		{#if row.openFlagReports > 0}
 			<span class="text-warn text-xs font-semibold"
@@ -183,7 +161,7 @@
 		variant="outline"
 		size="sm"
 		onclick={() => show(row)}
-		aria-label={t('adminseason.participants.details', { name: row.username })}
+		aria-label={t('adminseason.participants.details', { name: row.name })}
 		data-testid="participant-open"
 	>
 		{t('adminseason.participants.open')}
@@ -208,15 +186,6 @@
 			]
 		},
 		{
-			name: 'band',
-			label: t('adminseason.participants.col.band'),
-			value: filters.band,
-			items: [
-				{ value: '', label: t('adminseason.filter.all') },
-				...bands.map((band) => ({ value: band, label: band }))
-			]
-		},
-		{
 			name: 'size',
 			label: t('adminseason.filter.pageSize'),
 			value: String(model.paging.pageSize),
@@ -237,7 +206,6 @@
 				{
 					season: season.id,
 					status: filters.status,
-					band: filters.band,
 					q: String(query ?? '')
 				},
 				locale
@@ -289,7 +257,7 @@
 		<DataList
 			rows={model.rows}
 			{columns}
-			rowId={(row) => row.userId}
+			rowId={(row) => String(row.userId)}
 			emptyText={t('adminseason.participants.empty')}
 			label={t('adminseason.nav.participants')}
 			enableSelection={season.registration === 'approval' && !frozen}
@@ -302,16 +270,16 @@
 						{@render statusCell(row)}
 					</div>
 					<p class="text-text-muted text-sm">
-						{row.band ?? '-'} · <AdminTime at={row.joinedAt} />
+						<AdminTime at={row.joinedAt} />
 					</p>
 					<div class="flex items-center justify-between gap-2">
 						{#if season.registration === 'approval' && !frozen && row.status === 'pending'}
 							<SuiCheckbox
-								checked={selected.includes(row.userId)}
+								checked={isSelected(row)}
 								onCheckedChange={(on) =>
 									(selected = on
-										? [...selected, row.userId]
-										: selected.filter((id) => id !== row.userId))}
+										? [...selected, String(row.userId)]
+										: selected.filter((id) => id !== String(row.userId)))}
 								label={t('adminseason.participants.select')}
 							/>
 						{:else}<span></span>{/if}
@@ -337,7 +305,7 @@
 	>
 		{#if open}
 			<Sheet.Header>
-				<Sheet.Title>{open.username}</Sheet.Title>
+				<Sheet.Title>{open.name}</Sheet.Title>
 				<Sheet.Description>{t('adminseason.participants.drawer.intro')}</Sheet.Description>
 			</Sheet.Header>
 			<div class="grid gap-4 px-4 pb-6 text-sm">
@@ -354,12 +322,6 @@
 						<dt class="text-text-muted">{t('adminseason.participants.reason')}</dt>
 						<dd class="break-words">{open.reason}</dd>
 					{/if}
-					<dt class="text-text-muted">{t('adminseason.participants.col.band')}</dt>
-					<dd>{open.band ?? '-'}</dd>
-					<dt class="text-text-muted">{t('adminseason.participants.ratingJoin')}</dt>
-					<dd class="tabular-nums">
-						{open.ratingAtJoin ?? '-'} / {open.ratingPeak90 ?? '-'}
-					</dd>
 					<dt class="text-text-muted">{t('adminseason.participants.col.rank')}</dt>
 					<dd class="tabular-nums">
 						{open.rank === null ? '-' : `${open.rank} · ${open.points?.toFixed(2)}`}
@@ -371,24 +333,9 @@
 						{open.rulesVersionAccepted ?? '-'}
 						{#if open.rulesAcceptedAt}(<AdminTime at={open.rulesAcceptedAt} />){/if}
 					</dd>
-					<dt class="text-text-muted">{t('adminseason.participants.team')}</dt>
-					<dd>{open.inTeam ? t('adminseason.yes') : t('adminseason.no')}</dd>
-					<dt class="text-text-muted">{t('adminseason.participants.lichessFlags')}</dt>
+					<dt class="text-text-muted">{t('adminseason.participants.account')}</dt>
 					<dd>
-						{open.disabled || open.tosViolation
-							? [
-									open.disabled ? t('adminseason.flag.disabled') : '',
-									open.tosViolation ? t('adminseason.flag.tosViolation') : ''
-								]
-									.filter(Boolean)
-									.join(', ')
-							: t('adminseason.none')}
-					</dd>
-					<dt class="text-text-muted">{t('adminseason.participants.profile')}</dt>
-					<dd>
-						{#if open.profileSyncedAt}<AdminTime
-								at={open.profileSyncedAt}
-							/>{:else}-{/if}
+						{open.disabled ? t('adminseason.flag.disabled') : t('adminseason.none')}
 					</dd>
 				</dl>
 
@@ -401,7 +348,11 @@
 							>
 								{#snippet children({ busy })}
 									<input type="hidden" name="seasonId" value={season.id} />
-									<input type="hidden" name="userId" value={open!.userId} />
+									<input
+										type="hidden"
+										name="userId"
+										value={String(open!.userId)}
+									/>
 									<SuiButton
 										type="submit"
 										loading={busy}
@@ -458,7 +409,7 @@
 <ActionDialog
 	action="remove"
 	bind:open={removeOpen}
-	title={t('adminseason.participants.remove.title', { name: open?.username ?? '' })}
+	title={t('adminseason.participants.remove.title', { name: open?.name ?? '' })}
 	description={t('adminseason.participants.remove.body')}
 	confirmLabel={t('adminseason.participants.remove')}
 	{hidden}
@@ -469,7 +420,7 @@
 	action="disqualify"
 	bind:open={dqOpen}
 	fields={{ reason: true, code: true }}
-	title={t('adminseason.participants.disqualify.title', { name: open?.username ?? '' })}
+	title={t('adminseason.participants.disqualify.title', { name: open?.name ?? '' })}
 	description={t('adminseason.participants.disqualify.body')}
 	confirmLabel={t('adminseason.participants.disqualify')}
 	{hidden}
@@ -481,7 +432,7 @@
 	bind:open={reinstateOpen}
 	destructive={false}
 	fields={{ reason: true, code: season.frozen }}
-	title={t('adminseason.participants.reinstate.title', { name: open?.username ?? '' })}
+	title={t('adminseason.participants.reinstate.title', { name: open?.name ?? '' })}
 	description={t('adminseason.participants.reinstate.body')}
 	confirmLabel={t('adminseason.participants.reinstate')}
 	{hidden}
@@ -496,7 +447,7 @@
 	title={t('adminseason.participants.bulk.title', { count: pendingSelected.length })}
 	description={t('adminseason.participants.bulk.body')}
 	confirmLabel={t('adminseason.participants.bulk.confirm')}
-	hidden={{ seasonId: season.id, userId: pendingSelected.map((row) => row.userId) }}
+	hidden={{ seasonId: season.id, userId: pendingSelected.map((row) => String(row.userId)) }}
 	testid="participants-bulk-form"
 	onsuccess={(data) => say('adminseason.notice.bulk', data)}
 />

@@ -1,7 +1,7 @@
 import { and, asc, eq, gte, inArray, sql } from 'drizzle-orm';
 import type { Db } from '../db/connection.ts';
 import { SPONSOR_TIERS, sponsor, sponsorStat } from '../db/schema.ts';
-import { ulid } from '../organizer/ids.ts';
+import { ulid } from '../db/ids.ts';
 import { audit } from '../standings/audit.ts';
 import { enqueueSponsorPurge } from '../standings/purge.ts';
 import { utcDay } from './stats.ts';

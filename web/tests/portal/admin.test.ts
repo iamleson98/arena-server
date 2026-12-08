@@ -2,11 +2,9 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
 	appeal,
 	flagReport,
-	organizerIntent,
 	session,
 	syncJob,
 	syncRun,
-	teamMember,
 	tournamentGame
 } from '../../src/lib/server/db/schema.ts';
 import {
@@ -50,16 +48,14 @@ describe('adminDashboard', () => {
 	it('summarises sync, seasons, queues and the last audit rows', () => {
 		liveWorld(t, 6);
 		t.db.$client
-			.prepare(
-				"UPDATE season_participant SET status = 'pending' WHERE user_id IN ('u01','u02')"
-			)
+			.prepare("UPDATE season_participant SET status = 'pending' WHERE user_id IN (1, 2)")
 			.run();
 		t.db
 			.insert(appeal)
 			.values({
 				id: 'ap',
 				seasonId: SEASON_ID,
-				userId: 'u03',
+				userId: 3,
 				text: 'x',
 				deadlineAt: NOW,
 				createdAt: NOW
@@ -70,7 +66,7 @@ describe('adminDashboard', () => {
 			.values({
 				id: 'f1',
 				seasonId: SEASON_ID,
-				userId: 'u04',
+				userId: 4,
 				note: 'n',
 				createdBy: 'sync',
 				createdAt: NOW
@@ -79,9 +75,9 @@ describe('adminDashboard', () => {
 		enqueueOutbox(t.db, { kind: 'x', payload: {}, dedupeKey: 'k1' }, NOW);
 		t.db
 			.insert(syncJob)
-			.values({ name: 'tournament_live', cadenceMs: 15_000, nextRunAt: NOW })
+			.values({ name: 'live_projection', cadenceMs: 15_000, nextRunAt: NOW })
 			.run();
-		setJson(t.db, lastSuccessKey('tournament_live'), NOW - 10 * 60_000, NOW);
+		setJson(t.db, lastSuccessKey('live_projection'), NOW - 10 * 60_000, NOW);
 		writeAudit(12);
 		const dash = adminDashboard(t.db, NOW);
 		expectJsonSafe(dash);
@@ -96,10 +92,9 @@ describe('adminDashboard', () => {
 		expect(dash.recentAudit).toHaveLength(10);
 		expect(dash.recentAudit[0]!.seq).toBeGreaterThan(dash.recentAudit[9]!.seq);
 		expect(dash.sync.jobs).toEqual([
-			expect.objectContaining({ name: 'tournament_live', stale: true, lagMs: 10 * 60_000 })
+			expect.objectContaining({ name: 'live_projection', stale: true, lagMs: 10 * 60_000 })
 		]);
-		expect(dash.sync.staleJobs).toEqual(['tournament_live']);
-		expect(dash.sync.tokenStatus).toBe('unknown');
+		expect(dash.sync.staleJobs).toEqual(['live_projection']);
 	});
 
 	it('shows the newest season when all are final and works on an empty database', () => {
@@ -110,19 +105,12 @@ describe('adminDashboard', () => {
 });
 
 describe('adminParticipants', () => {
-	it('lists with team membership, rank, open flags and filters', () => {
+	it('lists by display name with the account state, rank, open flags and filters', () => {
 		liveWorld(t, 8);
-		t.db
-			.insert(teamMember)
-			.values({ teamId: 'team', userId: 'u01', joinedAt: T0, lastSeenAt: T0 })
-			.run();
-		t.db
-			.insert(teamMember)
-			.values({ teamId: 'team', userId: 'u02', joinedAt: T0, lastSeenAt: T0, leftAt: T0 + 1 })
-			.run();
+		t.db.$client.prepare('UPDATE user SET disabled = 1 WHERE id = 2').run();
 		t.db.$client
 			.prepare(
-				"UPDATE season_participant SET status = 'dq', reason = 'engine' WHERE user_id = 'u08'"
+				"UPDATE season_participant SET status = 'dq', reason = 'engine' WHERE user_id = 8"
 			)
 			.run();
 		recomputeSeason(t.db, SEASON_ID, NOW);
@@ -131,7 +119,7 @@ describe('adminParticipants', () => {
 			.values({
 				id: 'f1',
 				seasonId: SEASON_ID,
-				userId: 'u03',
+				userId: 3,
 				note: 'n',
 				createdBy: 'sync',
 				createdAt: NOW
@@ -142,69 +130,43 @@ describe('adminParticipants', () => {
 		expect(all.paging.total).toBe(8);
 		expect(all.counts).toEqual({ active: 7, dq: 1 });
 		const byId = new Map(all.rows.map((r) => [r.userId, r]));
-		expect(byId.get('u01')).toMatchObject({ inTeam: true, band: '1600-1999', disabled: false });
-		expect(byId.get('u02')?.inTeam).toBe(false);
-		expect(byId.get('u03')?.openFlagReports).toBe(1);
-		expect(byId.get('u08')).toMatchObject({ status: 'dq', reason: 'engine' });
-		expect(all.rows.filter((r) => r.rank !== null)).toHaveLength(7);
+		expect(byId.get(1)).toMatchObject({ name: 'U01', disabled: false });
+		expect(byId.get(2)?.disabled).toBe(true);
+		expect(byId.get(3)?.openFlagReports).toBe(1);
+		expect(byId.get(8)).toMatchObject({ status: 'dq', reason: 'engine' });
 		expect(
 			adminParticipants(t.db, { seasonId: SEASON_ID, status: 'dq' }, NOW).rows.map(
 				(r) => r.userId
 			)
-		).toEqual(['u08']);
+		).toEqual([8]);
 		expect(
-			adminParticipants(t.db, { seasonId: SEASON_ID, q: 'U05' }, NOW).rows.map(
-				(r) => r.userId
-			)
-		).toEqual(['u05']);
+			adminParticipants(t.db, { seasonId: SEASON_ID, q: 'u05' }, NOW).rows.map((r) => [
+				r.userId,
+				r.name
+			])
+		).toEqual([[5, 'U05']]);
 		const page = adminParticipants(t.db, { seasonId: SEASON_ID, page: 2, pageSize: 3 }, NOW);
-		expect(page.rows.map((r) => r.userId)).toEqual(['u04', 'u05', 'u06']);
+		expect(page.rows.map((r) => r.userId)).toEqual([4, 5, 6]);
 	});
 });
 
 describe('adminTournaments', () => {
-	it('joins the mirror with the organizer intent and lists unfinished creations', () => {
+	it('lists the mirrored tournaments with their result and final-sync counts', () => {
 		liveWorld(t, 5);
 		addTournament(t.db, 'made', { startsAt: NOW + DAY, status: 'created' });
-		const intent = (
-			id: string,
-			status: string,
-			lichessId: string | null,
-			kind = 'create_arena'
-		) =>
-			t.db
-				.insert(organizerIntent)
-				.values({
-					id,
-					kind: kind as 'create_arena',
-					seasonId: SEASON_ID,
-					dedupeKey: id,
-					payload: {},
-					status: status as 'sent',
-					lichessId,
-					lastError: status === 'failed' ? 'x'.repeat(500) : null,
-					createdAt: NOW,
-					updatedAt: NOW,
-					createdBy: 'admin'
-				})
-				.run();
-		intent('i-made', 'confirmed', 'made');
-		intent('i-failed', 'failed', null);
-		intent('i-sent', 'sent', 'not-mirrored-yet');
-		intent('i-allow', 'confirmed', null, 'update_allowlist');
 		const model = adminTournaments(t.db, SEASON_ID, NOW);
 		expectJsonSafe(model);
-		const made = model.tournaments.find((x) => x.id === 'made')!;
-		expect(made.intent).toMatchObject({ id: 'i-made', status: 'confirmed' });
+		expect(model.tournaments.find((x) => x.id === 'made')).toMatchObject({
+			status: 'created',
+			resultRows: 0,
+			finalRows: 0
+		});
 		expect(model.tournaments.find((x) => x.id === 't1')).toMatchObject({
-			intent: null,
 			resultRows: 5,
 			finalRows: 5,
 			createdByPortal: true
 		});
 		expect(model.tournaments.find((x) => x.id === 't1')?.lastFinalSyncAt).toBeGreaterThan(0);
-		expect(model.openIntents.map((i) => i.id)).toEqual(['i-failed', 'i-sent']);
-		expect(model.openIntents[0]!.lastError).toHaveLength(300);
 	});
 });
 
@@ -260,10 +222,10 @@ describe('audit', () => {
 });
 
 describe('adminFlagReports', () => {
-	it('lists reports with the account flags and the participant status', () => {
+	it('lists reports by display name with the account state and the participant status', () => {
 		liveWorld(t, 4);
-		t.db.$client.prepare("UPDATE user SET tos_violation = 1 WHERE lichess_id = 'u01'").run();
-		const report = (id: string, userId: string, status: string, at: number) =>
+		t.db.$client.prepare('UPDATE user SET disabled = 1 WHERE id = 1').run();
+		const report = (id: string, userId: number, status: string, at: number) =>
 			t.db
 				.insert(flagReport)
 				.values({
@@ -276,14 +238,15 @@ describe('adminFlagReports', () => {
 					createdAt: at
 				})
 				.run();
-		report('r1', 'u01', 'open', NOW);
-		report('r2', 'u02', 'false_positive', NOW + 1);
+		report('r1', 1, 'open', NOW);
+		report('r2', 2, 'false_positive', NOW + 1);
 		const model = adminFlagReports(t.db, {}, NOW);
 		expectJsonSafe(model);
 		expect(model.rows.map((r) => r.id)).toEqual(['r2', 'r1']);
 		expect(model.rows[1]).toMatchObject({
-			tosViolation: true,
-			disabled: false,
+			userId: 1,
+			name: 'U01',
+			disabled: true,
 			participantStatus: 'active',
 			note: 'note r1'
 		});
@@ -301,7 +264,7 @@ describe('adminSyncDashboard', () => {
 		addTournament(t.db, 'half', { startsAt: T0 + 61 * DAY });
 		t.db.$client
 			.prepare(
-				"INSERT INTO tournament_result (tournament_id, user_id, lichess_rank, fetched_at, final) VALUES ('half','u01',1,0,0)"
+				"INSERT INTO tournament_result (tournament_id, user_id, lichess_rank, fetched_at, final) VALUES ('half',1,1,0,0)"
 			)
 			.run();
 		t.db.insert(syncJob).values({ name: 'j', cadenceMs: 1000, nextRunAt: NOW }).run();
@@ -338,8 +301,8 @@ describe('adminSyncDashboard', () => {
 describe('adminFinalistReport', () => {
 	const game = (
 		id: string,
-		white: string,
-		black: string,
+		white: number,
+		black: number,
 		result: string,
 		clocks: number[] | null,
 		tournamentId = 't1'
@@ -349,8 +312,8 @@ describe('adminFinalistReport', () => {
 			.values({
 				id,
 				tournamentId,
-				whiteId: white,
-				blackId: black,
+				whiteId: String(white),
+				blackId: String(black),
 				result,
 				clocks,
 				accuracy: { [white]: 90 },
@@ -363,10 +326,10 @@ describe('adminFinalistReport', () => {
 		const ranked = (
 			t.db.$client
 				.prepare('SELECT user_id AS id FROM season_standing ORDER BY rank')
-				.all() as { id: string }[]
+				.all() as { id: number }[]
 		).map((r) => r.id);
-		const [a, b, c, d, e] = ranked as [string, string, string, string, string];
-		const [x, y] = ranked.slice(10) as [string, string];
+		const [a, b, c, d, e] = ranked as [number, number, number, number, number];
+		const [x, y] = ranked.slice(10) as [number, number];
 		const clocks = [17900, 17900, 17800, 17750, 17600, 17500];
 		for (let i = 0; i < 4; i++) {
 			game(`g${i}`, i % 2 ? b : a, i % 2 ? a : b, 'white', clocks, `t${(i % 5) + 1}`);
@@ -375,7 +338,7 @@ describe('adminFinalistReport', () => {
 		game('unknown-length', a, d, 'draw', null);
 		game('void', a, e, 'void', clocks);
 		game('outsider', x, y, 'white', clocks);
-		const net = (userId: string, id: string, hash: string | null) =>
+		const net = (userId: number, id: string, hash: string | null) =>
 			t.db
 				.insert(session)
 				.values({
@@ -401,7 +364,7 @@ describe('adminFinalistReport', () => {
 		expect(first.stats.moveTimeCount).toBeGreaterThan(0);
 		expect(first.stats.accuracy.games).toBeGreaterThan(0);
 		expect(report.sessionOverlaps).toEqual([
-			{ a: [a, b].sort()[0], b: [a, b].sort()[1], sharedHashes: ['net-a'] }
+			{ a: Math.min(a, b), b: Math.max(a, b), sharedHashes: ['net-a'] }
 		]);
 		expect(report.finalists.some((f) => f.userId === x)).toBe(false);
 		expect(adminFinalistReport(t.db, 'nope', NOW)).toBeNull();

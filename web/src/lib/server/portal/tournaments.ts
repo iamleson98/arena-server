@@ -12,7 +12,7 @@ import {
 	pagingOf,
 	phaseOf,
 	pickSeason,
-	playerRefs,
+	displayNames,
 	refOf,
 	resultCount,
 	seasonSummary
@@ -157,10 +157,10 @@ export function getTournament(
 		.offset(window.offset)
 		.all();
 	const ids = rows.map((r) => r.userId);
-	const refs = playerRefs(db, ids);
+	const refs = displayNames(db, ids);
 	const seasonRow = found.seasonId ? pickSeason(db, found.seasonId) : undefined;
 	// Points come from the official standings' breakdown (finished, finalised tournaments only).
-	const earned = new Map<string, BreakdownEntry>();
+	const earned = new Map<number, BreakdownEntry>();
 	if (seasonRow && ids.length > 0) {
 		for (const s of db
 			.select({ userId: seasonStanding.userId, breakdown: seasonStanding.breakdown })

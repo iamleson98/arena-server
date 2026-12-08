@@ -14,6 +14,7 @@ import {
 	spentEnrolCodeExists
 } from './store.ts';
 import { matchTotp, otpauthUri, TOTP_SECRET_BYTES } from './totp.ts';
+import { userActor } from '../../db/ids.ts';
 
 const PENDING_CONTEXT = 'admin-enrol';
 const EXPIRY_BYTES = 8;
@@ -37,7 +38,7 @@ const unpackPending = (
 			}
 		: null;
 
-type Who = { lichessId: string; accessEmail: string | null; now: number; key: Buffer };
+type Who = { userId: number; accessEmail: string | null; now: number; key: Buffer };
 
 export type EnrolStarted = {
 	secretBase32: string;
@@ -47,9 +48,12 @@ export type EnrolStarted = {
 	expiresAt: number;
 };
 
-const secretView = (secret: Uint8Array, lichessId: string, issuer: string) => {
+const secretView = (secret: Uint8Array, userId: number, issuer: string) => {
 	const secretBase32 = base32Encode(secret);
-	return { secretBase32, otpauthUri: otpauthUri({ secretBase32, account: lichessId, issuer }) };
+	return {
+		secretBase32,
+		otpauthUri: otpauthUri({ secretBase32, account: `user-${userId}`, issuer })
+	};
 };
 
 export type BeginEnrol =
@@ -62,23 +66,23 @@ export type BeginEnrol =
  * the page posts back with the first code. A lost page costs a new code from the CLI.
  */
 export function beginEnrol(db: Db, input: Who & { code: string; issuer: string }): BeginEnrol {
-	const { lichessId, accessEmail, now, key } = input;
+	const { userId, accessEmail, now, key } = input;
 	return db.transaction(
 		(tx): BeginEnrol => {
 			const refuse = (reason: string) =>
 				auditAdminAuth(tx, {
 					at: now,
-					actor: lichessId,
+					actor: userActor(userId),
 					action: 'admin.enrol.refused',
-					target: lichessId,
+					target: userActor(userId),
 					accessEmail,
 					payload: { reason }
 				});
-			if (getTotp(tx, lichessId)) {
+			if (getTotp(tx, userId)) {
 				refuse('already_enrolled');
 				return { ok: false, reason: 'already_enrolled' };
 			}
-			const consumed = consumeEnrolCode(tx, { lichessId, code: input.code, now });
+			const consumed = consumeEnrolCode(tx, { userId, code: input.code, now });
 			if (!consumed.ok) {
 				refuse(consumed.reason);
 				return { ok: false, reason: 'invalid_code' };
@@ -86,27 +90,25 @@ export function beginEnrol(db: Db, input: Who & { code: string; issuer: string }
 			// every other code row of the account goes: an older pending enrolment (its spent code
 			// row) is cancelled, so only the newest enrolment can finish
 			tx.delete(adminEnrolCode)
-				.where(
-					and(eq(adminEnrolCode.userId, lichessId), ne(adminEnrolCode.id, consumed.id))
-				)
+				.where(and(eq(adminEnrolCode.userId, userId), ne(adminEnrolCode.id, consumed.id)))
 				.run();
 			const secret = randomBytes(TOTP_SECRET_BYTES);
 			const expiresAt = now + ENROL_CODE_TTL_MS;
 			auditAdminAuth(tx, {
 				at: now,
-				actor: lichessId,
+				actor: userActor(userId),
 				action: 'admin.enrol.begin',
-				target: lichessId,
+				target: userActor(userId),
 				accessEmail
 			});
 			return {
 				ok: true,
-				...secretView(secret, lichessId, input.issuer),
+				...secretView(secret, userId, input.issuer),
 				pending: sealBytes(
 					packPending(expiresAt, secret, consumed.id),
 					key,
 					PENDING_CONTEXT,
-					lichessId
+					userId
 				),
 				expiresAt
 			};
@@ -129,34 +131,32 @@ export function completeEnrol(
 	db: Db,
 	input: Who & { pending: string; code: string; sessionId: string; verifiedForMs: number }
 ): CompleteEnrol {
-	const { lichessId, accessEmail, now, key } = input;
+	const { userId, accessEmail, now, key } = input;
 	return db.transaction(
 		(tx): CompleteEnrol => {
 			const fail = (reason: string, result: CompleteEnrol): CompleteEnrol => {
 				auditAdminAuth(tx, {
 					at: now,
-					actor: lichessId,
+					actor: userActor(userId),
 					action: 'admin.enrol.failure',
-					target: lichessId,
+					target: userActor(userId),
 					accessEmail,
 					payload: { reason }
 				});
 				return result;
 			};
-			if (!hasLiveSession(tx, input.sessionId, lichessId, now)) {
+			if (!hasLiveSession(tx, input.sessionId, userId, now)) {
 				return fail('session_gone', { ok: false, reason: 'session_gone' });
 			}
-			const pending = unpackPending(
-				openBytes(input.pending, key, PENDING_CONTEXT, lichessId)
-			);
+			const pending = unpackPending(openBytes(input.pending, key, PENDING_CONTEXT, userId));
 			if (!pending) return fail('bad_blob', { ok: false, reason: 'expired' });
 			if (pending.expiresAt <= now) return fail('expired', { ok: false, reason: 'expired' });
 			// a reset (or anything else that removed the spent code) cancels the pending enrolment
-			if (!spentEnrolCodeExists(tx, pending.codeId, lichessId)) {
+			if (!spentEnrolCodeExists(tx, pending.codeId, userId)) {
 				return fail('cancelled', { ok: false, reason: 'expired' });
 			}
 			const { secret } = pending;
-			if (getTotp(tx, lichessId)) {
+			if (getTotp(tx, userId)) {
 				return fail('already_enrolled', { ok: false, reason: 'already_enrolled' });
 			}
 			const step = matchTotp(secret, input.code, now, 0);
@@ -164,8 +164,8 @@ export function completeEnrol(
 
 			tx.insert(adminTotp)
 				.values({
-					userId: lichessId,
-					secretEnc: sealTotpSecret(secret, key, lichessId),
+					userId,
+					secretEnc: sealTotpSecret(secret, key, userId),
 					lastStep: step,
 					failedCount: 0,
 					lockedUntil: null,
@@ -178,9 +178,9 @@ export function completeEnrol(
 			if (rotated === null) throw new Error('the session to rotate disappeared');
 			auditAdminAuth(tx, {
 				at: now,
-				actor: lichessId,
+				actor: userActor(userId),
 				action: 'admin.enrol.complete',
-				target: lichessId,
+				target: userActor(userId),
 				accessEmail,
 				payload: { verifiedUntil: rotated.adminVerifiedUntil }
 			});
@@ -196,11 +196,11 @@ export function completeEnrol(
  */
 export function peekEnrol(input: Who & { pending: string; issuer: string }): EnrolStarted | null {
 	const pending = unpackPending(
-		openBytes(input.pending, input.key, PENDING_CONTEXT, input.lichessId)
+		openBytes(input.pending, input.key, PENDING_CONTEXT, input.userId)
 	);
 	if (!pending || pending.expiresAt <= input.now) return null;
 	return {
-		...secretView(pending.secret, input.lichessId, input.issuer),
+		...secretView(pending.secret, input.userId, input.issuer),
 		pending: input.pending,
 		expiresAt: pending.expiresAt
 	};

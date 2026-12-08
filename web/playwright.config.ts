@@ -29,7 +29,8 @@ export default defineConfig({
 			ORIGIN: `http://127.0.0.1:${PORT}`,
 			DATABASE_PATH: './data/e2e.db',
 			AUTH_INSECURE_DEV_COOKIES: 'true',
-			ADMIN_LICHESS_IDS: 'demo_admin',
+			MAIL_OUTBOX_DIR: './data/e2e-outbox',
+			ADMIN_USER_IDS: '1',
 			ADMIN_SECRET_KEY: 'ZGVtby1hZG1pbi1zZWNyZXQta2V5LTMyLWJ5dGVzISE='
 		},
 		url: `http://127.0.0.1:${PORT}/healthz`,

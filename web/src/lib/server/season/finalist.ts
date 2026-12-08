@@ -3,8 +3,8 @@
 export interface FinalistGame {
 	id: string;
 	tournamentId: string;
-	whiteId: string;
-	blackId: string;
+	whiteId: number;
+	blackId: number;
 	result: 'white' | 'black' | 'draw';
 	/** Full moves played. */
 	moves: number;
@@ -17,12 +17,12 @@ export interface FinalistGame {
 }
 
 export interface SessionNetHash {
-	userId: string;
+	userId: number;
 	hash: string;
 }
 
 export interface FinalistInput {
-	finalists: readonly string[];
+	finalists: readonly number[];
 	games: readonly FinalistGame[];
 	sessionNets: readonly SessionNetHash[];
 	/** Thresholds; defaults 3 games, 10 moves, 30 000 ms. */
@@ -32,12 +32,12 @@ export interface FinalistInput {
 }
 
 export interface OpponentCount {
-	opponentId: string;
+	opponentId: number;
 	games: number;
 }
 
 export interface ShortWinGroup {
-	loserId: string;
+	loserId: number;
 	gameIds: readonly string[];
 }
 
@@ -49,7 +49,7 @@ export interface AccuracySummary {
 }
 
 export interface FinalistStats {
-	userId: string;
+	userId: number;
 	games: number;
 	tournaments: number;
 	/** Opponents met in at least `pairMinGames` games, most frequent first. */
@@ -67,14 +67,14 @@ export interface FinalistStats {
 }
 
 export interface CommonOpponents {
-	a: string;
-	b: string;
-	opponentIds: readonly string[];
+	a: number;
+	b: number;
+	opponentIds: readonly number[];
 }
 
 export interface SessionOverlap {
-	a: string;
-	b: string;
+	a: number;
+	b: number;
 	sharedHashes: readonly string[];
 }
 
@@ -87,6 +87,7 @@ export interface FinalistReport {
 }
 
 const cmp = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+const byId = (a: number, b: number): number => a - b;
 
 function validGame(g: FinalistGame): boolean {
 	const times = g.moveTimesMs ? [...g.moveTimesMs.white, ...g.moveTimesMs.black] : [];
@@ -113,15 +114,15 @@ function summariseAccuracy(values: readonly number[]): AccuracySummary {
 }
 
 function statsFor(
-	userId: string,
+	userId: number,
 	games: readonly FinalistGame[],
 	shortMoves: number,
 	shortMs: number,
 	pairMinGames: number
 ): FinalistStats {
-	const opponents = new Map<string, number>();
+	const opponents = new Map<number, number>();
 	const tournaments = new Set<string>();
-	const shortWins = new Map<string, string[]>();
+	const shortWins = new Map<number, string[]>();
 	const times: number[] = [];
 	const accuracies: number[] = [];
 	for (const g of games) {
@@ -142,7 +143,7 @@ function statsFor(
 	}
 	const ranked: OpponentCount[] = [...opponents]
 		.map(([opponentId, count]) => ({ opponentId, games: count }))
-		.sort((a, b) => b.games - a.games || cmp(a.opponentId, b.opponentId));
+		.sort((a, b) => b.games - a.games || byId(a.opponentId, b.opponentId));
 	const top = ranked[0] ?? null;
 	const mean = times.length > 0 ? times.reduce((s, t) => s + t, 0) / times.length : null;
 	const variance =
@@ -158,7 +159,7 @@ function statsFor(
 		mostFrequentShare: top && games.length > 0 ? top.games / games.length : 0,
 		shortWins: [...shortWins]
 			.map(([loserId, gameIds]) => ({ loserId, gameIds: [...gameIds].sort(cmp) }))
-			.sort((a, b) => b.gameIds.length - a.gameIds.length || cmp(a.loserId, b.loserId)),
+			.sort((a, b) => b.gameIds.length - a.gameIds.length || byId(a.loserId, b.loserId)),
 		moveTimeCount: times.length,
 		moveTimeMeanMs: mean,
 		moveTimeVarianceMs2: variance,
@@ -177,9 +178,9 @@ export function finalistStats(input: FinalistInput): FinalistReport {
 		if (!ok) skipped.push(g.id);
 		return ok;
 	});
-	const finalists = [...new Set(input.finalists)].sort(cmp);
+	const finalists = [...new Set(input.finalists)].sort(byId);
 
-	const opponentsOf = new Map<string, Set<string>>();
+	const opponentsOf = new Map<number, Set<number>>();
 	const stats: FinalistStats[] = finalists.map((userId) => {
 		const mine = games.filter((g) => g.whiteId === userId || g.blackId === userId);
 		opponentsOf.set(
@@ -189,7 +190,7 @@ export function finalistStats(input: FinalistInput): FinalistReport {
 		return statsFor(userId, mine, shortMoves, shortMs, pairMinGames);
 	});
 
-	const hashesOf = new Map<string, Set<string>>();
+	const hashesOf = new Map<number, Set<string>>();
 	for (const s of input.sessionNets) {
 		const set = hashesOf.get(s.userId);
 		if (set) set.add(s.hash);
@@ -203,9 +204,9 @@ export function finalistStats(input: FinalistInput): FinalistReport {
 			const a = finalists[i];
 			const b = finalists[j];
 			if (a === undefined || b === undefined) continue;
-			const oa = opponentsOf.get(a) ?? new Set<string>();
-			const ob = opponentsOf.get(b) ?? new Set<string>();
-			const common = [...oa].filter((o) => ob.has(o) && o !== a && o !== b).sort(cmp);
+			const oa = opponentsOf.get(a) ?? new Set<number>();
+			const ob = opponentsOf.get(b) ?? new Set<number>();
+			const common = [...oa].filter((o) => ob.has(o) && o !== a && o !== b).sort(byId);
 			if (common.length > 0) commonOpponents.push({ a, b, opponentIds: common });
 			const ha = hashesOf.get(a) ?? new Set<string>();
 			const hb = hashesOf.get(b) ?? new Set<string>();

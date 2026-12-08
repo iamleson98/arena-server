@@ -31,7 +31,7 @@ const PLAYERS = 600;
 const TOURNAMENTS = 16;
 
 let t: TestDb;
-let users: string[];
+let users: number[];
 
 beforeAll(() => {
 	t = tempDb();

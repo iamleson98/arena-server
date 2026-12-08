@@ -77,7 +77,7 @@ export async function accessGate(
 export function accessEmailPolicy(
 	env: Env = process.env,
 	now: number = Date.now()
-): ReadonlyMap<string, string> | undefined {
+): ReadonlyMap<number, string> | undefined {
 	return accessGateSettings(env, now).mode === 'on'
 		? accessEmails(env, adminIds(env))
 		: undefined;

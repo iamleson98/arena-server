@@ -44,7 +44,7 @@ export default defineConfig({
 			DATABASE_PATH: DB,
 			E2E_DB: DB,
 			AUTH_INSECURE_DEV_COOKIES: 'true',
-			ADMIN_LICHESS_IDS: 'demo_admin',
+			ADMIN_USER_IDS: '1',
 			ADMIN_SECRET_KEY: 'ZGVtby1hZG1pbi1zZWNyZXQta2V5LTMyLWJ5dGVzISE='
 		},
 		url: `http://127.0.0.1:${PORT}/healthz`,

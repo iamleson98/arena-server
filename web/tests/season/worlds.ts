@@ -45,7 +45,6 @@ export const worldArb = fc
 					'dq',
 					'removed'
 				),
-				tos: flagArb,
 				disabled: flagArb,
 				history: fc.array(
 					fc.record({
@@ -83,10 +82,9 @@ export const worldArb = fc
 	})
 	.map((spec): ScoringInput => {
 		const participants: ParticipantInput[] = spec.users.map((u, i) => ({
-			userId: `u${String(i).padStart(2, '0')}`,
+			userId: i + 1,
 			status: u.status,
 			joinedAt: T0 + i,
-			tosViolation: u.tos,
 			disabled: u.disabled,
 			ratingHistory: u.history.map((h): RatingPoint => ({
 				perf: 'blitz',
@@ -145,7 +143,7 @@ export const run = (input: ScoringInput): Standings => {
 	return res.value;
 };
 
-export const pointsByUser = (s: Standings): Map<string, number> =>
+export const pointsByUser = (s: Standings): Map<number, number> =>
 	new Map(s.rows.map((r) => [r.userId, r.pointsNum]));
 
 export const permute = <T>(items: readonly T[], keys: readonly number[]): T[] =>

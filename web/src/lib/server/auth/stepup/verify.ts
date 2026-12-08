@@ -9,6 +9,7 @@ import { LOCKOUT_WINDOW_MS, MAX_LOCKOUTS, PERMANENT_LOCK, lockoutsSince } from '
 import { openStoredTotpSecret, sealTotpSecret } from './secret-box.ts';
 import { getTotp, hasLiveSession, LOCKOUT_MS, MAX_FAILURES } from './store.ts';
 import { matchTotp } from './totp.ts';
+import { userActor } from '../../db/ids.ts';
 
 export type CodeFailure = {
 	ok: false;
@@ -24,7 +25,7 @@ export type StepUpResult =
 	{ ok: true; session: RotatedSession; verifiedUntil: number } | CodeFailure;
 
 type Check = {
-	lichessId: string;
+	userId: number;
 	sessionId: string;
 	code: string;
 	accessEmail: string | null;
@@ -50,23 +51,23 @@ function checkCode(
 	tx: Conn,
 	input: Check
 ): { ok: true; step: number; resealed: boolean } | CodeFailure {
-	const { lichessId, sessionId, accessEmail, now } = input;
+	const { userId, sessionId, accessEmail, now } = input;
 	const note = (action: AdminAuthAction, payload?: Record<string, unknown>) =>
 		auditAdminAuth(tx, {
 			at: now,
-			actor: lichessId,
+			actor: userActor(userId),
 			action,
-			target: lichessId,
+			target: userActor(userId),
 			accessEmail,
 			payload
 		});
 
-	const row = getTotp(tx, lichessId);
+	const row = getTotp(tx, userId);
 	if (!row) {
 		note('admin.stepup.refused', { reason: 'not_enrolled' });
 		return { ok: false, reason: 'not_enrolled' };
 	}
-	if (!hasLiveSession(tx, sessionId, lichessId, now)) {
+	if (!hasLiveSession(tx, sessionId, userId, now)) {
 		note('admin.stepup.refused', { reason: 'session_gone' });
 		return { ok: false, reason: 'session_gone' };
 	}
@@ -81,7 +82,7 @@ function checkCode(
 	const opened = openStoredTotpSecret(
 		row.secretEnc,
 		{ current: input.key, previous: input.previousKey },
-		lichessId
+		userId
 	);
 	if (!opened) {
 		// the wrong ADMIN_SECRET_KEY is the operator's problem, not a failed attempt
@@ -99,11 +100,9 @@ function checkCode(
 				lastStep: step,
 				failedCount: 0,
 				lockedUntil: null,
-				...(opened.reseal
-					? { secretEnc: sealTotpSecret(secret, input.key, lichessId) }
-					: {})
+				...(opened.reseal ? { secretEnc: sealTotpSecret(secret, input.key, userId) } : {})
 			})
-			.where(and(eq(adminTotp.userId, lichessId), lt(adminTotp.lastStep, step)))
+			.where(and(eq(adminTotp.userId, userId), lt(adminTotp.lastStep, step)))
 			.run();
 		if (spent.changes === 1) return { ok: true, step, resealed: opened.reseal };
 	}
@@ -111,7 +110,7 @@ function checkCode(
 	const counted = tx
 		.update(adminTotp)
 		.set({ failedCount: sql`${adminTotp.failedCount} + 1` })
-		.where(eq(adminTotp.userId, lichessId))
+		.where(eq(adminTotp.userId, userId))
 		.returning({ failedCount: adminTotp.failedCount })
 		.get();
 	const attempts = counted?.failedCount ?? MAX_FAILURES;
@@ -122,12 +121,12 @@ function checkCode(
 		return { ok: false, reason: 'invalid_code' };
 	}
 
-	const lockouts = lockoutsSince(tx, lichessId, now - LOCKOUT_WINDOW_MS) + 1;
+	const lockouts = lockoutsSince(tx, userId, now - LOCKOUT_WINDOW_MS) + 1;
 	const permanent = lockouts >= MAX_LOCKOUTS;
 	const lockedUntil = permanent ? PERMANENT_LOCK : now + LOCKOUT_MS;
 	tx.update(adminTotp)
 		.set({ failedCount: 0, lockedUntil })
-		.where(eq(adminTotp.userId, lichessId))
+		.where(eq(adminTotp.userId, userId))
 		.run();
 	revokeSession(tx, sessionId);
 	note('admin.stepup.lockout', {
@@ -162,9 +161,9 @@ export function verifyStepUp(db: Db, input: Check & { verifiedForMs: number }): 
 			if (rotated === null) throw new Error('the session to rotate disappeared');
 			auditAdminAuth(tx, {
 				at: input.now,
-				actor: input.lichessId,
+				actor: userActor(input.userId),
 				action: 'admin.stepup.success',
-				target: input.lichessId,
+				target: userActor(input.userId),
 				accessEmail: input.accessEmail,
 				payload: {
 					verifiedUntil: rotated.adminVerifiedUntil,
@@ -197,9 +196,9 @@ export function verifyFreshCode(
 			if (!checked.ok) return checked;
 			auditAdminAuth(tx, {
 				at: input.now,
-				actor: input.lichessId,
+				actor: userActor(input.userId),
 				action: 'admin.code.success',
-				target: input.lichessId,
+				target: userActor(input.userId),
 				accessEmail: input.accessEmail,
 				payload: { purpose: input.purpose, ...(checked.resealed ? { resealed: true } : {}) }
 			});

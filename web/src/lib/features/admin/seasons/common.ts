@@ -55,22 +55,6 @@ export const REGISTRATION_KEYS = {
 	invite_only: 'adminseason.registration.invite_only'
 } as const satisfies Record<string, TranslationKey>;
 
-export const INTENT_STATUS_KEYS = {
-	planned: 'adminseason.intent.planned',
-	sent: 'adminseason.intent.sent',
-	confirmed: 'adminseason.intent.confirmed',
-	failed: 'adminseason.intent.failed',
-	abandoned: 'adminseason.intent.abandoned'
-} as const satisfies Record<string, TranslationKey>;
-
-export const INTENT_STATUS_TONE: Record<string, Tone> = {
-	planned: 'warn',
-	sent: 'warn',
-	confirmed: 'ok',
-	failed: 'bad',
-	abandoned: 'bad'
-};
-
 export const INVITE_STATE_KEYS = {
 	active: 'adminseason.invites.state.active',
 	revoked: 'adminseason.invites.state.revoked',
@@ -140,7 +124,3 @@ export function pageHref(
 	const text = query.toString();
 	return text === '' ? path : `${path}?${text}`;
 }
-
-/** The Lichess page of a tournament (arena or swiss). */
-export const lichessTournamentUrl = (kind: 'arena' | 'swiss', lichessId: string): string =>
-	`https://lichess.org/${kind === 'swiss' ? 'swiss' : 'tournament'}/${encodeURIComponent(lichessId)}`;

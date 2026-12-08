@@ -1,9 +1,10 @@
 // Pure parts of the signed-in player's client state.
 
+/** The signed-in player as the browser sees it: the public name, never the user id. */
 export interface MeUser {
-	lichessId: string;
-	username: string;
-	title: string | null;
+	displayName: string;
+	/** A proven email address: needed before rated play. */
+	emailVerified: boolean;
 }
 
 export type Participation = 'unknown' | 'none' | 'pending' | 'active';

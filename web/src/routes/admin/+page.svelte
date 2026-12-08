@@ -5,7 +5,7 @@
 	import Panel from '#lib/components/admin/Panel.svelte';
 	import RefreshButton from '#lib/components/admin/RefreshButton.svelte';
 	import StatusPill from '#lib/components/admin/StatusPill.svelte';
-	import { counters, jobState, tokenState } from '#lib/features/admin/dashboard/model.js';
+	import { counters, jobState } from '#lib/features/admin/dashboard/model.js';
 	import { adminHref, formatIct, spanOf } from '#lib/features/admin/format.js';
 	import { formatInt } from '#lib/features/format.js';
 	import { useI18n, type TranslationKey } from '#lib/i18n/index.js';
@@ -16,7 +16,6 @@
 	const { t, locale } = useI18n();
 
 	const tiles = $derived(counters(data.counts));
-	const token = $derived(tokenState(data.sync.tokenStatus));
 	const span = (ms: number) => {
 		const s = spanOf(ms);
 		return t(`admin.unit.${s.unit}` as TranslationKey, { n: s.value });
@@ -73,20 +72,6 @@
 			<dl class="grid grid-cols-[auto_1fr] items-center gap-x-4 gap-y-2 text-sm">
 				<dt class="text-text-muted">{t('admin.sync.engine')}</dt>
 				<dd>{data.sync.message}</dd>
-				<dt class="text-text-muted">{t('admin.sync.token')}</dt>
-				<dd><StatusPill tone={token.tone}>{t(token.label)}</StatusPill></dd>
-				<dt class="text-text-muted">{t('admin.sync.lane')}</dt>
-				<dd>
-					{#if data.sync.lanePausedUntil && data.sync.lanePausedUntil > data.serverNow}
-						<StatusPill tone="warn">
-							{t('admin.sync.lanePaused', {
-								time: formatIct(data.sync.lanePausedUntil, locale)
-							})}
-						</StatusPill>
-					{:else}
-						<StatusPill tone="ok">{t('admin.sync.laneOpen')}</StatusPill>
-					{/if}
-				</dd>
 			</dl>
 			{#if data.sync.jobs.length === 0}
 				<EmptyNote text={t('admin.sync.noJobs')} />
@@ -107,13 +92,6 @@
 						</li>
 					{/each}
 				</ul>
-			{/if}
-			{#if data.sync.blockedTournaments.length + data.sync.finalizeFailures.length > 0}
-				<p class="text-warn mt-3 text-sm font-semibold" role="status">
-					{t('admin.dash.sync.attention', {
-						n: data.sync.blockedTournaments.length + data.sync.finalizeFailures.length
-					})}
-				</p>
 			{/if}
 		</Panel>
 
@@ -167,13 +145,6 @@
 									)}
 								</p>
 							{/each}
-							{#if season.freshness.staleProfiles > 0}
-								<p class="text-warn">
-									{t('admin.dash.seasons.staleProfiles', {
-										n: season.freshness.staleProfiles
-									})}
-								</p>
-							{/if}
 						</li>
 					{/each}
 				</ul>

@@ -12,10 +12,7 @@ import {
 	leaveSeason,
 	withdrawAppeal
 } from '#lib/server/participation/index.js';
-import { organizerContext } from '#lib/server/organizer/context.js';
-import { applyRemovalFollowUps } from '#lib/server/participation/followups.js';
 import { appealSeasonRow, joinSeasonRow, participantSeasonRow } from './seasons.server.js';
-import { requestProfileRecheck } from '#lib/server/sync/jobs/userProfiles.js';
 import { suiParseFormData } from '#lib/sui/form/kit.js';
 import type { JoinErrorCode } from './types.js';
 
@@ -28,8 +25,7 @@ import type { JoinErrorCode } from './types.js';
 export const accountLimits = {
 	join: createRateLimiter({ capacity: 8, refillPerSecond: 0.1 }),
 	leave: createRateLimiter({ capacity: 4, refillPerSecond: 0.05 }),
-	appeal: createRateLimiter({ capacity: 5, refillPerSecond: 0.02 }),
-	recheck: createRateLimiter({ capacity: 6, refillPerSecond: 0.05 })
+	appeal: createRateLimiter({ capacity: 5, refillPerSecond: 0.02 })
 } as const;
 
 type Event = Pick<RequestEvent, 'locals' | 'request' | 'params'>;
@@ -52,8 +48,7 @@ const STATUS: Partial<Record<JoinErrorCode, number>> = {
 	not_allowed: 409,
 	already_open: 409,
 	not_open: 409,
-	not_eligible: 422,
-	profile_refresh_needed: 409
+	not_eligible: 422
 };
 
 function refuse(
@@ -77,7 +72,7 @@ function refuse(
 }
 
 type Gate =
-	| { ok: true; userId: string; now: number; seasonId: string }
+	| { ok: true; userId: number; now: number; seasonId: string }
 	| { ok: false; failure: ActionFailure<ActionFailureData> };
 
 type Subject = 'join' | 'participant' | 'appeal';
@@ -86,7 +81,7 @@ function gate(event: Event, limiter: keyof typeof accountLimits, subject: Subjec
 	const user = event.locals.user;
 	if (!user) return { ok: false, failure: refuse(event, 'unauthenticated') };
 	const now = Date.now();
-	const taken = accountLimits[limiter].take(user.lichessId, now);
+	const taken = accountLimits[limiter].take(String(user.id), now);
 	if (!taken.ok) {
 		return {
 			ok: false,
@@ -97,15 +92,15 @@ function gate(event: Event, limiter: keyof typeof accountLimits, subject: Subjec
 		subject === 'join'
 			? joinSeasonRow(db())
 			: subject === 'appeal'
-				? appealSeasonRow(db(), user.lichessId)
-				: participantSeasonRow(db(), user.lichessId);
+				? appealSeasonRow(db(), user.id)
+				: participantSeasonRow(db(), user.id);
 	if (!season) {
 		return {
 			ok: false,
 			failure: refuse(event, subject === 'appeal' ? 'not_in_review' : 'unknown_season')
 		};
 	}
-	return { ok: true, userId: user.lichessId, now, seasonId: season.id };
+	return { ok: true, userId: user.id, now, seasonId: season.id };
 }
 
 const messages = (locale: Locale) => ({
@@ -163,35 +158,14 @@ export async function accept(event: Event) {
 	return result.ok ? { ok: true as const } : refuse(event, result.error);
 }
 
-/**
- * Leave the season (status `removed`). The upcoming tournaments' allow-lists are refreshed through
- * the organizer when the sync engine runs in this process (`refreshed`); otherwise the queued
- * `kick_member` intent and the next allow-list sweep finish the job (`queued`), which is not an error.
- */
+/** Leave the season (status `removed`, reason `left`). */
 export async function leave(event: Event) {
 	const parsed = suiParseFormData(leaveSchema, await event.request.formData());
 	if (!parsed.ok) return invalid(event, parsed.errors);
 	const g = gate(event, 'leave', 'participant');
 	if (!g.ok) return g.failure;
 	const result = leaveSeason(db(), { seasonId: g.seasonId, userId: g.userId }, g.now);
-	if (!result.ok) return refuse(event, result.error);
-	const organizer = organizerContext();
-	if (!organizer.ok) return { ok: true as const, followUp: 'queued' as const };
-	try {
-		await applyRemovalFollowUps(db(), organizer.ctx, result.followUp, g.userId);
-		return { ok: true as const, followUp: 'refreshed' as const };
-	} catch {
-		// the player is out either way; the queued intent and the next sweep catch up
-		return { ok: true as const, followUp: 'queued' as const };
-	}
-}
-
-/** Ask for a fresh profile read when the mirror is too old for an eligibility decision. */
-export function recheck(event: Event) {
-	const g = gate(event, 'recheck', 'join');
-	if (!g.ok) return g.failure;
-	db().transaction((tx) => requestProfileRecheck(tx, g.userId, g.now));
-	return { ok: true as const };
+	return result.ok ? { ok: true as const } : refuse(event, result.error);
 }
 
 export async function appeal(event: Event) {

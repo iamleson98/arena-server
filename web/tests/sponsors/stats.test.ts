@@ -10,7 +10,7 @@ import {
 	flushSponsorStats,
 	utcDay
 } from '../../src/lib/server/sponsors/stats.ts';
-import { REGISTERED_JOBS } from '../../src/lib/server/sync/jobs/index.ts';
+import { REGISTERED_JOBS } from '../../src/lib/server/sync/jobs.ts';
 import type { JobContext } from '../../src/lib/server/sync/types.ts';
 import { tempDb, type TestDb } from '../standings/world.ts';
 

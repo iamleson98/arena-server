@@ -31,7 +31,7 @@ export const GET: RequestHandler = ({ locals, getClientAddress }) => {
 	const limit = takeAll(
 		[
 			[authLimits.meIp, key],
-			...(user ? [[authLimits.meUser, user.lichessId] as const] : []),
+			...(user ? [[authLimits.meUser, String(user.id)] as const] : []),
 			[authLimits.meGlobal, GLOBAL]
 		],
 		now
@@ -41,7 +41,7 @@ export const GET: RequestHandler = ({ locals, getClientAddress }) => {
 	return json(
 		{
 			authenticated: user !== null,
-			user: user && { lichessId: user.lichessId, username: user.username, title: user.title },
+			user: user && { displayName: user.displayName, emailVerified: user.emailVerified },
 			roles: user?.roles ?? [],
 			permissions: user?.permissions ?? [],
 			season: null,

@@ -1,4 +1,4 @@
-import { accept, join, recheck } from '#lib/features/account/actions.server.js';
+import { accept, join } from '#lib/features/account/actions.server.js';
 import { parseRules } from '#lib/features/rules/markdown.js';
 import { DEFAULT_LOCALE, isLocale } from '#lib/i18n/locales.js';
 import { db } from '#lib/server/db/index.js';
@@ -22,4 +22,4 @@ export const load: PageServerLoad = ({ params }) => {
 	};
 };
 
-export const actions: Actions = { join, accept, recheck };
+export const actions: Actions = { join, accept };

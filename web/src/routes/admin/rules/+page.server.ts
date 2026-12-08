@@ -6,6 +6,7 @@ import { publishRulesSchema } from '#lib/schemas/admin-rules.js';
 import { requireAdmin } from '#lib/server/auth/roles.js';
 import { adminPageLang } from '#lib/server/auth/stepup/page.js';
 import { db } from '#lib/server/db/index.js';
+import { userActor } from '#lib/server/db/ids.js';
 import { rulesVersion } from '#lib/server/db/schema.js';
 import { publishRulesVersion, versionNumber } from '#lib/server/participation/index.js';
 import { suiParseFormData } from '#lib/sui/form/kit.js';
@@ -72,7 +73,7 @@ export const actions: Actions = {
 				effectiveAt: effectiveAt ?? now,
 				material: parsed.data.material
 			},
-			user.lichessId,
+			userActor(user.id),
 			now
 		);
 		if (result.ok) return { ok: true, version: result.version };

@@ -2,10 +2,10 @@ import { describe, expect, it } from 'vitest';
 import {
 	allPass,
 	anyFail,
+	requirementsOf,
 	revealedRows,
 	stageIndex,
 	stageOf,
-	teamState,
 	tickDelay
 } from '../../src/lib/features/join/steps.ts';
 import type {
@@ -20,27 +20,18 @@ const item = (key: EligibilityItem['key'], status: EligibilityItem['status']): E
 	need: 1,
 	have: 1
 });
-const passing = [
-	item('accountAge', 'pass'),
-	item('ratedGames', 'pass'),
-	item('goodStanding', 'pass'),
-	item('rulesAccepted', 'unknown')
-];
+const passing = [item('goodStanding', 'pass'), item('rulesAccepted', 'unknown')];
 const mine = (over: Partial<ParticipationSummary> = {}): ParticipationSummary => ({
 	status: 'active',
-	band: 'B',
-	bandProvisional: false,
-	ratingAtJoin: 1500,
 	rulesVersionAccepted: 'v1',
 	needsReacceptance: false,
-	inTeam: false,
-	nextStep: 'participation.next.join_team',
+	nextStep: 'participation.next.play',
 	...over
 });
 const view = (over: Partial<ParticipationView> = {}): ParticipationView => ({
 	serverNow: 1,
 	authenticated: true,
-	user: { lichessId: 'a', username: 'A', title: null },
+	user: { name: 'A' },
 	season: {
 		id: 's',
 		name: 'S',
@@ -49,11 +40,9 @@ const view = (over: Partial<ParticipationView> = {}): ParticipationView => ({
 		startsAt: 0,
 		endsAt: 2,
 		reviewEndsAt: null,
-		joinable: true,
-		teamUrl: null
+		joinable: true
 	},
 	participation: null,
-	profileFresh: true,
 	eligibility: passing,
 	rulesVersion: 'v1',
 	inviteRequired: false,
@@ -73,30 +62,31 @@ describe('join flow stages', () => {
 		expect(stageOf({ view: undefined, checked: true })).toBe('signin');
 	});
 
-	it('walks sign in -> eligibility -> rules -> team -> done', () => {
+	it('walks sign in -> eligibility -> rules -> approval -> done', () => {
 		expect(stageOf({ view: view(), checked: false })).toBe('eligibility');
 		expect(stageOf({ view: view(), checked: true })).toBe('rules');
 		expect(
 			stageOf({ view: view({ participation: mine({ status: 'pending' }) }), checked: true })
-		).toBe('team');
-		expect(stageOf({ view: view({ participation: mine() }), checked: false })).toBe('team');
-		expect(
-			stageOf({ view: view({ participation: mine({ inTeam: true }) }), checked: false })
-		).toBe('done');
+		).toBe('approval');
+		expect(stageOf({ view: view({ participation: mine() }), checked: false })).toBe('done');
 	});
 
 	it('does not reach the rules while a requirement fails or is unknown', () => {
-		const failing = view({ eligibility: [item('accountAge', 'fail'), ...passing.slice(1)] });
-		const unknown = view({ eligibility: [item('accountAge', 'unknown'), ...passing.slice(1)] });
+		const failing = view({ eligibility: [item('goodStanding', 'fail'), ...passing.slice(1)] });
+		const unknown = view({
+			eligibility: [item('goodStanding', 'unknown'), ...passing.slice(1)]
+		});
 		expect(stageOf({ view: failing, checked: true })).toBe('eligibility');
 		expect(stageOf({ view: unknown, checked: true })).toBe('eligibility');
 		expect(anyFail(failing.eligibility)).toBe(true);
 		expect(allPass(unknown.eligibility)).toBe(false);
 		expect(allPass(passing)).toBe(true);
+		// the rules row is the next step, not a requirement
+		expect(requirementsOf(passing).map((i) => i.key)).toEqual(['goodStanding']);
 	});
 
 	it('goes back to the rules when a material version needs accepting again', () => {
-		const v = view({ participation: mine({ inTeam: true, needsReacceptance: true }) });
+		const v = view({ participation: mine({ needsReacceptance: true }) });
 		expect(stageOf({ view: v, checked: false })).toBe('rules');
 	});
 
@@ -113,17 +103,10 @@ describe('join flow stages', () => {
 
 	it('reports the stepper position', () => {
 		expect(
-			['signin', 'eligibility', 'rules', 'team', 'done'].map((s) => stageIndex(s as never))
+			['signin', 'eligibility', 'rules', 'approval', 'done'].map((s) =>
+				stageIndex(s as never)
+			)
 		).toEqual([0, 1, 2, 3, 4]);
-	});
-
-	it('tells approval from team membership', () => {
-		expect(teamState(view({ participation: mine({ status: 'pending' }) }))).toBe(
-			'awaiting_approval'
-		);
-		expect(teamState(view({ participation: mine() }))).toBe('awaiting_team');
-		expect(teamState(view({ participation: mine({ inTeam: true }) }))).toBe('joined');
-		expect(teamState(null)).toBe('awaiting_approval');
 	});
 
 	it('reveals checklist rows in sequence and all at once under reduced motion', () => {

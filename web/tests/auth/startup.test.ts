@@ -7,8 +7,10 @@ const GOOD = {
 	ORIGIN: 'https://chess.example.org',
 	HOST: '127.0.0.1',
 	ADDRESS_HEADER: 'CF-Connecting-IP',
-	LICHESS_CLIENT_ID: 'chess-arena',
-	ADMIN_LICHESS_IDS: 'boss,admin1',
+	ADMIN_USER_IDS: '1,900',
+	MAIL_TRANSPORT: 'smtp',
+	SMTP_HOST: 'smtp.example.org',
+	MAIL_FROM: 'Chess Arena <no-reply@chess.example.org>',
 	ADMIN_SECRET_KEY: Buffer.alloc(32, 7).toString('base64'),
 	ACCESS_TEAM_DOMAIN: 'team.cloudflareaccess.com',
 	ACCESS_AUD: 'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90'
@@ -50,8 +52,20 @@ describe('assertStartup', () => {
 		['ORIGIN with a path', { ORIGIN: 'https://chess.example.org/app' }, 'ORIGIN'],
 		['ORIGIN in another case', { ORIGIN: 'https://Chess.Example.org' }, 'ORIGIN'],
 		['ORIGIN plain http', { ORIGIN: 'http://chess.example.org' }, 'ORIGIN'],
-		['no Lichess client id', { LICHESS_CLIENT_ID: undefined }, 'LICHESS_CLIENT_ID'],
-		['a bad admin entry', { ADMIN_LICHESS_IDS: 'boss,not valid' }, 'ADMIN_LICHESS_IDS'],
+		['a bad admin entry', { ADMIN_USER_IDS: '1,boss' }, 'ADMIN_USER_IDS'],
+		['no SMTP server', { SMTP_HOST: undefined }, 'SMTP_HOST'],
+		['the file outbox', { MAIL_TRANSPORT: 'file' }, 'MAIL_TRANSPORT'],
+		['a bad sender', { MAIL_FROM: 'not an address' }, 'MAIL_FROM'],
+		[
+			'a half-configured Google sign-in',
+			{ GOOGLE_CLIENT_ID: 'abc.apps.googleusercontent.com' },
+			'GOOGLE_'
+		],
+		[
+			'a bad pending sign-in limit',
+			{ AUTH_MAX_PENDING_STATES: '0' },
+			'AUTH_MAX_PENDING_STATES'
+		],
 		[
 			'the insecure dev cookies',
 			{ AUTH_INSECURE_DEV_COOKIES: 'true' },

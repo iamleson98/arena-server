@@ -1,5 +1,4 @@
 <script lang="ts">
-	import ExternalLinkIcon from '@lucide/svelte/icons/external-link';
 	import TrophyIcon from '@lucide/svelte/icons/trophy';
 	import { page } from '$app/state';
 	import Card from '#lib/components/site/Card.svelte';
@@ -8,8 +7,7 @@
 	import RankMedal from '#lib/components/site/RankMedal.svelte';
 	import SectionHeader from '#lib/components/site/SectionHeader.svelte';
 	import Seo from '#lib/components/site/Seo.svelte';
-	import TitleChip from '#lib/components/site/TitleChip.svelte';
-	import { PERF_KEYS, formatDate, formatPoints } from '#lib/features/format.js';
+	import { formatDate, formatPoints } from '#lib/features/format.js';
 	import { breadcrumbs } from '#lib/features/seo.js';
 	import { useI18n } from '#lib/i18n/index.js';
 
@@ -32,19 +30,20 @@
 	const ageMs = $derived(
 		season?.computedAt == null ? null : Math.max(0, player.serverNow - season.computedAt)
 	);
+	const path = $derived(`/players/${encodeURIComponent(player.name)}`);
 	const jsonLd = $derived([
 		breadcrumbs(page.url.origin, data.lang, [
 			{ name: t('nav.home'), path: '/' },
 			{ name: t('nav.standings'), path: '/standings' },
-			{ name: player.username, path: `/players/${player.userId}` }
+			{ name: player.name, path }
 		])
 	]);
 </script>
 
 <Seo
-	title={player.username}
-	description={t('site.player.description', { name: player.username })}
-	path={`/players/${player.userId}`}
+	title={player.name}
+	description={t('site.player.description', { name: player.name })}
+	{path}
 	{jsonLd}
 />
 
@@ -53,40 +52,8 @@
 		<div class="grid content-start gap-4">
 			<Card labelledby="p-name">
 				<div class="flex flex-col items-center gap-2.5 text-center">
-					<PlayerAvatar userId={player.userId} username={player.username} size={88} />
-					<h1
-						id="p-name"
-						class="text-text flex flex-wrap items-center justify-center gap-2 break-all"
-					>
-						{player.username}
-						<TitleChip title={player.title} />
-					</h1>
-					{#if season?.band}<span class="text-text-muted text-sm"
-							>{t('site.player.band', { band: season.band })}</span
-						>{/if}
-					{#if player.ratings.length > 0}
-						<ul class="grid w-full grid-cols-3 gap-2" data-testid="ratings">
-							{#each player.ratings.slice(0, 3) as r (r.perf)}
-								<li
-									class="bg-surface-2 border-border rounded-[0.875rem] border px-1 py-2.5"
-								>
-									<span class="text-text-muted block text-xs font-semibold">
-										{PERF_KEYS[r.perf] ? t(PERF_KEYS[r.perf]!) : r.perf}
-									</span>
-									<b class="text-xl font-bold tabular-nums">{r.rating}</b>
-								</li>
-							{/each}
-						</ul>
-					{/if}
-					<a
-						href={player.lichessUrl}
-						target="_blank"
-						rel="noopener noreferrer"
-						class="text-primary inline-flex min-h-11 items-center gap-1.5 text-sm font-semibold"
-					>
-						{t('site.player.lichess')}
-						<ExternalLinkIcon class="size-4" aria-hidden="true" />
-					</a>
+					<PlayerAvatar name={player.name} size={88} />
+					<h1 id="p-name" class="text-text break-all">{player.name}</h1>
 				</div>
 			</Card>
 

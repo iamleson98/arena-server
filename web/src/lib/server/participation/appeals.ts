@@ -9,7 +9,7 @@ import {
 	seasonStanding,
 	user
 } from '../db/schema.ts';
-import { ulid } from '../organizer/ids.ts';
+import { ulid, userActor } from '../db/ids.ts';
 import { audit } from '../standings/audit.ts';
 import type { Conn } from '../sync/state.ts';
 
@@ -21,7 +21,7 @@ export const APPEAL_TOP_RANK = 20;
 
 export const CreateAppealInput = z.object({
 	seasonId: z.string().min(1),
-	userId: z.string().min(1).max(64),
+	userId: z.number().int().positive(),
 	text: z.string().trim().min(1).max(APPEAL_TEXT_MAX)
 });
 export type CreateAppealInput = z.input<typeof CreateAppealInput>;
@@ -43,9 +43,13 @@ export type CreateAppealResult =
 				| 'refile_limit';
 	  };
 
-const isFlagged = (conn: Conn, seasonId: string, userId: string): boolean => {
-	const profile = conn.select().from(user).where(eq(user.lichessId, userId)).get();
-	if (profile?.disabled || profile?.tosViolation) return true;
+const isFlagged = (conn: Conn, seasonId: string, userId: number): boolean => {
+	const account = conn
+		.select({ disabled: user.disabled })
+		.from(user)
+		.where(eq(user.id, userId))
+		.get();
+	if (account?.disabled) return true;
 	return (
 		conn
 			.select({ id: flagReport.id })
@@ -121,7 +125,7 @@ export function createAppeal(db: Db, input: CreateAppealInput, now: number): Cre
 			.run();
 		audit(tx, {
 			at: now,
-			actor: userId,
+			actor: userActor(userId),
 			action: 'appeal.create',
 			target: appealId,
 			payload: { seasonId, appealId, participantStatus: part.status, length: text.length }
@@ -135,9 +139,9 @@ export function createAppeal(db: Db, input: CreateAppealInput, now: number): Cre
  * through the standings service (and the audit log shows who did).
  */
 export type AppealFollowUp =
-	| { type: 'reinstate_participant'; seasonId: string; userId: string }
-	| { type: 'clear_flag'; seasonId: string; userId: string }
-	| { type: 'review_standing'; seasonId: string; userId: string };
+	| { type: 'reinstate_participant'; seasonId: string; userId: number }
+	| { type: 'clear_flag'; seasonId: string; userId: number }
+	| { type: 'review_standing'; seasonId: string; userId: number };
 
 export const DecideAppealInput = z.object({
 	appealId: z.string().min(1),
@@ -218,7 +222,7 @@ export type WithdrawAppealResult =
 /** The appellant withdraws their own open appeal. */
 export function withdrawAppeal(
 	db: Db,
-	input: { appealId: string; userId: string },
+	input: { appealId: string; userId: number },
 	now: number
 ): WithdrawAppealResult {
 	return db.transaction((tx): WithdrawAppealResult => {
@@ -236,7 +240,7 @@ export function withdrawAppeal(
 		if (done.changes !== 1) return { ok: false, error: 'not_open' };
 		audit(tx, {
 			at: now,
-			actor: input.userId,
+			actor: userActor(input.userId),
 			action: 'appeal.withdraw',
 			target: input.appealId,
 			payload: { seasonId: row.seasonId, appealId: input.appealId }
@@ -248,8 +252,8 @@ export function withdrawAppeal(
 export interface AppealListing {
 	id: string;
 	seasonId: string;
-	userId: string;
-	username: string;
+	userId: number;
+	displayName: string;
 	text: string;
 	status: string;
 	deadlineAt: number;
@@ -267,7 +271,7 @@ export function listAppeals(db: Db, seasonId: string, status?: string): AppealLi
 			id: appeal.id,
 			seasonId: appeal.seasonId,
 			userId: appeal.userId,
-			username: user.username,
+			displayName: user.displayName,
 			text: appeal.text,
 			status: appeal.status,
 			deadlineAt: appeal.deadlineAt,
@@ -278,7 +282,7 @@ export function listAppeals(db: Db, seasonId: string, status?: string): AppealLi
 			createdAt: appeal.createdAt
 		})
 		.from(appeal)
-		.innerJoin(user, eq(user.lichessId, appeal.userId))
+		.innerJoin(user, eq(user.id, appeal.userId))
 		.where(
 			and(
 				eq(appeal.seasonId, seasonId),
@@ -293,7 +297,7 @@ export function listAppeals(db: Db, seasonId: string, status?: string): AppealLi
  * The player's appeal of a season: the live one (open or decided) if there is one, else the latest
  * withdrawn one; null when they never appealed. One row, whatever the history.
  */
-export function getMyAppeal(db: Db, seasonId: string, userId: string) {
+export function getMyAppeal(db: Db, seasonId: string, userId: number) {
 	return (
 		db
 			.select()

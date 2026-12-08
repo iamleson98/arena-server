@@ -18,9 +18,11 @@
 		"vite.config.ts",
 		"vitest.config.ts",
 		"playwright.config.ts",
+		"playwright.arena.config.ts",
 		"drizzle.config.ts",
 		"tests",
-		"e2e"
+		"e2e",
+		"e2e-arena"
 	],
 	"exclude": ["node_modules", "vendor"]
 }

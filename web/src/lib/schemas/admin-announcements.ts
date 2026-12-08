@@ -18,8 +18,7 @@ export const announcementSchema = (m: AnnouncementFormMessages) =>
 			textVi: z.string().trim().min(1, m.text).max(ANNOUNCEMENT_TEXT_MAX, m.text),
 			textEn: z.string().trim().min(1, m.text).max(ANNOUNCEMENT_TEXT_MAX, m.text),
 			startsAt: windowField(m.window),
-			endsAt: windowField(m.window),
-			sendTeamPm: z.boolean()
+			endsAt: windowField(m.window)
 		})
 		.superRefine((value, ctx) => {
 			const { startsAt = '', endsAt = '' } = value;

@@ -1,81 +1,25 @@
-import { and, eq, gt, inArray } from 'drizzle-orm';
+import { and, eq, inArray } from 'drizzle-orm';
 import type { Db } from '../db/connection.ts';
-import { auditLog, flagReport, seasonStanding, tournament, user } from '../db/schema.ts';
-import { refreshAllowList, type ManageOutcome, type OrganizerContext } from '../organizer/index.ts';
+import { userActor } from '../db/ids.ts';
+import { auditLog, flagReport, seasonStanding, user } from '../db/schema.ts';
 import { audit } from '../standings/audit.ts';
 import { loadSeason } from '../standings/loader.ts';
 import { podiumKey, scoreLoaded, seasonPodium } from '../standings/recompute.ts';
 import { reinstateParticipant, type ReinstateOutcome } from '../standings/service.ts';
 import { getJson } from '../sync/state.ts';
 import type { AppealFollowUp } from './appeals.ts';
-import type { RemovalFollowUp } from './join.ts';
 
-// The calls a participation decision leaves for the caller to drive: the organizer's Lichess
-// calls after a removal, and the effect of an accepted appeal. The decisions themselves are
-// already committed (and audited) by `removeParticipant` / `decideAppeal`; these run after.
+// The effect of an accepted appeal, which the caller drives after the decision. The decision
+// itself is already committed (and audited) by `decideAppeal`; this runs after.
 
 /** Reason stored on a participant reinstated because their appeal was accepted. */
 export const APPEAL_ACCEPTED_REASON = 'appeal accepted';
 /** `flag_report.status` of a report an admin closed as a false positive. */
 export const FALSE_POSITIVE = 'false_positive';
 
-export interface AllowListRefresh {
-	lichessId: string;
-	outcome: ManageOutcome | { status: 'error'; message: string };
-}
-
-export interface RemovalFollowUpResult {
-	refreshed: AllowListRefresh[];
-}
-
-/**
- * Refreshes the allow-list of every upcoming portal tournament a removal touched, through the
- * organizer (the request lane, intents and their own audit). One tournament failing (refused,
- * paused lane, Lichess error) never stops the others; the outcomes are audited in one entry. The
- * queued `kick_member` intent is driven by the organizer job and needs nothing here.
- */
-export async function applyRemovalFollowUps(
-	db: Db,
-	organizerCtx: OrganizerContext,
-	followUp: RemovalFollowUp,
-	actor: string
-): Promise<RemovalFollowUpResult> {
-	const refreshed: AllowListRefresh[] = [];
-	for (const lichessId of followUp.refreshAllowList) {
-		try {
-			refreshed.push({
-				lichessId,
-				outcome: await refreshAllowList(organizerCtx, lichessId, actor)
-			});
-		} catch (error) {
-			refreshed.push({
-				lichessId,
-				outcome: {
-					status: 'error',
-					message: (error instanceof Error ? error.message : String(error)).slice(0, 200)
-				}
-			});
-		}
-	}
-	audit(db, {
-		at: organizerCtx.now(),
-		actor,
-		action: 'participation.allowlist_refresh',
-		target: followUp.kickIntentId,
-		payload: {
-			kickIntentId: followUp.kickIntentId,
-			tournaments: refreshed.map((r) => ({
-				lichessId: r.lichessId,
-				status: r.outcome.status
-			}))
-		}
-	});
-	return { refreshed };
-}
-
 export interface PodiumSummary {
-	places: { place: number; userId: string }[];
-	ties: { place: number; userIds: string[] }[];
+	places: { place: number; userId: number }[];
+	ties: { place: number; userIds: number[] }[];
 }
 
 export interface StandingSnapshot {
@@ -88,10 +32,8 @@ export type AppealFollowUpResult =
 			type: 'reinstate_participant';
 			ok: true;
 			changed: boolean;
-			/** Upcoming portal tournaments whose allow-list must include the player again. */
-			refreshAllowList: string[];
-			/** Lichess still flags the account: scoring keeps excluding them (not ours to lift). */
-			lichessFlagStays: boolean;
+			/** The account is disabled: scoring keeps excluding the player. */
+			accountDisabled: boolean;
 	  }
 	| {
 			type: 'reinstate_participant';
@@ -110,38 +52,16 @@ export type AppealFollowUpResult =
 			type: 'clear_flag';
 			ok: true;
 			closedReports: number;
-			lichessFlags: ('disabled' | 'tosViolation')[];
-			/** A Lichess `tosViolation`/`disabled` flag is Lichess's decision and stays excluded. */
-			lichessFlagStays: boolean;
+			/** A disabled account stays excluded: closing reports does not enable it. */
+			accountDisabled: boolean;
 	  }
 	| { type: AppealFollowUp['type']; ok: false; error: 'already_applied' };
 
-const lichessFlagsOf = (db: Db, userId: string): ('disabled' | 'tosViolation')[] => {
-	const profile = db.select().from(user).where(eq(user.lichessId, userId)).get();
-	return [
-		...(profile?.disabled ? (['disabled'] as const) : []),
-		...(profile?.tosViolation ? (['tosViolation'] as const) : [])
-	];
-};
+const isDisabled = (db: Db, userId: number): boolean =>
+	db.select({ disabled: user.disabled }).from(user).where(eq(user.id, userId)).get()?.disabled ===
+	true;
 
-function upcomingPortalTournaments(db: Db, seasonId: string, now: number): string[] {
-	return db
-		.select({ id: tournament.lichessId })
-		.from(tournament)
-		.where(
-			and(
-				eq(tournament.seasonId, seasonId),
-				eq(tournament.createdByPortal, true),
-				eq(tournament.status, 'created'),
-				gt(tournament.startsAt, now)
-			)
-		)
-		.all()
-		.map((t) => t.id)
-		.sort();
-}
-
-const standingOf = (db: Db, seasonId: string, userId: string): StandingSnapshot | null => {
+const standingOf = (db: Db, seasonId: string, userId: number): StandingSnapshot | null => {
 	const row = db
 		.select({ rank: seasonStanding.rank, points: seasonStanding.points })
 		.from(seasonStanding)
@@ -153,11 +73,11 @@ const standingOf = (db: Db, seasonId: string, userId: string): StandingSnapshot 
 /**
  * Applies the follow-up of an accepted appeal (`decideAppeal` returned it):
  * - `reinstate_participant`: `dq`/`removed` -> `active` with a reason, audited, standings recomputed and
- *   the cache purge queued (standings service). The caller refreshes the returned allow-lists.
+ *   the cache purge queued (standings service).
  * - `review_standing`: applies nothing; returns the before/after podium and the player's standing.
- * - `clear_flag`: closes only OUR `flag_report` rows of the player as false positives. A Lichess
- *   `tosViolation`/`disabled` flag is Lichess's decision, never overridden here: the user row is
- *   untouched and scoring keeps excluding the account, which the result states.
+ * - `clear_flag`: closes the player's open `flag_report` rows as false positives. A disabled
+ *   account is never enabled here: the user row is untouched and scoring keeps excluding the
+ *   account, which the result states.
  */
 function applyFollowUp(
 	db: Db,
@@ -180,8 +100,7 @@ function applyFollowUp(
 			type: followUp.type,
 			ok: true,
 			changed: outcome.changed,
-			refreshAllowList: outcome.changed ? upcomingPortalTournaments(db, seasonId, now) : [],
-			lichessFlagStays: lichessFlagsOf(db, userId).length > 0
+			accountDisabled: isDisabled(db, userId)
 		};
 	}
 	if (followUp.type === 'review_standing') {
@@ -212,7 +131,7 @@ function applyFollowUp(
 			}
 		};
 	}
-	const lichessFlags = lichessFlagsOf(db, userId);
+	const accountDisabled = isDisabled(db, userId);
 	const closed = db.transaction((tx) => {
 		const open = tx
 			.select({ id: flagReport.id })
@@ -236,13 +155,8 @@ function applyFollowUp(
 			at: now,
 			actor,
 			action: 'flag.clear',
-			target: userId,
-			payload: {
-				seasonId,
-				reportIds: open,
-				lichessFlags,
-				lichessFlagStays: lichessFlags.length > 0
-			}
+			target: userActor(userId),
+			payload: { seasonId, reportIds: open, accountDisabled }
 		});
 		return done.changes;
 	});
@@ -250,8 +164,7 @@ function applyFollowUp(
 		type: followUp.type,
 		ok: true,
 		closedReports: closed,
-		lichessFlags,
-		lichessFlagStays: lichessFlags.length > 0
+		accountDisabled
 	};
 }
 
@@ -268,7 +181,6 @@ class FollowUpFailed extends Error {
  * Applies an accepted appeal's follow-up exactly once. The marker (`appeal.follow_up`, target the
  * appeal) is written in the SAME transaction as the change and only if no marker exists yet, so a
  * double submit or two admins at once apply it once, and a change that fails leaves no marker.
- * Whatever has to reach Lichess afterwards (allow-lists) is the caller's job, after this commits.
  */
 export function applyAppealFollowUp(
 	db: Db,

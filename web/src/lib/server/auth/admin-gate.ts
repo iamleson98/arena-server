@@ -29,7 +29,7 @@ export type GateRequest = {
 };
 
 /** The Access identity each admin must come with (`ADMIN_ACCESS_EMAILS`); only while the gate is on. */
-export type AccessEmails = ReadonlyMap<string, string>;
+export type AccessEmails = ReadonlyMap<number, string>;
 
 /** Looked up only for a signed-in admin, so a non-admin request never reads that configuration. */
 export type AccessEmailsSource = () => AccessEmails | undefined;
@@ -82,7 +82,7 @@ export function adminGate(
 	if (!hasPermission(user, 'admin:access')) return refusal(headers, 403, 'forbidden');
 	const emails = accessEmails?.();
 	if (emails && emails.size > 0) {
-		const required = emails.get(user.lichessId);
+		const required = emails.get(user.id);
 		if (!required || locals.accessEmail?.toLowerCase() !== required) {
 			return refusal(headers, 403, 'forbidden');
 		}

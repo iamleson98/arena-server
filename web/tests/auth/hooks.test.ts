@@ -28,7 +28,7 @@ const withCookie = (token: string, extra: Record<string, string> = {}) => ({
 	...extra
 });
 
-function openSession(id = 'magnus', now = Date.now()) {
+function openSession(id = 7, now = Date.now()) {
 	seedUser(db(), id);
 	return createSession(db(), { userId: id, admin: false, userAgent: null, now }).token;
 }
@@ -75,15 +75,19 @@ describe('session resolution', () => {
 			headers: withCookie(token)
 		});
 		expect(event.locals.hasSession).toBe(true);
-		expect(event.locals.user).toMatchObject({ lichessId: 'magnus', roles: ['player'] });
-		expect(event.locals.session).toMatchObject({ userId: 'magnus', adminVerifiedUntil: null });
+		expect(event.locals.user).toMatchObject({
+			id: 7,
+			displayName: 'player7',
+			roles: ['player']
+		});
+		expect(event.locals.session).toMatchObject({ userId: 7, adminVerifiedUntil: null });
 		expect(response.headers.get('cache-control')).toBe('no-store');
 		expect(set).toEqual([]);
 		expect(deleted).toEqual([]);
 	});
 
 	it('never re-sends the session cookie, whatever the request and however old the session', async () => {
-		const token = openSession('magnus', Date.now() - 5 * MINUTE);
+		const token = openSession(7, Date.now() - 5 * MINUTE);
 		const requests: EventInit[] = [
 			{ url: `${ORIGIN}/`, headers: withCookie(token, { 'sec-fetch-mode': 'navigate' }) },
 			{ url: `${ORIGIN}/standings`, headers: withCookie(token) },
@@ -161,7 +165,7 @@ describe('session resolution', () => {
 		const stale = () => Date.now() - 10 * MINUTE;
 
 		it('does not move last_seen for a background fetch', async () => {
-			const token = openSession('magnus', stale());
+			const token = openSession(7, stale());
 			const before = lastSeen();
 			for (const mode of ['cors', 'same-origin', 'no-cors', undefined]) {
 				await run({
@@ -173,7 +177,7 @@ describe('session resolution', () => {
 		});
 
 		it('moves last_seen for a navigation and for a state-changing request', async () => {
-			const token = openSession('magnus', stale());
+			const token = openSession(7, stale());
 			const before = lastSeen();
 			await run({
 				url: `${ORIGIN}/standings`,
@@ -198,9 +202,9 @@ describe('session resolution', () => {
 		it('ends an admin session polled every 30 s for 61 minutes with no navigation', async () => {
 			vi.useFakeTimers({ toFake: ['Date'] });
 			vi.setSystemTime(1_800_000_000_000);
-			seedUser(db(), 'boss');
+			seedUser(db(), 1);
 			const { token } = createSession(db(), {
-				userId: 'boss',
+				userId: 1,
 				admin: true,
 				userAgent: null,
 				now: Date.now()
@@ -230,9 +234,9 @@ describe('session resolution', () => {
 		it('keeps an admin session alive through /admin requests', async () => {
 			vi.useFakeTimers({ toFake: ['Date'] });
 			vi.setSystemTime(1_800_000_000_000);
-			seedUser(db(), 'boss');
+			seedUser(db(), 1);
 			const { token } = createSession(db(), {
-				userId: 'boss',
+				userId: 1,
 				admin: true,
 				userAgent: null,
 				now: Date.now()
@@ -243,7 +247,7 @@ describe('session resolution', () => {
 					url: `${ORIGIN}/admin/season`,
 					headers: withCookie(token, { 'sec-fetch-mode': 'navigate' })
 				});
-				expect(event.locals.user?.lichessId, `minute ${minute}`).toBe('boss');
+				expect(event.locals.user?.id, `minute ${minute}`).toBe(1);
 			}
 		});
 	});
@@ -304,7 +308,7 @@ describe('session resolution', () => {
 	it('signs out a disabled user on the next request and revokes all their sessions', async () => {
 		const token = openSession();
 		const other = createSession(db(), {
-			userId: 'magnus',
+			userId: 7,
 			admin: false,
 			userAgent: null,
 			now: Date.now()
@@ -417,9 +421,9 @@ describe('admin gate', () => {
 	const form = { 'content-type': 'application/x-www-form-urlencoded' };
 
 	function openAdmin(adminVerifiedUntil: number | null = null) {
-		seedUser(db(), 'boss');
+		seedUser(db(), 1);
 		const { token } = createSession(db(), {
-			userId: 'boss',
+			userId: 1,
 			admin: true,
 			userAgent: null,
 			now: Date.now()

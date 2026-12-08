@@ -1,7 +1,8 @@
-import { and, asc, desc, eq, inArray } from 'drizzle-orm';
+import { and, desc, eq } from 'drizzle-orm';
+import { nameKey } from '../auth/names.ts';
 import type { Db } from '../db/connection.ts';
-import { auditLog, organizerIntent, season } from '../db/schema.ts';
-import { AUDIT_GENESIS, auditHash } from '../organizer/index.ts';
+import { auditLog, season } from '../db/schema.ts';
+import { GENESIS_HASH, auditHash } from '../standings/audit.ts';
 import {
 	finalistStats,
 	pointsDenominator,
@@ -41,8 +42,6 @@ function syncSummary(health: SyncHealth): AdminSyncSummary {
 		available: health.available,
 		state: health.sync.state,
 		message: health.sync.message,
-		lanePausedUntil: health.lanePausedUntil,
-		tokenStatus: health.organizerToken,
 		jobs: health.jobs.map((j) => ({
 			name: j.name,
 			enabled: j.enabled,
@@ -53,19 +52,7 @@ function syncSummary(health: SyncHealth): AdminSyncSummary {
 			lastRunStatus: j.lastRunStatus,
 			lastError: trim(j.lastError?.message ?? null)
 		})),
-		staleJobs: health.jobs.filter((j) => j.enabled && j.stale).map((j) => j.name),
-		blockedTournaments: health.blockedFinalizations.map((b) => ({
-			tournamentId: b.tournamentId,
-			reason: b.reason,
-			at: b.at
-		})),
-		finalizeFailures: health.failingFinalizations.map((f) => ({
-			tournamentId: f.tournamentId,
-			attempts: f.attempts,
-			lastError: trim(f.lastError)
-		})),
-		gamesBacklog: health.gamesBacklog,
-		oldestUnfinalizedAgeMs: health.oldestUnfinalizedAgeMs
+		staleJobs: health.jobs.filter((j) => j.enabled && j.stale).map((j) => j.name)
 	};
 }
 
@@ -96,7 +83,7 @@ export function adminDashboard(db: Db, now: number = Date.now()): AdminDashboard
 	return {
 		serverNow: now,
 		sync: syncSummary(getSyncHealth({ db, now })),
-		seasons: shown.flatMap((s) => getSeasonOverview(db, s.id, now) ?? []),
+		seasons: shown.flatMap((s) => getSeasonOverview(db, s.id) ?? []),
 		counts: {
 			pendingApprovals: count(
 				db,
@@ -178,7 +165,7 @@ export function adminSyncDashboard(db: Db, now: number = Date.now()): AdminSyncD
 export interface AdminParticipantsQuery {
 	seasonId: string;
 	status?: string;
-	/** Part of a username or Lichess id. */
+	/** Part of a display name (case-insensitive). */
 	q?: string;
 	page?: number;
 	pageSize?: number;
@@ -190,21 +177,16 @@ export function adminParticipants(
 	now: number = Date.now()
 ): AdminParticipantsModel {
 	const window = pageOf(query.page, query.pageSize, 50);
-	const q = (query.q ?? '').trim().toLowerCase().slice(0, 40);
+	const q = nameKey((query.q ?? '').trim()).slice(0, 40);
 	const params = { season: query.seasonId, status: query.status ?? null, q };
 	const where = `sp.season_id = @season AND (@status IS NULL OR sp.status = @status)
-		AND (@q = '' OR instr(lower(u.username), @q) > 0 OR instr(u.lichess_id, @q) > 0)`;
-	const joins = `FROM season_participant sp
-		JOIN user u ON u.lichess_id = sp.user_id
-		JOIN season s ON s.id = sp.season_id`;
+		AND (@q = '' OR instr(u.name_key, @q) > 0)`;
+	const joins = `FROM season_participant sp JOIN user u ON u.id = sp.user_id`;
 	const rows = db.$client
 		.prepare(
-			`SELECT sp.user_id AS userId, u.username, u.title, sp.status, sp.reason, sp.band,
-			   sp.rating_at_join AS ratingAtJoin, sp.rating_peak90 AS ratingPeak90, sp.joined_at AS joinedAt,
-			   sp.rules_version_accepted AS rulesVersionAccepted, sp.rules_accepted_at AS rulesAcceptedAt,
-			   u.disabled, u.tos_violation AS tosViolation, u.last_profile_sync_at AS profileSyncedAt,
-			   EXISTS (SELECT 1 FROM team_member tm WHERE tm.team_id = s.team_id AND tm.user_id = sp.user_id
-			           AND tm.left_at IS NULL) AS inTeam,
+			`SELECT sp.user_id AS userId, u.display_name AS name, sp.status, sp.reason,
+			   sp.joined_at AS joinedAt, sp.rules_version_accepted AS rulesVersionAccepted,
+			   sp.rules_accepted_at AS rulesAcceptedAt, u.disabled,
 			   (SELECT rank FROM season_standing st WHERE st.season_id = sp.season_id AND st.user_id = sp.user_id) AS rank,
 			   (SELECT points FROM season_standing st WHERE st.season_id = sp.season_id AND st.user_id = sp.user_id) AS points,
 			   (SELECT count(*) FROM flag_report f WHERE f.season_id = sp.season_id AND f.user_id = sp.user_id
@@ -214,8 +196,8 @@ export function adminParticipants(
 		)
 		.all({ ...params, limit: window.pageSize, offset: window.offset }) as (Omit<
 		AdminParticipantRow,
-		'disabled' | 'tosViolation' | 'inTeam'
-	> & { disabled: number; tosViolation: number; inTeam: number })[];
+		'disabled'
+	> & { disabled: number })[];
 	const total = count(db, `SELECT count(*) AS n ${joins} WHERE ${where}`, params);
 	const counts = Object.fromEntries(
 		(
@@ -231,16 +213,14 @@ export function adminParticipants(
 		seasonId: query.seasonId,
 		rows: rows.map((r) => ({
 			...r,
-			disabled: r.disabled === 1,
-			tosViolation: r.tosViolation === 1,
-			inTeam: r.inTeam === 1
+			disabled: r.disabled === 1
 		})),
 		paging: pagingOf(window, total),
 		counts
 	};
 }
 
-/** Mirror rows of a season's tournaments with the organizer intent behind each, plus unfinished creations. */
+/** Mirror rows of a season's tournaments with their result and final-sync state. */
 export function adminTournaments(
 	db: Db,
 	seasonId: string,
@@ -271,75 +251,25 @@ export function adminTournaments(
 		finalRows: number;
 		lastFinalSyncAt: number | null;
 	})[];
-	const intents = rows.length
-		? db
-				.select()
-				.from(organizerIntent)
-				.where(
-					inArray(
-						organizerIntent.lichessId,
-						rows.map((r) => r.lichess_id)
-					)
-				)
-				.orderBy(asc(organizerIntent.updatedAt))
-				.all()
-		: [];
-	const latest = new Map(intents.map((i) => [i.lichessId, i]));
-	const mirrored = new Set(rows.map((r) => r.lichess_id));
-	const open = db
-		.select()
-		.from(organizerIntent)
-		.where(
-			and(
-				eq(organizerIntent.seasonId, seasonId),
-				inArray(organizerIntent.status, ['planned', 'sent', 'failed']),
-				inArray(organizerIntent.kind, ['create_arena', 'create_swiss'])
-			)
-		)
-		.orderBy(asc(organizerIntent.createdAt))
-		.all()
-		.filter((i) => i.lichessId === null || !mirrored.has(i.lichessId));
 	return {
 		serverNow: now,
 		seasonId,
-		tournaments: rows.map((r) => {
-			const intent = latest.get(r.lichess_id);
-			return {
-				id: r.id,
-				lichessId: r.lichess_id,
-				name: r.name,
-				kind: r.kind as 'arena' | 'swiss',
-				clock: r.clock,
-				perf: r.perf,
-				status: r.status,
-				startsAt: r.starts_at,
-				finishedAt: r.finished_at,
-				createdByPortal: r.created_by_portal === 1,
-				bracketCap: r.bracket_cap,
-				fieldSize: r.field_size,
-				resultRows: r.resultRows,
-				finalRows: r.finalRows,
-				lastFinalSyncAt: r.lastFinalSyncAt,
-				intent: intent
-					? {
-							id: intent.id,
-							kind: intent.kind,
-							status: intent.status,
-							attempts: intent.attempts,
-							lastError: trim(intent.lastError),
-							updatedAt: intent.updatedAt
-						}
-					: null
-			};
-		}),
-		openIntents: open.map((i) => ({
-			id: i.id,
-			kind: i.kind,
-			status: i.status,
-			attempts: i.attempts,
-			lastError: trim(i.lastError),
-			createdAt: i.createdAt,
-			updatedAt: i.updatedAt
+		tournaments: rows.map((r) => ({
+			id: r.id,
+			lichessId: r.lichess_id,
+			name: r.name,
+			kind: r.kind as 'arena' | 'swiss',
+			clock: r.clock,
+			perf: r.perf,
+			status: r.status,
+			startsAt: r.starts_at,
+			finishedAt: r.finished_at,
+			createdByPortal: r.created_by_portal === 1,
+			bracketCap: r.bracket_cap,
+			fieldSize: r.field_size,
+			resultRows: r.resultRows,
+			finalRows: r.finalRows,
+			lastFinalSyncAt: r.lastFinalSyncAt
 		}))
 	};
 }
@@ -362,23 +292,22 @@ export function adminFlagReports(
 		'(@status IS NULL OR f.status = @status) AND (@season IS NULL OR f.season_id = @season)';
 	const rows = db.$client
 		.prepare(
-			`SELECT f.id, f.season_id AS seasonId, f.user_id AS userId, u.username, u.title, f.note, f.status,
-			   f.created_by AS createdBy, f.created_at AS createdAt, u.disabled, u.tos_violation AS tosViolation,
+			`SELECT f.id, f.season_id AS seasonId, f.user_id AS userId, u.display_name AS name, f.note,
+			   f.status, f.created_by AS createdBy, f.created_at AS createdAt, u.disabled,
 			   (SELECT sp.status FROM season_participant sp WHERE sp.season_id = f.season_id AND sp.user_id = f.user_id) AS participantStatus
-			 FROM flag_report f JOIN user u ON u.lichess_id = f.user_id
+			 FROM flag_report f JOIN user u ON u.id = f.user_id
 			 WHERE ${where} ORDER BY f.created_at DESC, f.id LIMIT @limit OFFSET @offset`
 		)
 		.all({ ...params, limit: window.pageSize, offset: window.offset }) as (Omit<
 		AdminFlagReportsModel['rows'][number],
-		'disabled' | 'tosViolation'
-	> & { disabled: number; tosViolation: number })[];
+		'disabled'
+	> & { disabled: number })[];
 	const total = count(db, `SELECT count(*) AS n FROM flag_report f WHERE ${where}`, params);
 	return {
 		serverNow: now,
 		rows: rows.map((r) => ({
 			...r,
-			disabled: r.disabled === 1,
-			tosViolation: r.tosViolation === 1
+			disabled: r.disabled === 1
 		})),
 		paging: pagingOf(window, total)
 	};
@@ -439,7 +368,7 @@ export interface AuditChunk {
 /** One bounded step of the chain walk: `limit` rows after `afterSeq`, linked from `prevHash`. */
 export function verifyAuditChunk(
 	db: Db,
-	from: { afterSeq: number; prevHash: string } = { afterSeq: 0, prevHash: AUDIT_GENESIS },
+	from: { afterSeq: number; prevHash: string } = { afterSeq: 0, prevHash: GENESIS_HASH },
 	limit: number = AUDIT_VERIFY_CHUNK
 ): AuditChunk {
 	const rows = db.$client
@@ -503,7 +432,7 @@ export async function verifyAuditChain(
 	const yieldFn = options.yieldFn ?? yieldToLoop;
 	let from: { afterSeq: number; prevHash: string } | null = {
 		afterSeq: 0,
-		prevHash: AUDIT_GENESIS
+		prevHash: GENESIS_HASH
 	};
 	let checked = 0;
 	let lastSeq: number | null = null;
@@ -559,24 +488,22 @@ export function adminFinalistReport(
 	const den = pointsDenominator(seasonConfig(row));
 	const top = db.$client
 		.prepare(
-			`SELECT st.user_id AS userId, st.rank, st.points, u.username, u.title,
-			   u.created_at_lichess AS accountCreatedAt, u.disabled, u.tos_violation AS tosViolation,
-			   u.last_profile_sync_at AS profileSyncedAt
-			 FROM season_standing st JOIN user u ON u.lichess_id = st.user_id
+			`SELECT st.user_id AS userId, st.rank, st.points, u.display_name AS name,
+			   u.created_at AS accountCreatedAt, u.disabled
+			 FROM season_standing st JOIN user u ON u.id = st.user_id
 			 WHERE st.season_id = ? ORDER BY st.rank, st.user_id LIMIT 10`
 		)
 		.all(seasonId) as {
-		userId: string;
+		userId: number;
 		rank: number;
 		points: number;
-		username: string;
-		title: string | null;
-		accountCreatedAt: number | null;
+		name: string;
+		accountCreatedAt: number;
 		disabled: number;
-		tosViolation: number;
-		profileSyncedAt: number | null;
 	}[];
 	const ids = top.map((t) => t.userId);
+	// `tournament_game` keeps the player ids as text (the decimal user id).
+	const textIds = ids.map(String);
 	const marks = ids.map(() => '?').join(',');
 	const raw =
 		ids.length === 0
@@ -589,7 +516,7 @@ export function adminFinalistReport(
 						 WHERE t.season_id = ? AND t.created_by_portal = 1 AND g.result IN ('white','black','draw')
 						   AND (g.white_id IN (${marks}) OR g.black_id IN (${marks}))`
 					)
-					.all(seasonId, ...ids, ...ids) as {
+					.all(seasonId, ...textIds, ...textIds) as {
 					id: string;
 					tournamentId: string;
 					whiteId: string;
@@ -607,8 +534,8 @@ export function adminFinalistReport(
 		return {
 			id: g.id,
 			tournamentId: g.tournamentId,
-			whiteId: g.whiteId,
-			blackId: g.blackId,
+			whiteId: Number(g.whiteId),
+			blackId: Number(g.blackId),
 			result: g.result,
 			moves: clocks ? Math.ceil(clocks.length / 2) : UNKNOWN_MOVES,
 			durationMs: times ? [...times.white, ...times.black].reduce((a, b) => a + b, 0) : null,
@@ -633,15 +560,12 @@ export function adminFinalistReport(
 			? [
 					{
 						userId: t.userId,
-						username: t.username,
-						title: t.title,
+						name: t.name,
 						rank: t.rank,
 						pointsNum: Math.round(t.points * den),
 						points: t.points,
 						accountCreatedAt: t.accountCreatedAt,
 						disabled: t.disabled === 1,
-						tosViolation: t.tosViolation === 1,
-						profileSyncedAt: t.profileSyncedAt,
 						stats: s
 					}
 				]

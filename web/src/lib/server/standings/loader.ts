@@ -1,7 +1,6 @@
-import { and, eq, inArray, lt, sql } from 'drizzle-orm';
+import { and, eq, lt, sql } from 'drizzle-orm';
 import {
 	appeal,
-	ratingHistorySnapshot,
 	season,
 	seasonParticipant,
 	lichessSnapshot,
@@ -14,7 +13,6 @@ import {
 	bracketPendingCount,
 	type LifecycleFacts,
 	type ParticipantInput,
-	type RatingPoint,
 	type ResultInput,
 	type ScoringInput,
 	type SeasonConfig,
@@ -24,10 +22,12 @@ import {
 	type TournamentFacts,
 	type TournamentInput
 } from '../season/index.ts';
-import { SNAPSHOT_KIND } from '../sync/jobs/tournamentFinalize.ts';
 import type { Conn } from '../sync/state.ts';
 
 export type SeasonRow = typeof season.$inferSelect;
+
+/** `lichess_snapshot.kind` of a tournament's final results: its newest one is the last final re-sync. */
+const FINAL_SNAPSHOT_KIND = 'tournament_final';
 
 /** Defaults, then the season row's overrides; the season's perfs are the scope unless the config says. */
 export function seasonConfig(row: SeasonRow): SeasonConfig {
@@ -65,7 +65,7 @@ export function loadTournaments(conn: Conn, row: SeasonRow): LoadedTournaments {
 				at: sql<number>`max(${lichessSnapshot.fetchedAt})`
 			})
 			.from(lichessSnapshot)
-			.where(eq(lichessSnapshot.kind, SNAPSHOT_KIND))
+			.where(eq(lichessSnapshot.kind, FINAL_SNAPSHOT_KIND))
 			.groupBy(lichessSnapshot.refId)
 			.all()
 			.map((s) => [s.refId, s.at])
@@ -143,36 +143,24 @@ export function loadSeason(conn: Conn, seasonId: string): LoadedSeason | undefin
 			played: !r.absent && (r.gamesPlayed === null || r.gamesPlayed > 0),
 			rating: r.rating
 		}));
-	// The snapshot keeps the peak since season start per perf: one point at the season start.
-	const history = new Map<string, RatingPoint[]>();
-	for (const s of conn
-		.select()
-		.from(ratingHistorySnapshot)
-		.where(eq(ratingHistorySnapshot.seasonId, seasonId))
-		.all()) {
-		const list = history.get(s.userId) ?? [];
-		list.push({ perf: s.perf, at: row.startsAt, rating: s.peakRating });
-		history.set(s.userId, list);
-	}
 	const participants: ParticipantInput[] = conn
 		.select({
 			userId: seasonParticipant.userId,
 			status: seasonParticipant.status,
 			joinedAt: seasonParticipant.joinedAt,
-			tosViolation: user.tosViolation,
 			disabled: user.disabled
 		})
 		.from(seasonParticipant)
-		.innerJoin(user, eq(user.lichessId, seasonParticipant.userId))
+		.innerJoin(user, eq(user.id, seasonParticipant.userId))
 		.where(eq(seasonParticipant.seasonId, seasonId))
 		.all()
 		.map((p) => ({
 			userId: p.userId,
 			status: p.status as ParticipantInput['status'],
 			joinedAt: p.joinedAt,
-			tosViolation: p.tosViolation,
 			disabled: p.disabled,
-			ratingHistory: history.get(p.userId) ?? []
+			// No rating source any more: a bracket result waits for its rating (`bracket_pending`).
+			ratingHistory: []
 		}));
 	const window = { startsAt: row.startsAt, endsAt: row.endsAt };
 	return {
@@ -192,27 +180,12 @@ export function loadSeason(conn: Conn, seasonId: string): LoadedSeason | undefin
 	};
 }
 
-/** Last profile re-check time of each user that has one. */
-export function loadProfileChecks(conn: Conn, userIds: readonly string[]): Map<string, number> {
-	const checked = new Map<string, number>();
-	if (userIds.length === 0) return checked;
-	for (const u of conn
-		.select({ id: user.lichessId, at: user.lastProfileSyncAt })
-		.from(user)
-		.where(inArray(user.lichessId, [...userIds]))
-		.all()) {
-		if (u.at !== null) checked.set(u.id, u.at);
-	}
-	return checked;
-}
-
-/** Facts for the lifecycle guards; `standings` (with the profile checks) is only needed to finalise. */
+/** Facts for the lifecycle guards; `standings` is only needed to finalise. */
 export function lifecycleFacts(
 	row: SeasonRow,
 	config: SeasonConfig,
 	facts: readonly TournamentFacts[],
 	standings: Standings | null,
-	profileCheckedAt: ReadonlyMap<string, number> = new Map(),
 	openAppeals = 0
 ): LifecycleFacts {
 	return {
@@ -224,9 +197,6 @@ export function lifecycleFacts(
 		},
 		config,
 		tournaments: facts,
-		top20Ids: standings ? standings.rows.slice(0, 20).map((r) => r.userId) : [],
-		profileCheckedAt,
-		standingsCount: standings?.rows.length ?? 0,
 		bracketPendingCount: standings ? bracketPendingCount(standings) : 0,
 		openAppeals
 	};

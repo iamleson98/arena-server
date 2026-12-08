@@ -3,13 +3,10 @@ import {
 	announcement,
 	rulesVersion,
 	season,
-	seasonParticipant,
 	sponsor,
 	trophy,
-	tournament,
-	user
+	tournament
 } from '../../src/lib/server/db/schema.ts';
-import { bandStandings } from '../../src/lib/server/season/index.ts';
 import {
 	getChampions,
 	getHome,
@@ -20,8 +17,6 @@ import {
 	getTournament,
 	getTournamentList
 } from '../../src/lib/server/portal/index.ts';
-import { loadSeason } from '../../src/lib/server/standings/loader.ts';
-import { scoreLoaded } from '../../src/lib/server/standings/recompute.ts';
 import { independentStandings } from '../standings/independent.ts';
 import {
 	addFinalSnapshot,
@@ -30,7 +25,16 @@ import {
 	tempDb,
 	type TestDb
 } from '../standings/world.ts';
-import { DAY, NOW, SEASON_ID, T0, addRunning, expectJsonSafe, liveWorld } from './helpers.ts';
+import {
+	DAY,
+	NOW,
+	SEASON_ID,
+	T0,
+	addRunning,
+	expectJsonSafe,
+	liveWorld,
+	nameOf
+} from './helpers.ts';
 
 let t: TestDb;
 beforeEach(() => {
@@ -82,12 +86,12 @@ describe('getHome', () => {
 		expectJsonSafe(home);
 		expect(home.topRows).toHaveLength(10);
 		const reference = independentStandings(t.db, SEASON_ID);
-		expect(home.topRows.map((r) => r.userId)).toEqual(reference.map((r) => r.userId));
+		expect(home.topRows.map((r) => r.name)).toEqual(reference.map((r) => nameOf(r.userId)));
 		expect(home.topRows.every((r) => !r.provisional && r.rankDelta === null)).toBe(true);
 		expect(home.pointsDen).toBe(10_000);
 		expect(home.podiumPreview).toMatchObject({ provisional: true, source: 'official' });
-		expect(home.podiumPreview.places.map((p) => p.userId)).toEqual(
-			reference.slice(0, 3).map((r) => r.userId)
+		expect(home.podiumPreview.places.map((p) => p.name)).toEqual(
+			reference.slice(0, 3).map((r) => nameOf(r.userId))
 		);
 		expect(home.counts).toEqual({
 			participants: users.length,
@@ -157,7 +161,6 @@ describe('getHome', () => {
 				endsAt: T0 - 100 * DAY,
 				status: 'final',
 				config: {},
-				teamId: 'team',
 				createdAt: T0 - 201 * DAY
 			})
 			.run();
@@ -195,9 +198,9 @@ describe('getHome', () => {
 		expect(home.announcements.map((a) => a.id)).toEqual(['a1']);
 		expect(home.champions).toHaveLength(1);
 		expect(home.champions[0]).toMatchObject({ seasonId: 'old', seasonName: 'Season 0' });
-		expect(home.champions[0]!.places.map((p) => [p.rank, p.userId])).toEqual([
-			[1, users[0]],
-			[2, users[1]]
+		expect(home.champions[0]!.places.map((p) => [p.rank, p.name])).toEqual([
+			[1, nameOf(users[0]!)],
+			[2, nameOf(users[1]!)]
 		]);
 		expect(getChampions(t.db, NOW).seasons).toEqual(home.champions);
 	});
@@ -217,7 +220,9 @@ describe('getHome', () => {
 			.run();
 		const home = getHome(t.db, NOW);
 		expect(home.podiumPreview).toMatchObject({ provisional: false, source: 'final' });
-		expect(home.podiumPreview.places.map((p) => [p.place, p.userId])).toEqual([[1, users[3]]]);
+		expect(home.podiumPreview.places.map((p) => [p.place, p.name])).toEqual([
+			[1, nameOf(users[3]!)]
+		]);
 	});
 });
 
@@ -231,7 +236,7 @@ describe('getStandings', () => {
 		expect(first.rows.map((r) => r.rank)).toEqual(Array.from({ length: 30 }, (_, i) => i + 1));
 		for (const row of first.rows) {
 			expect(row.points).toBeCloseTo(
-				reference.find((r) => r.userId === row.userId)!.points,
+				reference.find((r) => nameOf(r.userId) === row.name)!.points,
 				9
 			);
 		}
@@ -239,52 +244,16 @@ describe('getStandings', () => {
 		expect(second.rows.map((r) => r.rank)).toEqual(
 			Array.from({ length: 12 }, (_, i) => 13 + i)
 		);
-		expect(first.rows[0]).toMatchObject({
-			countedCount: 5,
-			projection: null,
-			band: expect.any(String)
-		});
+		expect(first.rows[0]).toMatchObject({ countedCount: 5, projection: null });
 		expect(first.rows.every((r) => r.pointsNum === Math.round(r.points * 10_000))).toBe(true);
 		expect(users).toHaveLength(30);
-	});
-
-	it('ranks inside a band like bandStandings and keeps the overall rank', () => {
-		liveWorld(t, 20);
-		const loaded = loadSeason(t.db, SEASON_ID)!;
-		const scored = scoreLoaded(loaded);
-		if (!scored.ok) throw new Error('scoring failed');
-		const participants = t.db
-			.select()
-			.from(seasonParticipant)
-			.all()
-			.map((p) => ({ userId: p.userId, band: p.band }));
-		const expected = bandStandings(scored.value, participants, '1200-1599');
-		const got = getStandings(t.db, { band: '1200-1599' }, NOW);
-		expect(got.rows.map((r) => [r.userId, r.bandRank])).toEqual(
-			expected.map((r) => [r.userId, r.rank])
-		);
-		expect(got.rows.map((r) => r.rank)).toEqual(
-			scored.value.rows
-				.filter((r) => expected.some((e) => e.userId === r.userId))
-				.map((r) => r.rank)
-		);
-		expect(got.bands.map((b) => [b.key, b.count])).toEqual([
-			['U1200', 0],
-			['1200-1599', 10],
-			['1600-1999', 10],
-			['2000+', 0]
-		]);
-		// A search inside the band keeps the band rank, it is not renumbered.
-		const target = expected[4]!;
-		const search = getStandings(t.db, { band: '1200-1599', q: target.userId.slice(1) }, NOW);
-		expect(search.rows.find((r) => r.userId === target.userId)?.bandRank).toBe(5);
 	});
 
 	it('searches usernames case-insensitively and adds the projection columns', () => {
 		const { users } = liveWorld(t, 10);
 		addRunning(t.db, users);
-		const found = getStandings(t.db, { q: ' U03 ' }, NOW);
-		expect(found.rows.map((r) => r.userId)).toEqual(['u03']);
+		const found = getStandings(t.db, { q: ' u03 ' }, NOW);
+		expect(found.rows.map((r) => r.name)).toEqual(['U03']);
 		expect(found.paging.total).toBe(1);
 		const all = getStandings(t.db, {}, NOW);
 		expect(all.live).toMatchObject({ provisionalTournamentIds: ['run1'] });
@@ -295,7 +264,7 @@ describe('getStandings', () => {
 	});
 
 	it('has an empty model without a season or before the first computation', () => {
-		expect(getStandings(t.db, {}, NOW)).toMatchObject({ season: null, rows: [], bands: [] });
+		expect(getStandings(t.db, {}, NOW)).toMatchObject({ season: null, rows: [] });
 	});
 });
 
@@ -353,7 +322,7 @@ describe('tournaments', () => {
 		});
 		const reference = independentStandings(t.db, SEASON_ID);
 		for (const row of model.results) {
-			const mine = reference.find((r) => r.userId === row.userId)!;
+			const mine = reference.find((r) => nameOf(r.userId) === row.name)!;
 			expect(row.pointsNum).not.toBeNull();
 			expect(row.counted).toBe(true);
 			expect(row.points).toBeCloseTo(row.pointsNum! / 10_000, 9);
@@ -407,66 +376,58 @@ describe('tournaments', () => {
 });
 
 describe('getPlayer', () => {
-	it('shows an active participant with ratings, band, rank and results per tournament', () => {
+	it('shows an active participant by display name with rank and results per tournament', () => {
 		liveWorld(t, 10);
-		t.db
-			.update(user)
-			.set({
-				title: 'FM',
-				ratings: {
-					blitz: 1700,
-					rapid: 1500,
-					storm: 40,
-					ratedGames: 900,
-					'peak90.blitz': 1800
-				}
-			})
-			.run();
 		const player = getPlayer(t.db, 'U03', NOW)!;
 		expectJsonSafe(player);
-		expect(player).toMatchObject({
-			userId: 'u03',
-			username: 'U03',
-			title: 'FM',
-			lichessUrl: 'https://lichess.org/@/U03',
-			ratings: [
-				{ perf: 'blitz', rating: 1700 },
-				{ perf: 'rapid', rating: 1500 }
-			]
-		});
+		expect(player).toMatchObject({ name: 'U03', joinedAt: expect.any(Number) });
 		expect(player.season).toMatchObject({
 			seasonId: SEASON_ID,
-			band: '1600-1999',
+			rank: expect.any(Number),
 			countedCount: 5
 		});
 		expect(player.season!.results).toHaveLength(5);
 		expect(player.season!.results[0]).toMatchObject({ counted: true, name: 't1' });
-		const reference = independentStandings(t.db, SEASON_ID).find((r) => r.userId === 'u03')!;
+		const reference = independentStandings(t.db, SEASON_ID).find((r) => r.userId === 3)!;
 		expect(player.season!.points).toBeCloseTo(reference.points, 9);
-		expect(getPlayer(t.db, 'u03', NOW)?.userId).toBe('u03');
 	});
 
-	it('is null for everyone who is not a participant or a trophy holder', () => {
+	it('matches the display name case-insensitively and ignores surrounding spaces', () => {
+		liveWorld(t, 4);
+		for (const name of ['u03', 'U03', ' u03 ']) {
+			expect(getPlayer(t.db, name, NOW)?.name, name).toBe('U03');
+		}
+	});
+
+	it('never exposes a user id', () => {
+		liveWorld(t, 4);
+		const player = getPlayer(t.db, 'U02', NOW)!;
+		expect(player).not.toHaveProperty('userId');
+		expect(player).not.toHaveProperty('id');
+		expect(JSON.stringify(player)).not.toMatch(/"userId"/);
+	});
+
+	it('is null for unknown names and for everyone who is not a participant or a trophy holder', () => {
 		const { users } = liveWorld(t, 6);
 		t.db.$client
 			.prepare(
-				"UPDATE season_participant SET status = 'dq', reason = 'engine' WHERE user_id = 'u01'"
+				"UPDATE season_participant SET status = 'dq', reason = 'engine' WHERE user_id = 1"
 			)
 			.run();
 		t.db.$client
-			.prepare("UPDATE season_participant SET status = 'pending' WHERE user_id = 'u02'")
+			.prepare("UPDATE season_participant SET status = 'pending' WHERE user_id = 2")
 			.run();
 		t.db.$client
-			.prepare("UPDATE season_participant SET status = 'removed' WHERE user_id = 'u03'")
+			.prepare("UPDATE season_participant SET status = 'removed' WHERE user_id = 3")
 			.run();
-		for (const id of ['u01', 'u02', 'u03', 'ghost', '', 'x'.repeat(100)]) {
-			expect(getPlayer(t.db, id, NOW), id).toBeNull();
+		for (const name of ['U01', 'U02', 'U03', 'ghost', '', 'x'.repeat(100)]) {
+			expect(getPlayer(t.db, name, NOW), name).toBeNull();
 		}
-		expect(getPlayer(t.db, 'u04', NOW)).not.toBeNull();
+		expect(getPlayer(t.db, 'U04', NOW)).not.toBeNull();
 		// A trophy holder keeps a public profile even when no longer a participant.
 		t.db
 			.insert(trophy)
-			.values({ id: 'tr', seasonId: SEASON_ID, userId: 'u03', rank: 1, awardedAt: NOW })
+			.values({ id: 'tr', seasonId: SEASON_ID, userId: 3, rank: 1, awardedAt: NOW })
 			.run();
 		const holder = getPlayer(t.db, 'u03', NOW)!;
 		expect(holder.trophies).toEqual([
@@ -511,7 +472,7 @@ describe('getRules', () => {
 it('keeps a finished manual tournament out of the points but in the list', () => {
 	liveWorld(t, 5);
 	addTournament(t.db, 'manual2', { startsAt: T0 + 70 * DAY, createdByPortal: false });
-	addResults(t.db, 'manual2', ['u01', 'u02']);
+	addResults(t.db, 'manual2', [1, 2]);
 	addFinalSnapshot(t.db, 'manual2', T0 + 71 * DAY);
 	const model = getTournament(t.db, 'manual2', {}, NOW)!;
 	expect(model.tournament.scores).toBe(false);

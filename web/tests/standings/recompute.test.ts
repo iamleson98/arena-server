@@ -2,7 +2,6 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { asc, eq } from 'drizzle-orm';
 import {
 	auditLog,
-	ratingHistorySnapshot,
 	seasonLive,
 	seasonParticipant,
 	seasonStanding,
@@ -26,7 +25,7 @@ import {
 } from './world.ts';
 
 let t: TestDb;
-let users: string[];
+let users: number[];
 beforeEach(() => {
 	t = tempDb();
 	users = seedSeason(t.db);
@@ -73,12 +72,12 @@ describe('loader predicates', () => {
 
 	it('maps games_played: unknown counts, zero and absent do not', () => {
 		addTournament(t.db, 'a', { startsAt: T0 + 10 * DAY });
-		addResults(t.db, 'a', ['u01'], { gamesPlayed: null });
+		addResults(t.db, 'a', [1], { gamesPlayed: null });
 		addResults(t.db, 'a', [], {});
 		t.db.$client
 			.prepare(
 				`INSERT INTO tournament_result (tournament_id, user_id, lichess_rank, fetched_at, final, games_played, absent)
-				 VALUES ('a','u02',2,1,1,0,0),('a','u03',3,1,1,4,1),('a','u04',4,1,1,3,0)`
+				 VALUES ('a',2,2,1,1,0,0),('a',3,3,1,1,4,1),('a',4,4,1,1,3,0)`
 			)
 			.run();
 		const played = new Map(
@@ -86,32 +85,21 @@ describe('loader predicates', () => {
 		);
 		expect(played).toEqual(
 			new Map([
-				['u01', true],
-				['u02', false],
-				['u03', false],
-				['u04', true]
+				[1, true],
+				[2, false],
+				[3, false],
+				[4, true]
 			])
 		);
 	});
 
-	it('builds participants with flags and the rating snapshot as a point at the season start', () => {
-		t.db.update(user).set({ tosViolation: true }).where(eq(user.lichessId, 'u03')).run();
-		t.db
-			.insert(ratingHistorySnapshot)
-			.values({
-				id: 'r1',
-				seasonId: SEASON_ID,
-				userId: 'u01',
-				perf: 'blitz',
-				peakRating: 1850,
-				sourceHash: 'x',
-				fetchedAt: T0
-			})
-			.run();
+	it('builds participants with the disabled flag and no rating history', () => {
+		t.db.update(user).set({ disabled: true }).where(eq(user.id, 3)).run();
 		const loaded = loadSeason(t.db, SEASON_ID)!;
 		const p = new Map(loaded.input.participants.map((x) => [x.userId, x]));
-		expect(p.get('u03')?.tosViolation).toBe(true);
-		expect(p.get('u01')?.ratingHistory).toEqual([{ perf: 'blitz', at: T0, rating: 1850 }]);
+		expect(p.get(3)?.disabled).toBe(true);
+		expect(p.get(1)?.disabled).toBe(false);
+		expect(p.get(1)?.ratingHistory).toEqual([]);
 		expect(loaded.config.perfScope).toEqual(['blitz']);
 		expect(loaded.config.minField).toBe(3);
 	});
@@ -131,9 +119,9 @@ describe('recompute', () => {
 		expect(after).toHaveLength(9);
 	});
 
-	it('also follows a Lichess flag (tosViolation) the same way as the reference', () => {
+	it('also follows a disabled account the same way as the reference', () => {
 		seedRace(t.db, users);
-		t.db.update(user).set({ tosViolation: true }).where(eq(user.lichessId, 'u05')).run();
+		t.db.update(user).set({ disabled: true }).where(eq(user.id, 5)).run();
 		recomputeSeason(t.db, SEASON_ID, T0);
 		expectMatchesReference();
 	});
@@ -141,15 +129,15 @@ describe('recompute', () => {
 	it('replaces the season rows in one go: a disqualified player old row disappears', () => {
 		seedRace(t.db, users);
 		recomputeSeason(t.db, SEASON_ID, T0);
-		expect(stored().some((r) => r.userId === 'u04')).toBe(true);
+		expect(stored().some((r) => r.userId === 4)).toBe(true);
 		t.db
 			.update(seasonParticipant)
 			.set({ status: 'dq' })
-			.where(eq(seasonParticipant.userId, 'u04'))
+			.where(eq(seasonParticipant.userId, 4))
 			.run();
 		recomputeSeason(t.db, SEASON_ID, T0 + 5);
 		const rows = stored();
-		expect(rows.some((r) => r.userId === 'u04')).toBe(false);
+		expect(rows.some((r) => r.userId === 4)).toBe(false);
 		expect(new Set(rows.map((r) => r.computedAt))).toEqual(new Set([T0 + 5]));
 	});
 

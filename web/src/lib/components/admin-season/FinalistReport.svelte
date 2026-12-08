@@ -26,14 +26,14 @@
 		canDisqualify
 	}: {
 		report: AdminFinalistReportModel;
-		opponents: Record<string, number>;
-		names: Record<string, string>;
+		opponents: Record<number, number>;
+		names: Record<number, string>;
 		seasonId: string;
 		canDisqualify: boolean;
 	} = $props();
 	const { t, locale } = useI18n();
 
-	const name = (id: string) => names[id] ?? id;
+	const name = (id: number) => names[id] ?? String(id);
 	const LABEL: Record<MetricId, TranslationKey> = {
 		games: 'adminseason.report.m.games',
 		opponents: 'adminseason.report.m.opponents',
@@ -68,7 +68,7 @@
 		overlap: 'adminseason.report.m.overlap.look'
 	};
 
-	const overlapsOf = (id: string) =>
+	const overlapsOf = (id: number) =>
 		report.sessionOverlaps
 			.filter((o) => o.a === id || o.b === id)
 			.map((o) => name(o.a === id ? o.b : o.a));
@@ -147,18 +147,15 @@
 									<span class="text-text-muted tabular-nums"
 										>{finalist.rank}.</span
 									>
-									{finalist.username}
-									{#if finalist.title}<span class="text-text-muted text-xs"
-											>{finalist.title}</span
-										>{/if}
+									{finalist.name}
 								</h3>
 								<p class="text-text-muted text-sm tabular-nums">
 									{t('adminseason.report.points', {
 										points: finalist.points.toFixed(2)
 									})}
-									{#if finalist.disabled || finalist.tosViolation}
+									{#if finalist.disabled}
 										· <span class="text-danger font-medium"
-											>{t('adminseason.participants.lichessFlag')}</span
+											>{t('adminseason.flag.disabled')}</span
 										>
 									{/if}
 								</p>
@@ -172,7 +169,7 @@
 										<input
 											type="hidden"
 											name="userId"
-											value={finalist.userId}
+											value={String(finalist.userId)}
 										/>
 										<SuiButton
 											type="submit"
@@ -331,9 +328,9 @@
 	action="disqualify"
 	bind:open={dqOpen}
 	fields={{ reason: true, code: true }}
-	title={t('adminseason.participants.disqualify.title', { name: dqTarget?.username ?? '' })}
+	title={t('adminseason.participants.disqualify.title', { name: dqTarget?.name ?? '' })}
 	description={t('adminseason.participants.disqualify.body')}
 	confirmLabel={t('adminseason.participants.disqualify')}
-	hidden={{ seasonId, userId: dqTarget?.userId ?? '' }}
+	hidden={{ seasonId, userId: dqTarget ? String(dqTarget.userId) : '' }}
 	testid="finalist-dq-form"
 />

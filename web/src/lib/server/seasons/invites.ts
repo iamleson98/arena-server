@@ -3,7 +3,7 @@ import { and, desc, eq, isNull } from 'drizzle-orm';
 import { z } from 'zod';
 import type { Db } from '../db/connection.ts';
 import { season, seasonInvite } from '../db/schema.ts';
-import { ulid } from '../organizer/ids.ts';
+import { ulid } from '../db/ids.ts';
 import { audit } from '../standings/audit.ts';
 
 /** The stored form of an invitation code: the code itself is never kept. */

@@ -5,6 +5,7 @@ import { translate } from '#lib/i18n/index.js';
 import { requireAdmin } from '#lib/server/auth/roles.js';
 import { adminPageLang } from '#lib/server/auth/stepup/page.js';
 import { db } from '#lib/server/db/index.js';
+import { userActor } from '#lib/server/db/ids.js';
 import {
 	SponsorError,
 	deleteSponsor,
@@ -35,7 +36,7 @@ export const actions: Actions = {
 		const lang = adminPageLang(event.url);
 		const form = await event.request.formData();
 		try {
-			setActive(db(), user.lichessId, idOf(form), form.get('active') === 'true');
+			setActive(db(), userActor(user.id), idOf(form), form.get('active') === 'true');
 		} catch (error) {
 			if (error instanceof SponsorError) return sponsorFailure(lang, error);
 			throw error;
@@ -53,7 +54,7 @@ export const actions: Actions = {
 		}
 		const id = idOf(form);
 		try {
-			deleteSponsor(db(), user.lichessId, id, { reason });
+			deleteSponsor(db(), userActor(user.id), id, { reason });
 		} catch (error) {
 			if (error instanceof SponsorError) return sponsorFailure(lang, error);
 			throw error;
@@ -69,7 +70,7 @@ export const actions: Actions = {
 			.split(',')
 			.filter((id) => id !== '');
 		try {
-			reorder(db(), user.lichessId, order);
+			reorder(db(), userActor(user.id), order);
 		} catch (error) {
 			if (error instanceof SponsorError) return sponsorFailure(lang, error);
 			throw error;

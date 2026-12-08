@@ -5,12 +5,9 @@
 	import RankDelta from './RankDelta.svelte';
 	import RankMedal from './RankMedal.svelte';
 	import Sparkline from './Sparkline.svelte';
-	import TitleChip from './TitleChip.svelte';
 
 	interface Row {
-		userId: string;
-		username: string;
-		title: string | null;
+		name: string;
 		points: number;
 		countedCount: number;
 		provisional?: boolean;
@@ -35,19 +32,18 @@
 </script>
 
 <a
-	href={localized(`/players/${row.userId}`)}
+	href={localized(`/players/${encodeURIComponent(row.name)}`)}
 	class="s-row"
 	class:moved
 	data-me={me}
 	data-testid="standing-row"
-	data-user={row.userId}
+	data-user={row.name}
 >
 	<RankMedal {rank} />
-	<PlayerAvatar userId={row.userId} username={row.username} />
+	<PlayerAvatar name={row.name} />
 	<span class="min-w-0">
 		<b class="text-text flex items-center gap-1.5 text-[15px] leading-5 font-semibold">
-			<span class="truncate">{row.username}</span>
-			<TitleChip title={row.title} />
+			<span class="truncate">{row.name}</span>
 			{#if me}<span class="text-primary text-xs font-bold">{t('site.you')}</span>{/if}
 		</b>
 		<small class="text-text-muted flex items-center gap-2 text-xs leading-4">

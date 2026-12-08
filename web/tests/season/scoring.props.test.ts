@@ -188,9 +188,9 @@ const compareFrac = (a: Frac, b: Frac): number => {
 function expectNaiveEqual(w: ScoringInput): void {
 	const cfg = w.config;
 	const status = new Map(w.participants.map((p) => [p.userId, p.status]));
-	const barred = new Set<string>(w.exclusions.map((e) => e.userId));
+	const barred = new Set<number>(w.exclusions.map((e) => e.userId));
 	for (const p of w.participants) {
-		if (p.tosViolation || p.disabled || p.status === 'dq') barred.add(p.userId);
+		if (p.disabled || p.status === 'dq') barred.add(p.userId);
 	}
 	const capAt = w.season.endsAt + cfg.closingCapMs;
 
@@ -200,7 +200,7 @@ function expectNaiveEqual(w: ScoringInput): void {
 		value: Frac;
 		rank: number;
 	}
-	const items = new Map<string, Item[]>();
+	const items = new Map<number, Item[]>();
 	for (const t of w.tournaments) {
 		const mine = w.results.filter((r) => r.tournamentId === t.id);
 		const accepted = mine.filter((r) => {
@@ -248,7 +248,7 @@ function expectNaiveEqual(w: ScoringInput): void {
 	}
 
 	interface Total {
-		userId: string;
+		userId: number;
 		value: Frac;
 		firsts: number;
 		podiums: number;
@@ -289,7 +289,7 @@ function expectNaiveEqual(w: ScoringInput): void {
 				? b.n - a.n
 				: compareFrac(frac(a.rankSum, a.n), frac(b.rankSum, b.n));
 		if (avg !== 0) return avg;
-		return a.userId < b.userId ? -1 : 1;
+		return a.userId - b.userId;
 	});
 
 	const actual = run(w);

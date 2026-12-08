@@ -16,16 +16,7 @@ export interface FinalMonthRequirement {
 }
 
 export interface EligibilityThresholds {
-	minAccountAgeMs: number;
-	minRatedGames: number;
 	requireRulesAccepted: boolean;
-}
-
-/** A rating band: ratings from `min` up to `max` inclusive; `max` is null for the open top band. */
-export interface RatingBand {
-	key: string;
-	min: number;
-	max: number | null;
 }
 
 export interface SeasonConfig {
@@ -50,8 +41,6 @@ export interface SeasonConfig {
 	reviewHoldDays: number;
 	closingCapMs: number;
 	registration: Registration;
-	/** Rating bands (default `DEFAULT_BANDS`); contiguous, ascending, from 0 to an open top band. */
-	bands?: readonly RatingBand[];
 }
 
 export interface SeasonWindow {
@@ -78,7 +67,7 @@ export interface TournamentInput {
 
 export interface ResultInput {
 	tournamentId: string;
-	userId: string;
+	userId: number;
 	/** Lichess rank (1 = winner); only its order matters. */
 	lichessRank: number;
 	/** At least one game played (`games_played > 0`). */
@@ -87,10 +76,9 @@ export interface ResultInput {
 }
 
 export interface ParticipantInput {
-	userId: string;
+	userId: number;
 	status: ParticipantStatus;
 	joinedAt: number;
-	tosViolation: boolean;
 	disabled: boolean;
 	/**
 	 * Rating history snapshot, including the rating at season start. A bracket's peak is the maximum
@@ -106,7 +94,7 @@ export interface RatingPoint {
 }
 
 export interface Exclusion {
-	userId: string;
+	userId: number;
 	reason: string;
 }
 
@@ -178,7 +166,7 @@ export interface BreakdownEntry {
 
 export interface StandingRow {
 	rank: number;
-	userId: string;
+	userId: number;
 	/** Exact points numerator over `Standings.pointsDen`. */
 	pointsNum: number;
 	countedCount: number;
@@ -190,7 +178,7 @@ export interface StandingRow {
 }
 
 export interface ExcludedUser {
-	userId: string;
+	userId: number;
 	reason: string;
 }
 
@@ -215,7 +203,7 @@ export interface Standings {
 export interface PodiumPlace {
 	/** 1, 2 or 3; the user's place is settled. */
 	place: 1 | 2 | 3;
-	userId: string;
+	userId: number;
 	/** `points` when no tie, `head_to_head` for the mini-league, `playoff` for the injected result. */
 	resolvedBy: 'points' | 'head_to_head' | 'playoff';
 }
@@ -225,12 +213,12 @@ export interface PodiumTie {
 	sharedPlace: number;
 	/** Places of the top 3 the group contests. */
 	slots: number;
-	userIds: readonly string[];
+	userIds: readonly number[];
 	pointsNum: number;
 }
 
 export interface PodiumIneligible {
-	userId: string;
+	userId: number;
 	reasons: readonly PodiumIneligibleReason[];
 }
 

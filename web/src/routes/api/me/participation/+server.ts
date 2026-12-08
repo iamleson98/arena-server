@@ -35,14 +35,14 @@ export const GET: RequestHandler = ({ locals, getClientAddress }) => {
 	const limit = takeAll(
 		[
 			[authLimits.meIp, key],
-			[authLimits.meUser, user.lichessId],
+			[authLimits.meUser, String(user.id)],
 			[authLimits.meGlobal, GLOBAL]
 		],
 		now
 	);
 	if (!limit.ok) return tooManyRequests(limit.retryAfterSeconds);
 
-	const view = buildParticipationView(db(), user.lichessId, now);
+	const view = buildParticipationView(db(), user.id, now);
 	if (!view) return json({ authenticated: false }, { status: 401, headers: NO_STORE });
 	return json(view, { headers: NO_STORE });
 };

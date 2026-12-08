@@ -3,13 +3,7 @@ import { z } from 'zod';
 import { confirmShape } from '#lib/schemas/admin-season.js';
 import { db } from '#lib/server/db/index.js';
 import { season } from '#lib/server/db/schema.js';
-import { organizerContext } from '#lib/server/organizer/context.js';
-import { applyRemovalFollowUps } from '#lib/server/participation/followups.js';
-import {
-	approveParticipant,
-	removeParticipant,
-	type RemovalFollowUp
-} from '#lib/server/participation/index.js';
+import { approveParticipant, removeParticipant } from '#lib/server/participation/index.js';
 import { disqualify, reinstateParticipant } from '#lib/server/standings/index.js';
 import { suiParseFormData } from '#lib/sui/form/kit.js';
 import {
@@ -22,30 +16,8 @@ import {
 	type AdminEvent
 } from '../seasons/common.server.js';
 
-const Target = { seasonId: z.string().min(1).max(64), userId: z.string().min(1).max(64) };
-
-/** What happened to the Lichess side of a change: the allow-lists refreshed and why some were not. */
-export interface LichessFollowUp {
-	refreshed: number;
-	failed: number;
-	/** The sync engine is not running here: the lists are refreshed when it is (or from Tournaments). */
-	pending: boolean;
-}
-
-/** Refreshes the allow-lists a change touched, through the organizer, when the engine runs. */
-export async function followUpOf(
-	actor: string,
-	followUp: RemovalFollowUp
-): Promise<LichessFollowUp> {
-	if (followUp.refreshAllowList.length === 0) return { refreshed: 0, failed: 0, pending: false };
-	const context = organizerContext();
-	if (!context.ok) return { refreshed: 0, failed: 0, pending: true };
-	const { refreshed } = await applyRemovalFollowUps(db(), context.ctx, followUp, actor);
-	const ok = refreshed.filter(
-		(r) => r.outcome.status !== 'error' && r.outcome.status !== 'refused'
-	);
-	return { refreshed: ok.length, failed: refreshed.length - ok.length, pending: false };
-}
+const UserId = z.coerce.number().int().positive().max(Number.MAX_SAFE_INTEGER);
+const Target = { seasonId: z.string().min(1).max(64), userId: UserId };
 
 const ApproveForm = z.object(Target);
 
@@ -57,43 +29,33 @@ export async function approve(event: AdminEvent) {
 	if (!parsed.ok) return invalid(parsed.errors);
 	const result = approveParticipant(db(), parsed.data, actor);
 	if (!result.ok) return refuse(lang, result.error);
-	const lichess = await followUpOf(actor, {
-		kickIntentId: null,
-		refreshAllowList: result.refreshAllowList
-	});
-	return { ok: true as const, changed: result.changed, lichess };
+	return { ok: true as const, changed: result.changed };
 }
 
 const BulkForm = z.object({
 	seasonId: Target.seasonId,
-	userId: z.array(z.string().min(1).max(64)).min(1).max(200)
+	userId: z.array(UserId).min(1).max(200)
 });
 
-/** Approve every selected participant that is still pending; the allow-lists are refreshed once. */
+/** Approve every selected participant that is still pending. */
 export async function bulkApprove(event: AdminEvent) {
 	const actor = actionActor(event);
 	const parsed = suiParseFormData(BulkForm, await event.request.formData());
 	if (!parsed.ok) return invalid(parsed.errors);
 	let approved = 0;
 	let skipped = 0;
-	const tournaments = new Set<string>();
 	for (const userId of new Set(parsed.data.userId)) {
 		const result = approveParticipant(db(), { seasonId: parsed.data.seasonId, userId }, actor);
 		if (result.ok && result.changed) approved += 1;
 		else skipped += 1;
-		if (result.ok) result.refreshAllowList.forEach((id) => tournaments.add(id));
 	}
-	const lichess = await followUpOf(actor, {
-		kickIntentId: null,
-		refreshAllowList: [...tournaments].sort()
-	});
-	return { ok: true as const, approved, skipped, lichess };
+	return { ok: true as const, approved, skipped };
 }
 
 const reasonOnly = (event: AdminEvent) =>
 	z.object({ ...Target, ...confirmShape({ reason: true }, messagesFor(pageLang(event))) });
 
-/** Remove a participant with a reason: the team exit is queued and the allow-lists refreshed. */
+/** Remove a participant with a reason. */
 export async function remove(event: AdminEvent) {
 	const actor = actionActor(event);
 	const lang = pageLang(event);
@@ -102,13 +64,7 @@ export async function remove(event: AdminEvent) {
 	const { seasonId, userId, reason } = parsed.data;
 	const result = removeParticipant(db(), { seasonId, userId, reason: reason ?? '' }, actor);
 	if (!result.ok) return refuse(lang, result.error);
-	const lichess = await followUpOf(actor, result.followUp);
-	return {
-		ok: true as const,
-		changed: result.changed,
-		kickQueued: result.followUp.kickIntentId !== null,
-		lichess
-	};
+	return { ok: true as const, changed: result.changed };
 }
 
 /**

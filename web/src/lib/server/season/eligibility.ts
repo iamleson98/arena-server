@@ -13,12 +13,7 @@ import type {
 import { headToHead, type H2HGame } from './headtohead.ts';
 
 export interface JoinAccount {
-	/** Lichess account creation time; null when unknown. */
-	createdAtLichess: number | null;
-	/** Lichess rated games played; null when unknown. */
-	ratedGames: number | null;
 	disabled: boolean;
-	tosViolation: boolean;
 }
 
 /** State of an invitation link as loaded from the DB; null when the code matched nothing. */
@@ -42,10 +37,6 @@ export interface JoinRequest {
 export type JoinDenyReason =
 	| 'season_closed'
 	| 'account_not_in_good_standing'
-	| 'account_age_unknown'
-	| 'account_too_young'
-	| 'rated_games_unknown'
-	| 'too_few_rated_games'
 	| 'rules_not_accepted'
 	| 'invite_required'
 	| 'invite_revoked'
@@ -62,14 +53,7 @@ export function joinEligibility(req: JoinRequest): JoinDecision {
 	const reasons: JoinDenyReason[] = [];
 	if (req.seasonState !== 'scheduled' && req.seasonState !== 'live')
 		reasons.push('season_closed');
-	if (account.disabled || account.tosViolation) reasons.push('account_not_in_good_standing');
-	if (account.createdAtLichess === null) reasons.push('account_age_unknown');
-	else if (now - account.createdAtLichess < config.eligibility.minAccountAgeMs) {
-		reasons.push('account_too_young');
-	}
-	if (account.ratedGames === null) reasons.push('rated_games_unknown');
-	else if (account.ratedGames < config.eligibility.minRatedGames)
-		reasons.push('too_few_rated_games');
+	if (account.disabled) reasons.push('account_not_in_good_standing');
 	if (config.eligibility.requireRulesAccepted && !req.rulesAccepted)
 		reasons.push('rules_not_accepted');
 	if (config.registration === 'invite_only') {
@@ -122,7 +106,7 @@ export function podiumEligibility(
  * Playoff resolver for ties the mini-league leaves open. Receives users still tied and returns
  * them as ordered tiers (best first), or null when it cannot decide.
  */
-export type HeadToHead = (userIds: readonly string[]) => readonly (readonly string[])[] | null;
+export type HeadToHead = (userIds: readonly number[]) => readonly (readonly number[])[] | null;
 
 export interface PodiumOptions {
 	/** Season games used by the default head-to-head mini-league (counted tournaments only). */
@@ -131,12 +115,12 @@ export interface PodiumOptions {
 	playoff?: HeadToHead;
 }
 
-const FLAG_REASONS: ReadonlySet<string> = new Set(['tos_violation', 'disabled']);
+const FLAG_REASONS: ReadonlySet<string> = new Set(['disabled']);
 
 function validTiers(
-	group: readonly string[],
-	tiers: readonly (readonly string[])[] | null
-): readonly (readonly string[])[] | null {
+	group: readonly number[],
+	tiers: readonly (readonly number[])[] | null
+): readonly (readonly number[])[] | null {
 	if (tiers === null) return null;
 	const flat = tiers.flat();
 	if (flat.length !== group.length || tiers.some((t) => t.length === 0)) return null;
@@ -149,7 +133,7 @@ function placeOf(n: number): 1 | 2 | 3 | null {
 }
 
 interface Tier {
-	ids: readonly string[];
+	ids: readonly number[];
 	by: 'head_to_head' | 'playoff';
 }
 
@@ -191,7 +175,7 @@ export function podium(
 			if (row) group.push(row);
 			i += 1;
 		}
-		const ids = group.map((r) => r.userId).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+		const ids = group.map((r) => r.userId).sort((a, b) => a - b);
 		const only = group[0];
 		const first = placeOf(pos);
 		if (group.length === 1 && only && first) {

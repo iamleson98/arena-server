@@ -1,13 +1,13 @@
 import { eq, inArray, max, sql } from 'drizzle-orm';
 import type { Db } from '../db/connection.ts';
 import { season, seasonLive, seasonStanding, tournament, user } from '../db/schema.ts';
-import { DEFAULT_BANDS, type RatingBand } from '../season/index.ts';
 import { currentSeason, syncSummary } from '../standings/api.ts';
-import { seasonConfig, type SeasonRow } from '../standings/loader.ts';
+import type { SeasonRow } from '../standings/loader.ts';
 import type {
 	ConditionView,
 	DataAge,
 	Paging,
+	AdminPlayerRef,
 	PlayerRef,
 	SeasonStatus,
 	SeasonSummary,
@@ -80,32 +80,37 @@ export function dataAge(db: Db, now: number, seasonId: string | null): DataAge {
 		available: sync.available,
 		stale: sync.stale,
 		state: sync.state,
-		lagMs: sync.liveLagMs,
-		lanePausedUntil: sync.lanePausedUntil,
 		standingsComputedAt: standings?.at ?? null,
 		liveComputedAt: live?.at ?? null
 	};
 }
 
-/** Public identity of users (Lichess public data only), by lowercase id. */
-export function playerRefs(db: Db, ids: readonly string[]): Map<string, PlayerRef> {
-	const refs = new Map<string, PlayerRef>();
+/** Display names of users by id; a missing id simply has no entry. */
+export function displayNames(db: Db, ids: readonly number[]): Map<number, string> {
+	const names = new Map<number, string>();
 	const unique = [...new Set(ids)];
 	for (let i = 0; i < unique.length; i += 500) {
 		for (const u of db
-			.select({ id: user.lichessId, username: user.username, title: user.title })
+			.select({ id: user.id, name: user.displayName })
 			.from(user)
-			.where(inArray(user.lichessId, unique.slice(i, i + 500)))
+			.where(inArray(user.id, unique.slice(i, i + 500)))
 			.all()) {
-			refs.set(u.id, { userId: u.id, username: u.username, title: u.title });
+			names.set(u.id, u.name);
 		}
 	}
-	return refs;
+	return names;
 }
 
-/** A ref for an id the mirror does not know: the id stands in for the name. */
-export const refOf = (refs: ReadonlyMap<string, PlayerRef>, userId: string): PlayerRef =>
-	refs.get(userId) ?? { userId, username: userId, title: null };
+/** The public ref of a user id; an id the mirror does not know shows an empty name. */
+export const refOf = (names: ReadonlyMap<number, string>, userId: number): PlayerRef => ({
+	name: names.get(userId) ?? ''
+});
+
+/** The admin ref: the public one plus the user id. */
+export const adminRefOf = (names: ReadonlyMap<number, string>, userId: number): AdminPlayerRef => ({
+	userId,
+	...refOf(names, userId)
+});
 
 export function phaseOf(status: string): TournamentPhase {
 	switch (status) {
@@ -181,7 +186,3 @@ export function conditionsOf(raw: Record<string, unknown> | null): ConditionView
 	if (raw.onlyTitled === true) out.push({ key: 'titled_only', value: null });
 	return out;
 }
-
-/** The season's bands (config override or the defaults). */
-export const bandsOf = (row: SeasonRow): readonly RatingBand[] =>
-	seasonConfig(row).bands ?? DEFAULT_BANDS;

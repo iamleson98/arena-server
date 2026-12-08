@@ -43,8 +43,24 @@ export function tempDb(): TestDb {
 	};
 }
 
-export const ids = (n: number): string[] =>
-	Array.from({ length: n }, (_, i) => `u${String(i + 1).padStart(2, '0')}`);
+/** User ids 1..n; user `n` is named `U0n` (two digits). */
+export const ids = (n: number): number[] => Array.from({ length: n }, (_, i) => i + 1);
+
+export const nameOf = (id: number): string => `U${String(id).padStart(2, '0')}`;
+
+/** A signed-up user with a fixed display name, birth date and acceptance time. */
+export function insertUser(db: Conn, id: number, name: string = nameOf(id)): void {
+	db.insert(user)
+		.values({
+			id,
+			displayName: name,
+			nameKey: name.toLowerCase(),
+			birthDate: '2000-01-01',
+			rulesAcceptedAt: T0,
+			createdAt: T0
+		})
+		.run();
+}
 
 export interface SeedOptions {
 	status?: string;
@@ -56,7 +72,7 @@ export interface SeedOptions {
 	endsAt?: number;
 }
 
-export function seedSeason(db: Db, options: SeedOptions = {}): string[] {
+export function seedSeason(db: Db, options: SeedOptions = {}): number[] {
 	const users = ids(options.users ?? 10);
 	db.insert(season)
 		.values({
@@ -69,12 +85,11 @@ export function seedSeason(db: Db, options: SeedOptions = {}): string[] {
 			frozenAt: options.frozenAt ?? null,
 			reviewEndsAt: options.reviewEndsAt ?? null,
 			config: { ...CONFIG, ...options.config },
-			teamId: 'team',
 			createdAt: T0 - DAY
 		})
 		.run();
 	for (const id of users) {
-		db.insert(user).values({ lichessId: id, username: id.toUpperCase(), createdAt: T0 }).run();
+		insertUser(db, id);
 		db.insert(seasonParticipant)
 			.values({ seasonId: SEASON_ID, userId: id, joinedAt: T0, status: 'active' })
 			.run();
@@ -127,11 +142,11 @@ export interface ResultOptions {
 	fetchedAt?: number;
 }
 
-/** Rows in Lichess order: `order[0]` is rank 1. */
+/** Rows in result order: `order[0]` is rank 1. */
 export function addResults(
 	db: Conn,
 	tournamentId: string,
-	order: readonly string[],
+	order: readonly number[],
 	o: ResultOptions = {}
 ): void {
 	order.forEach((userId, i) => {
@@ -177,7 +192,7 @@ export function shuffled<T>(items: readonly T[], seed: number): T[] {
 }
 
 /** Five finished, finalised arenas a week apart in the last two months, in shuffled rank order. */
-export function seedRace(db: Db, users: readonly string[], count = 5): string[] {
+export function seedRace(db: Db, users: readonly number[], count = 5): string[] {
 	const tids: string[] = [];
 	for (let i = 0; i < count; i++) {
 		const id = `t${i + 1}`;

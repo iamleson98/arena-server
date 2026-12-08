@@ -1,18 +1,16 @@
-import { eq, inArray } from 'drizzle-orm';
+import { inArray } from 'drizzle-orm';
 import { z } from 'zod';
 import { awardFormSchema, confirmShape, tieFormSchema } from '#lib/schemas/admin-season.js';
 import { db } from '#lib/server/db/index.js';
-import { season, user } from '#lib/server/db/schema.js';
+import { user } from '#lib/server/db/schema.js';
 import {
 	awardTrophy,
 	finalisePreview,
 	finaliseSeason,
 	latestTieDecision,
 	recordTieDecision,
-	requestFreshResyncForReview,
 	revokeTrophy
 } from '#lib/server/standings/index.js';
-import { audit } from '#lib/server/standings/audit.js';
 import { suiParseFormData } from '#lib/sui/form/kit.js';
 import type { Locale } from '#lib/i18n/locales.js';
 import { translate, type TranslationKey } from '#lib/i18n/index.js';
@@ -30,11 +28,10 @@ import { fail } from '@sveltejs/kit';
 
 type ReviewEvent = AdminEvent & { params: { seasonId: string } };
 
-const blocksFail = (lang: Locale, reasons: readonly string[], resyncRequested = 0) =>
+const blocksFail = (lang: Locale, reasons: readonly string[]) =>
 	fail(409, {
 		code: 'finalise_blocked',
 		reasons,
-		resyncRequested,
 		errors: {
 			'': [
 				translate(lang, 'adminseason.err.finalise_blocked'),
@@ -49,7 +46,7 @@ const blocksFail = (lang: Locale, reasons: readonly string[], resyncRequested = 
 /** The podium the owner did not review, in words: who is where now. */
 function podiumChangedFail(
 	lang: Locale,
-	podium: { places: readonly { place: number; userId: string }[] },
+	podium: { places: readonly { place: number; userId: number }[] },
 	digest: string
 ) {
 	const ids = podium.places.map((p) => p.userId);
@@ -57,9 +54,9 @@ function podiumChangedFail(
 		ids.length === 0
 			? []
 			: db()
-					.select({ id: user.lichessId, name: user.username })
+					.select({ id: user.id, name: user.displayName })
 					.from(user)
-					.where(inArray(user.lichessId, ids))
+					.where(inArray(user.id, ids))
 					.all()
 					.map((u) => [u.id, u.name])
 	);
@@ -78,7 +75,7 @@ function podiumChangedFail(
 /**
  * Finalise the season: the one irreversible step (trophies written, podium public; only an audited
  * revocation changes it afterwards). The form carries the digest of the podium the owner reviewed;
- * it is compared with the podium now BEFORE the authenticator code is spent (a re-sync, a
+ * it is compared with the podium now BEFORE the authenticator code is spent (a new result, a
  * disqualification or a second admin's tie decision may have moved it) and again by
  * `finaliseSeason` inside its transaction. Then, if anything blocks, the reasons come back without
  * spending the code; otherwise the fresh code is checked and the guard runs once more.
@@ -117,7 +114,7 @@ export async function finalise(event: ReviewEvent) {
 		case 'ok':
 			return { ok: true as const, trophies: outcome.trophies.length };
 		case 'blocked':
-			return blocksFail(lang, outcome.reasons, outcome.resyncRequested);
+			return blocksFail(lang, outcome.reasons);
 		case 'already_final':
 			return refuse(lang, 'already_final');
 		case 'podium_changed':
@@ -129,31 +126,7 @@ export async function finalise(event: ReviewEvent) {
 	}
 }
 
-/** Ask the sync to re-fetch the final results of every scoring tournament (so the freshness guard can pass). */
-export async function resync(event: ReviewEvent) {
-	const actor = actionActor(event);
-	const lang = pageLang(event);
-	const seasonId = event.params.seasonId;
-	if (!db().select({ id: season.id }).from(season).where(eq(season.id, seasonId)).get()) {
-		return refuse(lang, 'unknown_season', 404);
-	}
-	// the flags and the audit row that says who set them are one transaction
-	const at = Date.now();
-	const requested = db().transaction((tx) => {
-		const count = requestFreshResyncForReview(tx, seasonId, at);
-		audit(tx, {
-			at,
-			actor,
-			action: 'season.resync_requested',
-			target: seasonId,
-			payload: { seasonId, requested: count }
-		});
-		return count;
-	});
-	return { ok: true as const, requested };
-}
-
-/** Record how a top-3 tie is settled: a Lichess playoff result (best first) or shared places. */
+/** Record how a top-3 tie is settled: a playoff result (best first) or shared places. */
 export async function tie(event: ReviewEvent) {
 	const actor = actionActor(event);
 	const lang = pageLang(event);
@@ -165,7 +138,8 @@ export async function tie(event: ReviewEvent) {
 	const order = parsed.data.order
 		.split(',')
 		.map((id) => id.trim())
-		.filter((id) => id !== '');
+		.filter((id) => id !== '')
+		.map(Number);
 	const result = recordTieDecision(
 		db(),
 		event.params.seasonId,
@@ -178,7 +152,9 @@ export async function tie(event: ReviewEvent) {
 	return { ok: true as const, auditRef: result.auditRef };
 }
 
-const UserForm = z.object({ userId: z.string().min(1).max(64) });
+const UserForm = z.object({
+	userId: z.coerce.number().int().positive().max(Number.MAX_SAFE_INTEGER)
+});
 
 /** A finalist's games as a PGN file, from the mirror (a POST: no side effect on a GET). */
 export async function pgn(event: ReviewEvent) {

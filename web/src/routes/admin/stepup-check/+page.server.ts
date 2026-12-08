@@ -13,7 +13,7 @@ export const load: PageServerLoad = (event) => {
 	const user = requireAdmin(event, { stepUp: false });
 	return {
 		lang: adminPageLang(event.url),
-		enrolled: getTotp(db(), user.lichessId) !== undefined,
+		enrolled: getTotp(db(), user.id) !== undefined,
 		verifiedUntil: event.locals.session?.adminVerifiedUntil ?? null
 	};
 };

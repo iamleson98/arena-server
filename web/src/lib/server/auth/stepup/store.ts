@@ -5,6 +5,7 @@ import type { Conn } from '../../sync/state.ts';
 import { sha256Hex } from '../crypto.ts';
 import { auditAdminAuth } from './audit.ts';
 import { base32Encode } from './base32.ts';
+import { userActor } from '../../db/ids.ts';
 
 /** An enrolment code works once, within 15 minutes. */
 export const ENROL_CODE_TTL_MS = 15 * 60_000;
@@ -24,43 +25,39 @@ export function normalizeEnrolCode(raw: string): string | null {
 /** `ABCD-EFGH-...`: eight groups of four, easier to read aloud and to paste. */
 export const formatEnrolCode = (code: string): string => code.match(/.{4}/g)?.join('-') ?? code;
 
-export const getTotp = (conn: Conn, lichessId: string) =>
-	conn.select().from(adminTotp).where(eq(adminTotp.userId, lichessId)).get();
+export const getTotp = (conn: Conn, userId: number) =>
+	conn.select().from(adminTotp).where(eq(adminTotp.userId, userId)).get();
 
 /** The session still exists, is this account's and has not reached its absolute expiry. */
 export const hasLiveSession = (
 	conn: Conn,
 	sessionId: string,
-	lichessId: string,
+	userId: number,
 	now: number
 ): boolean =>
 	conn
 		.select({ id: session.id })
 		.from(session)
 		.where(
-			and(
-				eq(session.id, sessionId),
-				eq(session.userId, lichessId),
-				gt(session.expiresAt, now)
-			)
+			and(eq(session.id, sessionId), eq(session.userId, userId), gt(session.expiresAt, now))
 		)
 		.get() !== undefined;
 
 /**
- * Issues a single-use enrolment code for `lichessId` (the server CLI only). Only the SHA-256
+ * Issues a single-use enrolment code for `userId` (the server CLI only). Only the SHA-256
  * is stored; the code itself is returned once. Earlier unused codes of the user stop working,
  * and long-expired rows are swept on the way.
  */
 export function issueEnrolCode(
 	conn: Conn,
-	input: { lichessId: string; actor: string; now: number }
+	input: { userId: number; actor: string; now: number }
 ): { code: string; expiresAt: number } {
 	const code = base32Encode(randomBytes(ENROL_CODE_BYTES));
 	const expiresAt = input.now + ENROL_CODE_TTL_MS;
 	conn.delete(adminEnrolCode)
 		.where(
 			or(
-				and(eq(adminEnrolCode.userId, input.lichessId), isNull(adminEnrolCode.usedAt)),
+				and(eq(adminEnrolCode.userId, input.userId), isNull(adminEnrolCode.usedAt)),
 				lt(adminEnrolCode.expiresAt, input.now - PURGE_AFTER_MS)
 			)
 		)
@@ -68,7 +65,7 @@ export function issueEnrolCode(
 	conn.insert(adminEnrolCode)
 		.values({
 			id: crypto.randomUUID(),
-			userId: input.lichessId,
+			userId: input.userId,
 			codeHash: sha256Hex(code),
 			expiresAt,
 			createdAt: input.now
@@ -78,7 +75,7 @@ export function issueEnrolCode(
 		at: input.now,
 		actor: input.actor,
 		action: 'admin.enrol.code_issued',
-		target: input.lichessId,
+		target: userActor(input.userId),
 		payload: { expiresAt }
 	});
 	return { code, expiresAt };
@@ -94,7 +91,7 @@ export type ConsumeFailure = 'malformed' | 'unknown' | 'expired' | 'used' | 'wro
  */
 export function consumeEnrolCode(
 	conn: Conn,
-	input: { lichessId: string; code: string; now: number }
+	input: { userId: number; code: string; now: number }
 ): { ok: true; id: string } | { ok: false; reason: ConsumeFailure } {
 	const code = normalizeEnrolCode(input.code);
 	if (code === null) return { ok: false, reason: 'malformed' };
@@ -105,7 +102,7 @@ export function consumeEnrolCode(
 		.where(
 			and(
 				eq(adminEnrolCode.codeHash, hash),
-				eq(adminEnrolCode.userId, input.lichessId),
+				eq(adminEnrolCode.userId, input.userId),
 				isNull(adminEnrolCode.usedAt),
 				gt(adminEnrolCode.expiresAt, input.now)
 			)
@@ -115,33 +112,33 @@ export function consumeEnrolCode(
 	if (won) return { ok: true, id: won.id };
 	const row = conn.select().from(adminEnrolCode).where(eq(adminEnrolCode.codeHash, hash)).get();
 	if (!row) return { ok: false, reason: 'unknown' };
-	if (row.userId !== input.lichessId) return { ok: false, reason: 'wrong_user' };
+	if (row.userId !== input.userId) return { ok: false, reason: 'wrong_user' };
 	if (row.usedAt !== null) return { ok: false, reason: 'used' };
 	return { ok: false, reason: 'expired' };
 }
 
 /** The enrolment code row a pending enrolment was started with is still there (a reset removes it). */
-export const spentEnrolCodeExists = (conn: Conn, id: string, lichessId: string): boolean =>
+export const spentEnrolCodeExists = (conn: Conn, id: string, userId: number): boolean =>
 	conn
 		.select({ id: adminEnrolCode.id })
 		.from(adminEnrolCode)
 		.where(
 			and(
 				eq(adminEnrolCode.id, id),
-				eq(adminEnrolCode.userId, lichessId),
+				eq(adminEnrolCode.userId, userId),
 				isNotNull(adminEnrolCode.usedAt)
 			)
 		)
 		.get() !== undefined;
 
 /** Unused, unexpired enrolment codes of an account (the CLI status). */
-export const pendingEnrolCodes = (conn: Conn, lichessId: string, now: number): number =>
+export const pendingEnrolCodes = (conn: Conn, userId: number, now: number): number =>
 	conn
 		.select({ n: sql<number>`count(*)` })
 		.from(adminEnrolCode)
 		.where(
 			and(
-				eq(adminEnrolCode.userId, lichessId),
+				eq(adminEnrolCode.userId, userId),
 				isNull(adminEnrolCode.usedAt),
 				gt(adminEnrolCode.expiresAt, now)
 			)

@@ -14,12 +14,10 @@ import {
 } from './support.ts';
 
 // The season console in a real browser against `node build` and the seeded demo database: seasons
-// (planner, invitations), participants, tournaments, appeals, flag reports and the review page.
-// The sync engine is not running in this server, so the organizer actions say so; creating
-// tournaments against the mock Lichess is covered by the vitest suite (tests/admin-season).
+// (with invitations), participants, tournaments, appeals, flag reports and the review page.
 test.describe.configure({ mode: 'serial' });
 
-test('seasons: the list, the planner and an invitation whose code is shown once', async ({
+test('seasons: the list, the detail and an invitation whose code is shown once', async ({
 	page,
 	context
 }) => {
@@ -50,25 +48,6 @@ test('seasons: the list, the planner and an invitation whose code is shown once'
 	await page.goto(`/admin/seasons/${LIVE}`);
 	await expect(page.getByTestId('overview')).toContainText('Đang diễn ra');
 	await expect(page.getByTestId('locked-note')).toContainText('chỉ sửa được tên');
-	await expect(page.getByTestId('planner')).toContainText('Lập lịch giải đấu');
-	const rows = page.getByTestId('plan-row');
-	await expect(rows.first()).toBeVisible();
-	expect(await rows.count()).toBeGreaterThan(5);
-	await expect(page.getByTestId('plan-table')).toContainText('Arena');
-
-	// the dry run is a person's own request and changes nothing
-	await page.getByTestId('plan-check').click();
-	await expect(page.getByTestId('dry-run')).toContainText('Hạn mức Lichess');
-	await expect(page.getByTestId('dry-run')).toContainText('Giới hạn theo tuần');
-
-	// creating on Lichess without the sync engine says so, and stops at the first row
-	await page.getByTestId('plan-create').click();
-	await expect(page.getByTestId('plan-confirm-dialog')).toBeVisible();
-	await page.getByTestId('plan-create-confirm').click();
-	await expect(page.getByTestId('plan-outcome').first()).toContainText(
-		'Bộ đồng bộ Lichess không chạy'
-	);
-	await expect(page.getByTestId('plan-outcome')).toHaveCount(await rows.count());
 
 	// an invitation: the full link once, never again
 	await page.getByTestId('invite-create').click();
@@ -134,22 +113,19 @@ test('participants: filters, the detail drawer and an export with no more than f
 		.replace(/^\uFEFF/, '')
 		.trim()
 		.split(/\r?\n/);
-	expect(lines[0]).toBe('"username","status","band","joinedAt"');
+	expect(lines[0]).toBe('"userId","name","status","joinedAt"');
 	expect(lines.length).toBe(shown + 1);
 	for (const line of lines.slice(1)) expect(line.split('","')).toHaveLength(4);
 	expect(errors).toEqual([]);
 });
 
-test('tournaments: the mirror with the organizer intent, and the organizer actions explained', async ({
-	page,
-	context
-}) => {
+test('tournaments: the mirror, read only', async ({ page, context }) => {
 	const errors = collectErrors(page);
 	await signIn(context, fresh());
 	await page.goto('/admin/tournaments');
 	await expect(page.getByRole('heading', { level: 1 })).toHaveText('Giải đấu');
-	await expect(page.getByTestId('tournaments-list')).toContainText('Lichess');
-	await expect(page.getByTestId('organizer-off')).toContainText('SYNC_ENABLED');
+	await expect(page.getByTestId('tournaments-list')).toContainText('Blitz Arena');
+	await expect(page.getByTestId('tournaments-list').getByRole('button')).toHaveCount(0);
 	await shot(page, 'tournaments-1280');
 	await expectAccessible(page);
 	expect(errors).toEqual([]);
@@ -173,7 +149,7 @@ test('appeals and flag reports are evidence: a step-up is asked for, then a deci
 				.prepare(
 					`select user_id as id from season_participant where season_id = ? and status = 'active' order by user_id desc limit 1`
 				)
-				.get(LIVE) as { id: string }
+				.get(LIVE) as { id: number }
 	).id;
 	withDb((db) => {
 		db.prepare(
@@ -182,7 +158,7 @@ test('appeals and flag reports are evidence: a step-up is asked for, then a deci
 		).run(LIVE, participant, Date.now() + 86_400_000, Date.now() - 3_600_000);
 		db.prepare(
 			`insert into flag_report (id, season_id, user_id, note, status, created_by, created_at)
-			 values ('e2e-flag', ?, ?, 'e2e: Lichess marked the account', 'open', 'sync', ?)`
+			 values ('e2e-flag', ?, ?, 'e2e: reported by a player', 'open', 'user:1', ?)`
 		).run(LIVE, participant, Date.now() - 3_600_000);
 	});
 	try {
@@ -202,16 +178,16 @@ test('appeals and flag reports are evidence: a step-up is asked for, then a deci
 		await expect(page.getByTestId('appeal').first()).toContainText('Đã bác bỏ');
 
 		await page.goto('/admin/flags');
-		await expect(page.getByTestId('flags-binding')).toContainText('ràng buộc');
+		await expect(page.getByTestId('flags-binding')).toContainText('không thể mở khoá');
 		const flag = page.getByTestId('flag').first();
-		await expect(flag).toContainText('e2e: Lichess marked the account');
+		await expect(flag).toContainText('e2e: reported by a player');
 		await shot(page, 'flags-1280');
 		await expectAccessible(page);
 		await flag.getByTestId('flag-dismiss').click();
 		await page
 			.getByTestId('flag-dismiss-form-dialog')
 			.getByLabel('Lý do')
-			.fill('Lichess đã gỡ dấu');
+			.fill('Báo nhầm sau khi xem lại');
 		await page.getByTestId('flag-dismiss-form-confirm').click();
 		await expect(page.getByTestId('flags-notice')).toContainText('Đã đóng báo cáo');
 	} finally {
@@ -242,7 +218,6 @@ test('review: evidence prompts a step-up, the checklist fails for a live season,
 	await expect(page.getByTestId('check-in_review')).toContainText('không ở giai đoạn thẩm định');
 	await expect(page.getByTestId('finalise')).toBeDisabled();
 	await expect(page.getByTestId('finalise-disabled')).toBeVisible();
-	await expect(page.getByTestId('force-resync')).toBeEnabled();
 	await expect(page.getByTestId('provisional-badge')).toContainText('chờ thẩm định fair-play');
 
 	const finalists = page.getByTestId('finalist');

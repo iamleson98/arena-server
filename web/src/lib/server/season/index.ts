@@ -1,16 +1,6 @@
 export * from './types.ts';
 export { DEFAULT_SEASON_CONFIG } from './config.ts';
 export {
-	DEFAULT_BANDS,
-	assignBand,
-	bandStandings,
-	mostImproved,
-	validateBands,
-	type BandParticipant,
-	type MostImprovedEntry,
-	type MostImprovedInput
-} from './bands.ts';
-export {
 	seasonStandings,
 	tournamentPoints,
 	validateConfig,

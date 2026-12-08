@@ -1,3 +1,5 @@
+import { createHmac, randomBytes } from 'node:crypto';
+
 export type RateDecision = { ok: true } | { ok: false; retryAfterSeconds: number };
 
 export type RateLimiter = {
@@ -90,22 +92,102 @@ export const GLOBAL = '*';
 
 /**
  * Per route class, each with its own capped map: `*Ip` keyed by the caller (`clientKey`),
- * `meUser` by Lichess id, `*Global` one ceiling for the route. The per-IP allowance is generous
- * on purpose: Vietnamese mobile carriers put many subscribers behind one address (CGNAT), so a
- * low per-IP limit would lock real players out.
+ * `*User` by user id, `*Address` by the HMAC of an email address (`addressKey`), `*Global` one
+ * ceiling for the route. The per-IP allowance is generous on purpose: Vietnamese mobile carriers
+ * put many subscribers behind one address (CGNAT), so a low per-IP limit would lock real players
+ * out; the per-address limits and the sign-in backoff are what stop guessing at one account.
  *
- * Turnstile hook point: when `loginIp` (or `callbackIp`) refuses, `/auth/login` is where a
- * Cloudflare Turnstile challenge would be demanded instead of an outright 429.
+ * Turnstile hook point: when an `*Ip` limiter refuses, the form is where a Cloudflare Turnstile
+ * challenge would be demanded instead of an outright 429.
  */
 export const authLimits = {
-	loginIp: createRateLimiter({ capacity: 30, refillPerSecond: 0.5 }),
-	loginGlobal: createRateLimiter({ capacity: 300, refillPerSecond: 5, maxKeys: 1 }),
-	callbackIp: createRateLimiter({ capacity: 30, refillPerSecond: 0.5 }),
-	callbackGlobal: createRateLimiter({ capacity: 300, refillPerSecond: 5, maxKeys: 1 }),
+	/** Google sign-in starts and callbacks. */
+	oidcIp: createRateLimiter({ capacity: 30, refillPerSecond: 0.5 }),
+	oidcGlobal: createRateLimiter({ capacity: 300, refillPerSecond: 5, maxKeys: 1 }),
+	/** Email + password sign-in attempts. */
+	signinIp: createRateLimiter({ capacity: 30, refillPerSecond: 0.5 }),
+	signinAddress: createRateLimiter({ capacity: 10, refillPerSecond: 1 / 60 }),
+	signinGlobal: createRateLimiter({ capacity: 300, refillPerSecond: 5, maxKeys: 1 }),
+	/** Requests that send mail (sign-up link, reset link, email change). */
+	mailIp: createRateLimiter({ capacity: 10, refillPerSecond: 1 / 60 }),
+	/** Per destination address: over the limit, nothing is sent and the answer is the same. */
+	mailAddress: createRateLimiter({ capacity: 3, refillPerSecond: 1 / 600 }),
+	mailGlobal: createRateLimiter({ capacity: 200, refillPerSecond: 1, maxKeys: 1 }),
+	/** Forms that redeem an emailed token (finish sign-up, new password, confirm email). */
+	tokenIp: createRateLimiter({ capacity: 30, refillPerSecond: 0.5 }),
+	/** Changes on `/me` that need the current password. */
+	accountUser: createRateLimiter({ capacity: 10, refillPerSecond: 1 / 60 }),
 	meIp: createRateLimiter({ capacity: 240, refillPerSecond: 4 }),
 	meUser: createRateLimiter({ capacity: 60, refillPerSecond: 1 }),
 	meGlobal: createRateLimiter({ capacity: 3000, refillPerSecond: 50, maxKeys: 1 })
 } as const;
+
+// Address keys only: random for the life of the process, never stored, never logged.
+const ADDRESS_KEY = randomBytes(32);
+
+/** The rate-limit key of an email address (already normalised): an HMAC, not the address. */
+export const addressKey = (email: string): string =>
+	createHmac('sha256', ADDRESS_KEY).update(email).digest('hex').slice(0, 32);
+
+export type Backoff = {
+	/** Refused while the key is locked out. */
+	check(key: string, now: number): RateDecision;
+	/** Counts a failure; past `freeFailures` the key is locked for a doubling delay. */
+	fail(key: string, now: number): void;
+	/** A success forgets the key. */
+	succeed(key: string): void;
+	reset(): void;
+};
+
+/**
+ * Lockout backoff after repeated failures of one key (an email address): `freeFailures`
+ * failures are free, then each one locks the key for `baseMs`, doubling up to `maxMs`. A key is
+ * forgotten after `maxMs` without a failure. In memory, capped at `maxKeys` (oldest dropped):
+ * the same rule applies to every address, whether or not an account exists, so the lockout says
+ * nothing about existence.
+ */
+export function createBackoff(options: {
+	freeFailures: number;
+	baseMs: number;
+	maxMs: number;
+	maxKeys?: number;
+}): Backoff {
+	const { freeFailures, baseMs, maxMs, maxKeys = 20_000 } = options;
+	const entries = new Map<string, { failures: number; lockedUntil: number; lastAt: number }>();
+	return {
+		check(key, now) {
+			const entry = entries.get(key);
+			if (!entry || entry.lockedUntil <= now) return { ok: true };
+			return { ok: false, retryAfterSeconds: Math.ceil((entry.lockedUntil - now) / 1000) };
+		},
+		fail(key, now) {
+			let entry = entries.get(key);
+			if (entry && now - entry.lastAt > maxMs) entry = undefined;
+			const failures = (entry?.failures ?? 0) + 1;
+			const over = failures - freeFailures;
+			const lockedUntil = over > 0 ? now + Math.min(maxMs, baseMs * 2 ** (over - 1)) : 0;
+			entries.delete(key);
+			if (entries.size >= maxKeys) {
+				const oldest = entries.keys().next();
+				if (!oldest.done) entries.delete(oldest.value);
+			}
+			entries.set(key, { failures, lockedUntil, lastAt: now });
+		},
+		succeed(key) {
+			entries.delete(key);
+		},
+		reset() {
+			entries.clear();
+		}
+	};
+}
+
+/** Sign-in lockout per email address: 5 free failures, then 30 s doubling up to 15 minutes. */
+export const signinBackoff = createBackoff({
+	freeFailures: 5,
+	baseMs: 30_000,
+	maxMs: 15 * 60_000
+});
 
 const JSON_HEADERS = { 'content-type': 'application/json', 'cache-control': 'no-store' };
 

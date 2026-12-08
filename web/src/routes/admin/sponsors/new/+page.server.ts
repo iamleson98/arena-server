@@ -8,6 +8,7 @@ import {
 import { requireAdmin } from '#lib/server/auth/roles.js';
 import { adminPageLang } from '#lib/server/auth/stepup/page.js';
 import { db } from '#lib/server/db/index.js';
+import { userActor } from '#lib/server/db/ids.js';
 import { SponsorError, createSponsor, listForAdmin } from '#lib/server/sponsors/index.js';
 import type { Actions, PageServerLoad } from './$types';
 
@@ -30,7 +31,7 @@ export const actions: Actions = {
 		const last = listForAdmin(db()).sponsors.reduce((max, s) => Math.max(max, s.sortOrder), -1);
 		let id: string;
 		try {
-			({ id } = createSponsor(db(), user.lichessId, {
+			({ id } = createSponsor(db(), userActor(user.id), {
 				...parsed.data.fields,
 				sortOrder: last + 1,
 				logo: upload.stored && { hash: upload.stored.hash, ext: upload.stored.ext }

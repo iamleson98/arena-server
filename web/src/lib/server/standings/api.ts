@@ -10,8 +10,8 @@ import type { LivePayload } from './writer.ts';
 
 export const LIVE_CACHE_CONTROL = 'public, s-maxage=5, stale-while-revalidate=10';
 const JSON_HEADERS = { 'content-type': 'application/json; charset=utf-8' } as const;
-/** Jobs whose lag makes the numbers stale: discovery, the live board and the authoritative re-syncs. */
-const FRESHNESS_JOBS = new Set(['tournaments_discover', 'tournament_live', 'tournament_finalize']);
+/** Jobs whose lag makes the numbers stale: the official recompute and the live projection. */
+const FRESHNESS_JOBS = new Set(['standings_recompute', 'live_projection']);
 const SYNC_MEMO_MS = 2000;
 
 export const PageQuery = z.object({
@@ -33,11 +33,8 @@ export interface SeasonView {
 export interface SyncSummary {
 	available: boolean;
 	state: string;
-	/** Past three times the cadence of discovery, live or finalize, or health unreadable. */
+	/** Past three times the cadence of the recompute or the live projection, or health unreadable. */
 	stale: boolean;
-	lanePausedUntil: number | null;
-	/** Age of the last successful live fetch; null before the first. */
-	liveLagMs: number | null;
 }
 
 const seasonView = (row: SeasonRow): SeasonView => ({
@@ -67,9 +64,7 @@ export function syncSummary(db: Db, now: number): SyncSummary {
 	const value: SyncSummary = {
 		available: health.available,
 		state: health.sync.state,
-		stale: !health.available || jobs.some((j) => j.stale),
-		lanePausedUntil: health.lanePausedUntil,
-		liveLagMs: health.jobs.find((j) => j.name === 'tournament_live')?.lagMs ?? null
+		stale: !health.available || jobs.some((j) => j.stale)
 	};
 	memo.set(db, { at: now, value });
 	return value;
@@ -89,16 +84,16 @@ const matches = (header: string | null, etag: string): boolean =>
 		.map((v) => v.trim().replace(/^W\//, ''))
 		.some((v) => v === etag || v === '*');
 
-const nameMap = (db: Db, ids: readonly string[]) =>
+const nameMap = (db: Db, ids: readonly number[]) =>
 	new Map(
 		ids.length === 0
 			? []
 			: db
-					.select({ id: user.lichessId, username: user.username, title: user.title })
+					.select({ id: user.id, name: user.displayName })
 					.from(user)
-					.where(inArray(user.lichessId, [...ids]))
+					.where(inArray(user.id, [...ids]))
 					.all()
-					.map((u) => [u.id, u] as const)
+					.map((u) => [u.id, u.name] as const)
 	);
 
 /**
@@ -136,7 +131,7 @@ export function liveStandingsResponse(
 			live: null,
 			sync: { available: sync.available, state: sync.state, stale: sync.stale }
 		};
-		age = { official: null, live: null, liveSource: null, syncLag: sync.liveLagMs };
+		age = { official: null, live: null, liveSource: null };
 	} else {
 		const official = db
 			.select({
@@ -166,11 +161,8 @@ export function liveStandingsResponse(
 			...official.map((r) => r.userId),
 			...liveRows.map((r) => r.userId)
 		]);
-		const who = (userId: string) => ({
-			userId,
-			username: names.get(userId)?.username ?? userId,
-			title: names.get(userId)?.title ?? null
-		});
+		// The public name only: the user id never leaves the server.
+		const who = (userId: number) => ({ name: names.get(userId) ?? '' });
 		const pointsDen = live?.pointsDen ?? pointsDenominator(seasonConfig(row));
 		data = {
 			season: seasonView(row),
@@ -196,7 +188,7 @@ export function liveStandingsResponse(
 						total: live.total,
 						page,
 						limit,
-						rows: liveRows.map((r) => ({ ...r, ...who(r.userId) }))
+						rows: liveRows.map(({ userId, ...r }) => ({ ...r, ...who(userId) }))
 					}
 				: null,
 			sync: { available: sync.available, state: sync.state, stale: sync.stale }
@@ -204,8 +196,7 @@ export function liveStandingsResponse(
 		age = {
 			official: ageOf(stats?.at ?? null, now),
 			live: ageOf(live?.computedAt ?? null, now),
-			liveSource: ageOf(live?.sourceAt ?? null, now),
-			syncLag: sync.liveLagMs
+			liveSource: ageOf(live?.sourceAt ?? null, now)
 		};
 	}
 	// The ETag covers the data only: `serverNow` and the ages change every second.
@@ -226,9 +217,7 @@ export function seasonStatusResponse(db: Db, now: number): Response {
 			sync: {
 				available: sync.available,
 				state: sync.state,
-				stale: sync.stale,
-				lagMs: sync.liveLagMs,
-				lanePausedUntil: sync.lanePausedUntil
+				stale: sync.stale
 			}
 		},
 		200,

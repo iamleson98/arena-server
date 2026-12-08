@@ -1,4 +1,4 @@
-import { AuthConfigError, LICHESS_ID, type Env } from '../config.ts';
+import { AuthConfigError, parseUserId, type Env } from '../config.ts';
 
 export type AccessSettings =
 	| { mode: 'off'; reason: 'explicit' | 'not-configured' }
@@ -92,23 +92,24 @@ export function accessGateSettings(
 }
 
 /**
- * `ADMIN_ACCESS_EMAILS`: `lichessId=email` pairs, comma separated. When set (and the gate is
- * on), an admin must come through Cloudflare Access as that very email, so a second person with
- * Access to the application cannot use someone else's admin session. Every `ADMIN_LICHESS_IDS`
+ * `ADMIN_ACCESS_EMAILS`: `userId=email` pairs, comma separated. When set (and the gate is on),
+ * an admin must come through Cloudflare Access as that very email, so a second person with
+ * Access to the application cannot use someone else's admin session. Every `ADMIN_USER_IDS`
  * entry must have one. `undefined` when unset.
  */
 export function accessEmails(
 	env: Env = process.env,
-	admins: ReadonlySet<string>
-): ReadonlyMap<string, string> | undefined {
+	admins: ReadonlySet<number>
+): ReadonlyMap<number, string> | undefined {
 	const raw = env.ADMIN_ACCESS_EMAILS?.trim() ?? '';
 	if (raw === '') return undefined;
-	const map = new Map<string, string>();
+	const map = new Map<number, string>();
 	for (const entry of raw.split(',')) {
-		const [id, email, ...rest] = entry.split('=').map((part) => part.trim().toLowerCase());
-		if (!id || !email || rest.length > 0 || !LICHESS_ID.test(id) || !EMAIL.test(email)) {
+		const [rawId, email, ...rest] = entry.split('=').map((part) => part.trim().toLowerCase());
+		const id = rawId ? parseUserId(rawId) : null;
+		if (id === null || !email || rest.length > 0 || !EMAIL.test(email)) {
 			throw new AuthConfigError(
-				'ADMIN_ACCESS_EMAILS has an invalid entry (expected lichessid=email)'
+				'ADMIN_ACCESS_EMAILS has an invalid entry (expected userid=email)'
 			);
 		}
 		if (map.has(id)) throw new AuthConfigError('ADMIN_ACCESS_EMAILS lists an id twice');
@@ -118,7 +119,7 @@ export function accessEmails(
 	}
 	const missing = [...admins].filter((id) => !map.has(id));
 	if (missing.length > 0) {
-		throw new AuthConfigError('ADMIN_ACCESS_EMAILS must list every ADMIN_LICHESS_IDS entry');
+		throw new AuthConfigError('ADMIN_ACCESS_EMAILS must list every ADMIN_USER_IDS entry');
 	}
 	return map;
 }

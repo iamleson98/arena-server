@@ -117,14 +117,9 @@ test('search narrows the standings through the address', async ({ page }) => {
 	await expect(page.getByText('Không tìm thấy người chơi phù hợp.')).toBeVisible();
 });
 
-test('tabs, bands and pagination keep their state in the address', async ({ page }) => {
+test('tabs and pagination keep their state in the address', async ({ page }) => {
 	await page.setViewportSize({ width: 375, height: 800 });
 	await gotoHydrated(page, '/standings');
-	await page
-		.getByRole('link', { name: /Hạng mục/ })
-		.first()
-		.click();
-	await expect(page).toHaveURL(/tab=bands/);
 	await page.getByRole('link', { name: /Dự báo trực tiếp/ }).click();
 	await expect(page).toHaveURL(/tab=live/);
 	await gotoHydrated(page, '/standings');

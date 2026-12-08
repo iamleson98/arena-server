@@ -2,7 +2,6 @@ import { redirect } from '@sveltejs/kit';
 import { eq } from 'drizzle-orm';
 import { z } from 'zod';
 import {
-	PlannedRowSchema,
 	confirmSchema,
 	inviteFormSchema,
 	seasonFormSchema,
@@ -10,8 +9,6 @@ import {
 } from '#lib/schemas/admin-season.js';
 import { db } from '#lib/server/db/index.js';
 import { season } from '#lib/server/db/schema.js';
-import { createSeasonTournament } from '#lib/server/organizer/index.js';
-import { organizerContext } from '#lib/server/organizer/context.js';
 import {
 	createInvite,
 	createSeason,
@@ -22,17 +19,14 @@ import { suiParseFormData } from '#lib/sui/form/kit.js';
 import { adminHref, ictLocalToUtcMs } from '../format.js';
 import {
 	actionActor,
-	ENGINE_OFF,
 	invalid,
 	issuesFail,
 	messagesFor,
 	pageLang,
 	refuse,
-	resultOf,
 	type AdminEvent
 } from './common.server.js';
 import { inviteInput, patchFromValues, perfsOf } from './form.server.js';
-import { dryRun, specOfRow } from './schedule.server.js';
 
 type SeasonEvent = AdminEvent & { params: { id: string } };
 
@@ -70,7 +64,6 @@ export async function create(event: AdminEvent) {
 			perfs: perfsOf(values.perfs),
 			startsAt,
 			endsAt,
-			teamId: values.teamId,
 			registration: values.registration,
 			...(values.rulesVersion === '' ? {} : { rulesVersion: values.rulesVersion }),
 			config: patch.patch
@@ -110,7 +103,6 @@ export async function update(event: SeasonEvent) {
 			perfs: perfsOf(values.perfs),
 			startsAt: read.startsAt,
 			endsAt: read.endsAt,
-			teamId: values.teamId,
 			registration: values.registration,
 			...(values.rulesVersion === '' ? {} : { rulesVersion: values.rulesVersion }),
 			config: read.patch.patch
@@ -156,61 +148,4 @@ export async function revoke(event: SeasonEvent) {
 	const result = revokeInvite(db(), parsed.data.inviteId, actor, Date.now(), parsed.data.reason);
 	if (!result.ok) return refuse(lang, result.error, 404);
 	return { ok: true as const, changed: result.changed };
-}
-
-const RowsForm = z.object({ rows: z.string().max(200_000) });
-
-const parseRows = (text: string) => {
-	try {
-		return z.array(PlannedRowSchema).max(200).safeParse(JSON.parse(text));
-	} catch {
-		return null;
-	}
-};
-
-/** The dry run of the rows as they stand now (edited, some left out): changes nothing. */
-export async function plan(event: SeasonEvent) {
-	actionActor(event);
-	const lang = pageLang(event);
-	const row = seasonOf(event);
-	if (!row) return refuse(lang, 'unknown_season', 404);
-	const form = suiParseFormData(RowsForm, await event.request.formData());
-	if (!form.ok) return invalid(form.errors);
-	const rows = parseRows(form.data.rows);
-	if (!rows?.success) return invalid({ '': [messagesFor(lang).list] });
-	return { ok: true as const, dryRun: dryRun(db(), row, rows.data, Date.now()) };
-}
-
-const RowForm = z.object({ row: z.string().max(4000) });
-
-/**
- * Creates ONE planned tournament on Lichess through the organizer (validated, rate limited, one
- * intent per season, kind, start and name, so sending the same row again never duplicates it).
- * The planner calls this row by row and shows each answer.
- */
-export async function createTournament(event: SeasonEvent) {
-	const actor = actionActor(event);
-	const lang = pageLang(event);
-	const form = suiParseFormData(RowForm, await event.request.formData());
-	if (!form.ok) return invalid(form.errors);
-	let parsed: ReturnType<typeof PlannedRowSchema.safeParse>;
-	try {
-		parsed = PlannedRowSchema.safeParse(JSON.parse(form.data.row));
-	} catch {
-		return invalid({ '': [messagesFor(lang).list] });
-	}
-	if (!parsed.success) return invalid({ '': [messagesFor(lang).list] });
-	const context = organizerContext();
-	const key = `${parsed.data.kind}:${parsed.data.startsAt}`;
-	if (!context.ok) return { ok: true as const, key, result: ENGINE_OFF };
-	const outcome = await createSeasonTournament(
-		context.ctx,
-		{ seasonId: event.params.id, spec: specOfRow(parsed.data) },
-		actor
-	);
-	return {
-		ok: true as const,
-		key,
-		result: resultOf(outcome)
-	};
 }

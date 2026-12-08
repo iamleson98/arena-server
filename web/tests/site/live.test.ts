@@ -8,7 +8,6 @@ import {
 	rowsFromBody,
 	type LiveBody
 } from '../../src/lib/features/live.ts';
-import type { RankedPlayer } from '../../src/lib/server/portal/types.ts';
 
 const body = (over: Partial<LiveBody> = {}): LiveBody => ({
 	serverNow: 1,
@@ -17,31 +16,15 @@ const body = (over: Partial<LiveBody> = {}): LiveBody => ({
 	official: {
 		computedAt: 1,
 		rows: [
-			{ rank: 1, userId: 'a', username: 'A', title: null, pointsNum: 50, countedCount: 3 },
-			{ rank: 2, userId: 'b', username: 'B', title: 'FM', pointsNum: 40, countedCount: 3 }
+			{ rank: 1, name: 'A', pointsNum: 50, countedCount: 3 },
+			{ rank: 2, name: 'B', pointsNum: 40, countedCount: 3 }
 		]
 	},
 	live: null,
 	sync: { available: true, state: 'running', stale: false },
-	age: { official: 1, live: null, syncLag: null },
+	age: { official: 1, live: null, liveSource: null },
 	...over
 });
-
-const prev: RankedPlayer[] = [
-	{
-		userId: 'b',
-		username: 'B',
-		title: null,
-		rank: 2,
-		officialRank: 2,
-		pointsNum: 40,
-		points: 4,
-		countedCount: 3,
-		band: '1600-1999',
-		provisional: false,
-		rankDelta: null
-	}
-];
 
 describe('live standings body', () => {
 	it('accepts the endpoint shape and refuses anything else', () => {
@@ -52,13 +35,13 @@ describe('live standings body', () => {
 	});
 
 	it('shows the official rows when no projection exists', () => {
-		const rows = rowsFromBody(body(), prev);
-		expect(rows.map((r) => [r.userId, r.rank, r.points, r.rankDelta])).toEqual([
-			['a', 1, 5, null],
-			['b', 2, 4, null]
+		const rows = rowsFromBody(body());
+		expect(rows.map((r) => [r.name, r.rank, r.points, r.rankDelta])).toEqual([
+			['A', 1, 5, null],
+			['B', 2, 4, null]
 		]);
-		// the band comes from the page that was rendered, the API does not send it
-		expect(rows[1]!.band).toBe('1600-1999');
+		expect(rows.every((r) => r.officialRank === r.rank && !r.provisional)).toBe(true);
+		expect(rowsFromBody(body({ official: null }))).toEqual([]);
 	});
 
 	it('prefers the projection and derives the rank change from the official rank', () => {
@@ -69,9 +52,7 @@ describe('live standings body', () => {
 					rows: [
 						{
 							rank: 1,
-							userId: 'b',
-							username: 'B',
-							title: null,
+							name: 'B',
 							officialRank: 2,
 							pointsIfEndedNowNum: 55,
 							provisionalDeltaNum: 15,
@@ -80,9 +61,7 @@ describe('live standings body', () => {
 						},
 						{
 							rank: 2,
-							userId: 'a',
-							username: 'A',
-							title: null,
+							name: 'A',
 							officialRank: 1,
 							pointsIfEndedNowNum: 50,
 							provisionalDeltaNum: 0,
@@ -91,27 +70,26 @@ describe('live standings body', () => {
 						}
 					]
 				}
-			}),
-			prev
+			})
 		);
-		expect(rows.map((r) => [r.userId, r.rankDelta, r.provisional])).toEqual([
-			['b', 1, true],
-			['a', -1, false]
+		expect(rows.map((r) => [r.name, r.rankDelta, r.provisional])).toEqual([
+			['B', 1, true],
+			['A', -1, false]
 		]);
 		expect(rows[0]!.points).toBe(5.5);
 	});
 
 	it('flags the rows whose rank changed, never new or unchanged ones', () => {
 		const before = [
-			{ userId: 'a', rank: 1 },
-			{ userId: 'b', rank: 2 }
+			{ name: 'A', rank: 1 },
+			{ name: 'B', rank: 2 }
 		];
 		const after = [
-			{ userId: 'b', rank: 1 },
-			{ userId: 'a', rank: 2 },
-			{ userId: 'c', rank: 3 }
+			{ name: 'B', rank: 1 },
+			{ name: 'A', rank: 2 },
+			{ name: 'C', rank: 3 }
 		];
-		expect([...movedKeys(before, after)].sort()).toEqual(['a', 'b']);
+		expect([...movedKeys(before, after)].sort()).toEqual(['A', 'B']);
 		expect(movedKeys(before, before).size).toBe(0);
 	});
 });

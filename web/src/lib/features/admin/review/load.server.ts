@@ -1,4 +1,5 @@
 import { and, eq, inArray } from 'drizzle-orm';
+import { actorUserId } from '#lib/server/db/ids.js';
 import { db } from '#lib/server/db/index.js';
 import {
 	podiumWatch,
@@ -25,7 +26,6 @@ const HISTORY_ACTIONS = [
 	'season.tie_decision',
 	'season.disqualify',
 	'season.reinstate',
-	'season.resync_requested',
 	'season.finalise',
 	'trophy.revoke',
 	'trophy.award'
@@ -63,6 +63,7 @@ function history(seasonId: string): HistoryEntry[] {
 			actor: row.actor,
 			action: row.action,
 			target: row.target,
+			targetUserId: row.target === null ? null : actorUserId(row.target),
 			from: payload.from ?? null,
 			to: payload.to ?? null,
 			reason: typeof reason === 'string' ? reason : null
@@ -71,7 +72,7 @@ function history(seasonId: string): HistoryEntry[] {
 }
 
 /** How many different players each finalist met in the season's portal tournaments. */
-function distinctOpponents(seasonId: string, finalists: string[]): Record<string, number> {
+function distinctOpponents(seasonId: string, finalists: number[]): Record<number, number> {
 	if (finalists.length === 0) return {};
 	const marks = finalists.map(() => '?').join(',');
 	const rows = db()
@@ -86,8 +87,9 @@ function distinctOpponents(seasonId: string, finalists: string[]): Record<string
 			     WHERE t.season_id = ? AND t.created_by_portal = 1
 			 ) WHERE me IN (${marks}) GROUP BY me`
 		)
-		.all(seasonId, seasonId, ...finalists) as { userId: string; n: number }[];
-	return Object.fromEntries(rows.map((row) => [row.userId, row.n]));
+		.all(seasonId, seasonId, ...finalists.map(String)) as { userId: string; n: number }[];
+	// the game mirror keeps player ids as text
+	return Object.fromEntries(rows.map((row) => [Number(row.userId), row.n]));
 }
 
 /** `/admin/review`: the seasons, each with a link to its review (the page itself is evidence). */
@@ -152,18 +154,17 @@ export function reviewLoad(event: AdminEvent & { params: { seasonId: string } })
 		.filter((rank) => !trophies.some((t) => t.rank === rank && t.revokedAt === null))
 		.sort();
 	// The next ranked players who hold no trophy: a suggestion only, eligibility is the owner's check.
-	// who may be awarded: an active participant whom Lichess does not flag (the service insists too)
+	// who may be awarded: an active participant whose account is not disabled (the service insists too)
 	const eligible = new Set(
 		db()
 			.select({ id: seasonParticipant.userId })
 			.from(seasonParticipant)
-			.innerJoin(user, eq(user.lichessId, seasonParticipant.userId))
+			.innerJoin(user, eq(user.id, seasonParticipant.userId))
 			.where(
 				and(
 					eq(seasonParticipant.seasonId, seasonId),
 					eq(seasonParticipant.status, 'active'),
-					eq(user.disabled, false),
-					eq(user.tosViolation, false)
+					eq(user.disabled, false)
 				)
 			)
 			.all()
@@ -190,7 +191,7 @@ export function reviewLoad(event: AdminEvent & { params: { seasonId: string } })
 			)
 		: {};
 	const entries = history(seasonId);
-	const ids = new Set<string>([
+	const ids = new Set<number>([
 		...trophies.map((t) => t.userId),
 		...watch.map((w) => w.userId),
 		...candidates.map((c) => c.userId),
@@ -201,7 +202,7 @@ export function reviewLoad(event: AdminEvent & { params: { seasonId: string } })
 				]
 			: []),
 		...entries.flatMap((e) => [
-			...(e.target ? [e.target] : []),
+			...(e.targetUserId === null ? [] : [e.targetUserId]),
 			...[e.from, e.to].flatMap((p) =>
 				p ? [...p.places.map((x) => x.userId), ...p.ties.flatMap((t) => t.userIds)] : []
 			)
@@ -222,9 +223,9 @@ export function reviewLoad(event: AdminEvent & { params: { seasonId: string } })
 		ids.size === 0
 			? []
 			: db()
-					.select({ id: user.lichessId, name: user.username })
+					.select({ id: user.id, name: user.displayName })
 					.from(user)
-					.where(inArray(user.lichessId, [...ids]))
+					.where(inArray(user.id, [...ids]))
 					.all()
 					.map((u) => [u.id, u.name])
 	);
@@ -238,7 +239,7 @@ export function reviewLoad(event: AdminEvent & { params: { seasonId: string } })
 			frozenAt: row.frozenAt,
 			reviewEndsAt: row.reviewEndsAt
 		},
-		overview: getSeasonOverview(db(), seasonId, now),
+		overview: getSeasonOverview(db(), seasonId),
 		preview,
 		report,
 		opponents,
@@ -247,6 +248,6 @@ export function reviewLoad(event: AdminEvent & { params: { seasonId: string } })
 		watch,
 		suggestions,
 		candidates: candidates.slice(0, 20),
-		names: names as Record<string, string>
+		names: names as Record<number, string>
 	};
 }

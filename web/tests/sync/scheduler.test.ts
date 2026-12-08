@@ -3,7 +3,6 @@ import { eq } from 'drizzle-orm';
 import { openDatabase, type Db } from '../../src/lib/server/db/connection.ts';
 import { migrateDb } from '../../src/lib/server/db/migrate.ts';
 import { syncJob, syncRun } from '../../src/lib/server/db/schema.ts';
-import { LichessError } from '../../src/lib/server/lichess/errors.ts';
 import { lastCheckKey, lastSuccessKey } from '../../src/lib/server/sync/health.ts';
 import { Scheduler } from '../../src/lib/server/sync/scheduler.ts';
 import { getJson } from '../../src/lib/server/sync/state.ts';
@@ -178,26 +177,6 @@ describe('scheduler', () => {
 		await s.stop();
 	});
 
-	it('records a 429 as paused and waits for the end of the pause', async () => {
-		const s = scheduler([
-			job(
-				'lane',
-				async () => {
-					throw new LichessError('paused', 'paused', {
-						status: 429,
-						pausedUntil: START + 5 * 60_000
-					});
-				},
-				60_000
-			)
-		]);
-		s.start();
-		await tick(s);
-		expect(runs('lane')[0]).toMatchObject({ status: 'paused', pausedMs: 5 * 60_000 });
-		expect(nextRun('lane')).toBe(START + 5 * 60_000);
-		await s.stop();
-	});
-
 	it('closes runs left open by a crashed process at start', async () => {
 		db.insert(syncRun)
 			.values({ id: 'old', jobName: 'a', startedAt: 1, status: 'running' })
@@ -217,9 +196,7 @@ describe('scheduler', () => {
 			job('stream', (context) => {
 				seen = context.signal;
 				return new Promise<JobResult>((_, reject) =>
-					context.signal.addEventListener('abort', () =>
-						reject(new LichessError('aborted', 'stopped'))
-					)
+					context.signal.addEventListener('abort', () => reject(new Error('stopped')))
 				);
 			})
 		]);
@@ -242,9 +219,7 @@ describe('scheduler', () => {
 				budgetMs: 5000,
 				run: (context) =>
 					new Promise<JobResult>((_, reject) =>
-						context.signal.addEventListener('abort', () =>
-							reject(new LichessError('aborted', 'x'))
-						)
+						context.signal.addEventListener('abort', () => reject(new Error('aborted')))
 					)
 			}
 		]);

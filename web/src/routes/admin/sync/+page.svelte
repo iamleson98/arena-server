@@ -1,17 +1,13 @@
 <script lang="ts">
-	import AdminActionForm from '#lib/components/admin/AdminActionForm.svelte';
 	import EmptyNote from '#lib/components/admin/EmptyNote.svelte';
 	import PageHeader from '#lib/components/admin/PageHeader.svelte';
 	import Panel from '#lib/components/admin/Panel.svelte';
 	import RefreshButton from '#lib/components/admin/RefreshButton.svelte';
 	import StatusPill from '#lib/components/admin/StatusPill.svelte';
-	import ActionDialog from '#lib/components/admin-season/ActionDialog.svelte';
-	import { jobState, tokenState } from '#lib/features/admin/dashboard/model.js';
-	import { actionUrl, formatIct, spanOf } from '#lib/features/admin/format.js';
+	import { jobState } from '#lib/features/admin/dashboard/model.js';
+	import { formatIct, spanOf } from '#lib/features/admin/format.js';
 	import { useWide } from '#lib/features/admin/wide.svelte.js';
-	import { formatInt } from '#lib/features/format.js';
 	import { useI18n, type TranslationKey } from '#lib/i18n/index.js';
-	import { SuiButton } from '#lib/sui/button/index.js';
 	import { SuiDataTable, renderSnippet, suiColumn } from '#lib/sui/data-table/index.js';
 	import type { PageProps } from './$types';
 
@@ -29,12 +25,6 @@
 	const when = (ms: number | null) =>
 		ms === null ? t('admin.sync.never') : formatIct(ms, locale);
 	const health = $derived(data.health);
-	const token = $derived(tokenState(health.organizerToken));
-	const paused = $derived(
-		health.lanePausedUntil !== null && health.lanePausedUntil > data.serverNow
-	);
-	const names = $derived(new Map(data.reconciliation.map((r) => [r.tournamentId, r.name])));
-	const nameOf = (id: string) => names.get(id) ?? id;
 	const lastError = (job: Job) => job.lastError?.message ?? null;
 
 	const columns = [
@@ -107,28 +97,6 @@
 		<dl class="grid grid-cols-[auto_1fr] items-center gap-x-6 gap-y-2 text-sm sm:max-w-xl">
 			<dt class="text-text-muted">{t('admin.sync.engine')}</dt>
 			<dd>{health.sync.message}</dd>
-			<dt class="text-text-muted">{t('admin.sync.token')}</dt>
-			<dd>
-				<StatusPill tone={token.tone} testid="token-status">{t(token.label)}</StatusPill>
-			</dd>
-			<dt class="text-text-muted">{t('admin.sync.lane')}</dt>
-			<dd>
-				{#if paused && health.lanePausedUntil}
-					<StatusPill tone="warn"
-						>{t('admin.sync.lanePaused', {
-							time: formatIct(health.lanePausedUntil, locale)
-						})}</StatusPill
-					>
-				{:else}
-					<StatusPill tone="ok">{t('admin.sync.laneOpen')}</StatusPill>
-				{/if}
-			</dd>
-			<dt class="text-text-muted">{t('admin.sync.backlog')}</dt>
-			<dd class="tabular-nums">{formatInt(health.gamesBacklog, locale)}</dd>
-			<dt class="text-text-muted">{t('admin.sync.oldestUnfinalized')}</dt>
-			<dd>
-				{health.oldestUnfinalizedAgeMs === null ? '-' : span(health.oldestUnfinalizedAgeMs)}
-			</dd>
 		</dl>
 		<p class="text-text-muted mt-3 text-xs">{t('admin.sync.noRunNow')}</p>
 	</Panel>
@@ -172,69 +140,6 @@
 		{/if}
 	</Panel>
 
-	<Panel title={t('admin.sync.finalize.title')} testid="sync-finalize">
-		{#if health.blockedFinalizations.length === 0 && health.failingFinalizations.length === 0}
-			<EmptyNote text={t('admin.sync.finalize.none')} />
-		{/if}
-		{#if health.blockedFinalizations.length > 0}
-			<ul class="grid gap-3">
-				{#each health.blockedFinalizations as blocked (blocked.tournamentId)}
-					<li
-						class="border-warn/50 grid gap-2 rounded-xl border p-3 text-sm"
-						data-testid="blocked-row"
-					>
-						<div class="flex flex-wrap items-center justify-between gap-2">
-							<b class="text-text">{nameOf(blocked.tournamentId)}</b>
-							<StatusPill tone="warn">{t('admin.sync.finalize.blocked')}</StatusPill>
-						</div>
-						<p class="text-text-muted">
-							{blocked.reason === 'short_count'
-								? t('admin.sync.finalize.shortCount', {
-										got: blocked.got ?? 0,
-										expected: blocked.expected ?? 0
-									})
-								: t('admin.sync.finalize.notFound')}
-							· {formatIct(blocked.at, locale)}
-						</p>
-						{#if blocked.got !== null}
-							<div>
-								<ActionDialog
-									action="accept"
-									triggerLabel={t('admin.sync.finalize.accept')}
-									title={t('admin.sync.finalize.acceptTitle', {
-										name: nameOf(blocked.tournamentId)
-									})}
-									description={t('admin.sync.finalize.acceptBody', {
-										got: blocked.got
-									})}
-									confirmLabel={t('admin.sync.finalize.accept')}
-									fields={{ reason: true, code: true }}
-									hidden={{ tournamentId: blocked.tournamentId }}
-									destructive={false}
-									testid="accept-blocked"
-								/>
-							</div>
-						{/if}
-					</li>
-				{/each}
-			</ul>
-		{/if}
-		{#if health.failingFinalizations.length > 0}
-			<ul class="mt-3 grid gap-2 text-sm">
-				{#each health.failingFinalizations as failing (failing.tournamentId)}
-					<li class="flex flex-wrap items-baseline justify-between gap-2">
-						<span class="text-text">{nameOf(failing.tournamentId)}</span>
-						<span class="text-text-muted text-xs">
-							{t('admin.sync.finalize.attempts', { n: failing.attempts })}
-							{#if failing.lastError}
-								· {failing.lastError.slice(0, 200)}{/if}
-						</span>
-					</li>
-				{/each}
-			</ul>
-		{/if}
-	</Panel>
-
 	<Panel title={t('admin.sync.recon.title')} testid="sync-recon">
 		<p class="text-text-muted mb-3 text-sm">{t('admin.sync.recon.hint')}</p>
 		{#if data.reconciliation.length === 0}
@@ -267,23 +172,6 @@
 								</span>
 							{/if}
 						</div>
-						<AdminActionForm
-							action={actionUrl('resync', locale)}
-							successText={t('admin.sync.recon.queued')}
-						>
-							{#snippet children({ busy })}
-								<input type="hidden" name="tournamentId" value={row.tournamentId} />
-								<SuiButton
-									type="submit"
-									size="sm"
-									variant="outline"
-									loading={busy}
-									data-testid="resync"
-								>
-									{t('admin.sync.recon.resync')}
-								</SuiButton>
-							{/snippet}
-						</AdminActionForm>
 					</li>
 				{/each}
 			</ul>

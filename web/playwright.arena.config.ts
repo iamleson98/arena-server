@@ -1,0 +1,68 @@
+import { existsSync } from 'node:fs';
+import path from 'node:path';
+import { defineConfig, devices } from '@playwright/test';
+
+// Play end to end against the REAL arena-server binary (scripts/arena-dev.ts, fresh database)
+// and the portal's dev server (the dev-only ticket route signs tickets; it is compiled out of
+// production builds). Without the binary the tests skip and say how to build it.
+const PORT = 4183;
+const ARENA_PORT = 4190;
+const ARENA_DIR = 'data/arena-e2e';
+export const ARENA_BINARY = path.resolve(
+	process.env.ARENA_SERVER_DIR ?? path.join(import.meta.dirname, '../../arena-server'),
+	'target/release/arena'
+);
+const built = existsSync(ARENA_BINARY);
+
+export default defineConfig({
+	testDir: 'e2e-arena',
+	fullyParallel: false,
+	workers: 1,
+	forbidOnly: !!process.env.CI,
+	reporter: process.env.CI ? [['github']] : 'list',
+	timeout: 90_000,
+	use: {
+		baseURL: `http://127.0.0.1:${PORT}`,
+		trace: 'retain-on-failure',
+		locale: 'vi-VN',
+		timezoneId: 'Asia/Ho_Chi_Minh'
+	},
+	// PLAYWRIGHT_CHANNEL=chrome runs the installed Chrome instead of Playwright's own build
+	projects: [
+		{
+			name: 'chromium',
+			use: {
+				...devices['Pixel 7'],
+				...(process.env.PLAYWRIGHT_CHANNEL
+					? { channel: process.env.PLAYWRIGHT_CHANNEL }
+					: {})
+			}
+		}
+	],
+	webServer: built
+		? [
+				{
+					command: `node scripts/arena-dev.ts --fresh --port ${ARENA_PORT} --dir ${ARENA_DIR} --origin http://127.0.0.1:${PORT}`,
+					url: `http://127.0.0.1:${ARENA_PORT + 1}/healthz`,
+					reuseExistingServer: !process.env.CI,
+					timeout: 60_000
+				},
+				{
+					command: `node scripts/migrate.ts && vite dev --port ${PORT} --strictPort --host 127.0.0.1`,
+					env: {
+						HOST: '127.0.0.1',
+						ORIGIN: `http://127.0.0.1:${PORT}`,
+						DATABASE_PATH: './data/e2e-arena.db',
+						AUTH_INSECURE_DEV_COOKIES: 'true',
+						PUBLIC_ARENA_URL: '/__arena',
+						ARENA_DEV_PROXY: `https://127.0.0.1:${ARENA_PORT}`,
+						ARENA_DEV_TICKETS: 'true',
+						ARENA_DEV_KEY_FILE: `${ARENA_DIR}/ticket-ed25519.pem`
+					},
+					url: `http://127.0.0.1:${PORT}/healthz`,
+					reuseExistingServer: !process.env.CI,
+					timeout: 120_000
+				}
+			]
+		: undefined
+});

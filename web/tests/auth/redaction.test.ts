@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import fc from 'fast-check';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -17,33 +20,46 @@ vi.mock('../../src/lib/server/http/logger.ts', async () => {
 	};
 });
 
+// Mail goes to memory (links carry tokens; the test reads them like an inbox).
+const outbox = vi.hoisted(() => ({ texts: [] as string[] }));
+vi.mock('../../src/lib/server/mail/mailer.ts', () => ({
+	mailer: () => ({
+		send: (_kind: string, message: { text: string }) => void outbox.texts.push(message.text),
+		idle: async () => {}
+	}),
+	createMailer: () => {
+		throw new Error('not in tests');
+	}
+}));
+
 import { handle, handleError } from '../../src/hooks.server.ts';
 import { randomToken, sha256Hex } from '../../src/lib/server/auth/crypto.ts';
-import { authLimits } from '../../src/lib/server/auth/rate-limit.ts';
+import { authLimits, signinBackoff } from '../../src/lib/server/auth/rate-limit.ts';
 import { safeErrorMessage, scrubSecrets } from '../../src/lib/server/auth/scrub.ts';
-import { createSession } from '../../src/lib/server/auth/sessions.ts';
 import { closeDb, db } from '../../src/lib/server/db/index.ts';
 import { logger } from '../../src/lib/server/http/logger.ts';
 import { migrateDb } from '../../src/lib/server/db/migrate.ts';
-import { session } from '../../src/lib/server/db/schema.ts';
-import { GET as callback } from '../../src/routes/auth/callback/+server.ts';
-import { GET as login } from '../../src/routes/auth/login/+server.ts';
-import {
-	AUTH_CODE,
-	CLIENT_IP,
-	ORIGIN,
-	PLAYER_TOKEN,
-	expectRedirect,
-	json,
-	makeEvent,
-	runHandler,
-	stubAuthEnv,
-	stubLichess
-} from './harness.ts';
+import { Browser } from './browser.ts';
+import { CLIENT_ID, CLIENT_SECRET, GOOGLE_CODE, fakeGoogle, signJwt } from './google.ts';
+import { CLIENT_IP, ORIGIN, json, makeEvent, stubAuthEnv } from './harness.ts';
 
+const PLAYER_TOKEN = 'lio_playerTokenThatMustNeverLeak0123456789';
+const PASSWORD = 'correct horse battery';
+const EMAIL = 'quan.secret@example.org';
+
+let secretsDir: string;
 beforeEach(() => {
 	captured.lines.length = 0;
-	stubAuthEnv({ DATABASE_PATH: ':memory:' });
+	outbox.texts.length = 0;
+	secretsDir = mkdtempSync(path.join(tmpdir(), 'arena-redaction-'));
+	const secretFile = path.join(secretsDir, 'google');
+	writeFileSync(secretFile, CLIENT_SECRET);
+	stubAuthEnv({
+		DATABASE_PATH: ':memory:',
+		GOOGLE_CLIENT_ID: CLIENT_ID,
+		GOOGLE_CLIENT_SECRET_FILE: secretFile,
+		GOOGLE_REDIRECT_URL: `${ORIGIN}/auth/google/callback`
+	});
 	closeDb();
 	migrateDb(db());
 });
@@ -52,80 +68,91 @@ afterEach(() => {
 	vi.unstubAllEnvs();
 	vi.unstubAllGlobals();
 	for (const limiter of Object.values(authLimits)) limiter.reset();
+	signinBackoff.reset();
+	rmSync(secretsDir, { recursive: true, force: true });
 });
 
 const resolveOk = (() => Promise.resolve(new Response('ok'))) as Parameters<
 	typeof handle
 >[0]['resolve'];
 
-const through = (run: () => Promise<unknown>) =>
-	(async () => {
-		await run();
-		return new Response(null, { status: 303 });
-	}) as Parameters<typeof handle>[0]['resolve'];
+const tokens = (): string[] =>
+	outbox.texts.flatMap((text) => [...text.matchAll(/#([A-Za-z0-9_-]{43})/g)].map((m) => m[1]));
 
-/** One browser trip through the hook: `/auth/login`, then `/auth/callback` against Lichess. */
-async function attempt(script: Parameters<typeof stubLichess>[0], secrets: string[]) {
-	const loginEvent = makeEvent({
-		url: `${ORIGIN}/auth/login?returnTo=/standings`,
-		route: '/auth/login'
+/** A Google sign-in through the hook whose token endpoint answers `answer`. */
+async function googleAttempt(answer: (nonce: string) => Response, secrets: string[]) {
+	let nonce = '';
+	const google = fakeGoogle({ token: () => answer(nonce) });
+	vi.stubGlobal('fetch', google.fetch);
+	const browser = new Browser();
+	const started = await browser.request('/auth/google', {
+		method: 'POST',
+		form: { returnTo: '/standings' }
 	});
-	let location = '';
-	await handle({
-		event: loginEvent.event,
-		resolve: through(async () => {
-			location = expectRedirect(await runHandler(login, loginEvent.event)).location;
-		})
-	});
-	const binder = loginEvent.set[0].value ?? '';
-	const state = new URL(location).searchParams.get('state') ?? '';
-	secrets.push(binder, state);
-
-	stubLichess(script);
-	const made = makeEvent({
-		url: `${ORIGIN}/auth/callback?code=${AUTH_CODE}&state=${state}`,
-		headers: { cookie: `__Host-oauth=${binder}` },
-		route: '/auth/callback'
-	});
-	await handle({
-		event: made.event,
-		resolve: through(async () => {
-			await runHandler(callback, made.event);
-		})
-	});
-	if (made.set[0]) secrets.push(made.set[0].value ?? '');
+	const url = new URL(started.response.headers.get('location') ?? '');
+	nonce = url.searchParams.get('nonce') ?? '';
+	const state = url.searchParams.get('state') ?? '';
+	secrets.push(state, nonce, browser.jar.get('__Host-oauth') ?? '');
+	await browser.request(
+		`/auth/google/callback?code=${encodeURIComponent(GOOGLE_CODE)}&state=${state}`,
+		{ ip: CLIENT_IP }
+	);
+	secrets.push(...browser.jar.values());
 }
 
 describe('logs never carry secrets', () => {
-	it('stays clean through sign-ins, failures, errors and a session request', async () => {
-		const secrets: string[] = [CLIENT_IP, PLAYER_TOKEN, AUTH_CODE, 'INVITECODE-9f8e7d6c'];
-		await attempt({ token: json({ error: 'bad' }, 400) }, secrets);
-		await attempt({ account: new TypeError(`fetch failed ${PLAYER_TOKEN}`) }, secrets);
-		await attempt({ revoke: json({ error: 'down' }, 503) }, secrets);
-		await attempt({}, secrets);
-		expect(db().select().from(session).all().length).toBeGreaterThan(0);
+	it('stays clean through sign-ups, sign-ins, resets, Google failures and errors', async () => {
+		const secrets: string[] = [CLIENT_IP, PASSWORD, EMAIL, CLIENT_SECRET, GOOGLE_CODE];
+		const browser = new Browser();
+		const post = (target: string, form: Record<string, string>) =>
+			browser.request(target, { method: 'POST', form, ip: CLIENT_IP });
+
+		await post('/signup?/request', { email: EMAIL });
+		await post('/signup?/finish', {
+			token: tokens()[0],
+			displayName: 'Quan',
+			birthDate: '2000-05-01',
+			acceptRules: 'on',
+			password: PASSWORD,
+			confirm: PASSWORD
+		});
+		await post('/signin', { email: EMAIL, password: 'a wrong password' });
+		await post('/signin', { email: EMAIL, password: PASSWORD });
+		await post('/reset?/request', { email: EMAIL });
+		await post('/reset?/finish', {
+			token: tokens()[1],
+			password: 'a brand new passphrase',
+			confirm: 'a brand new passphrase'
+		});
+		secrets.push(...tokens(), ...browser.jar.values(), 'a brand new passphrase');
+		expect(tokens()).toHaveLength(2);
+
+		await googleAttempt(() => json({ error: 'invalid_grant' }, 400), secrets);
+		await googleAttempt(
+			(nonce) => json({ id_token: signJwt({ iss: 'https://evil.example', nonce }) }),
+			secrets
+		);
+		await googleAttempt(() => {
+			throw new TypeError(`fetch failed ${PLAYER_TOKEN}`);
+		}, secrets);
+		secrets.push(PLAYER_TOKEN);
 
 		// a request carrying a session cookie and secrets in its query string and in its path
-		const stored = db().select().from(session).get();
-		const { token } = createSession(db(), {
-			userId: stored?.userId ?? 'magnus',
-			admin: false,
-			userAgent: null,
-			now: Date.now() - 600_000
-		});
+		const token = randomToken();
 		secrets.push(token, sha256Hex(token));
 		const withSession = makeEvent({
-			url: `${ORIGIN}/join/INVITECODE-9f8e7d6c?code=${AUTH_CODE}&state=${'S'.repeat(43)}&access_token=${PLAYER_TOKEN}`,
+			url: `${ORIGIN}/join/INVITECODE-9f8e7d6c?code=${GOOGLE_CODE}&state=${'S'.repeat(43)}&access_token=${PLAYER_TOKEN}`,
 			headers: { cookie: `__Host-session=${token}` },
 			route: '/[[lang=lang]]/join/[code]'
 		});
 		await handle({ event: withSession.event, resolve: resolveOk });
+		secrets.push('INVITECODE-9f8e7d6c');
 
 		// an unexpected error whose message carries secrets
 		handleError({
 			kind: 'unknown',
 			error: new Error(
-				`boom ${ORIGIN}/auth/callback?code=${AUTH_CODE}&state=${'S'.repeat(43)} Bearer ${PLAYER_TOKEN} ${token}`
+				`boom ${ORIGIN}/auth/google/callback?code=${GOOGLE_CODE}&state=${'S'.repeat(43)} Bearer ${PLAYER_TOKEN} ${token}`
 			),
 			event: makeEvent({
 				url: `${ORIGIN}/join/INVITECODE-9f8e7d6c`,
@@ -137,9 +164,10 @@ describe('logs never carry secrets', () => {
 		const output = captured.lines.join('\n');
 		expect(output).toContain('"requestId"');
 		expect(output).toContain('"route":"/[[lang=lang]]/join/[code]"');
+		expect(output).toContain('"route":"/[[lang=lang]]/signin"');
 		expect(output).toContain('unhandled error');
-		expect(output).toContain('could not revoke the player token');
-		expect(output).toContain('lichess sign-in call failed');
+		expect(output).toContain('identity provider call failed');
+		expect(output).toContain('id token refused');
 		expect(output).toContain('code=[redacted]');
 		for (const secret of secrets) {
 			expect(secret.length, secret).toBeGreaterThan(10);

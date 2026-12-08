@@ -6,7 +6,7 @@
 	import type { EligibilityItem } from '#lib/features/account/types.js';
 
 	// The eligibility checklist: each row ticks in turn (CSS delay, instant under reduced motion).
-	// An unknown row (profile not read yet) shows a spinner and is announced as busy.
+	// An unknown row (rules not accepted yet) shows a spinner.
 	let { items }: { items: EligibilityItem[] } = $props();
 
 	const { t } = useI18n();

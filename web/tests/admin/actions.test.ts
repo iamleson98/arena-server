@@ -1,9 +1,6 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { db } from '../../src/lib/server/db/index.ts';
-import { season, tournament } from '../../src/lib/server/db/schema.ts';
 import { translate } from '../../src/lib/i18n/index.ts';
-import { setJson } from '../../src/lib/server/sync/state.ts';
-import { blockedKey } from '../../src/lib/server/sync/jobs/tournamentFinalize.ts';
 import { createSponsor, listForAdmin } from '../../src/lib/server/sponsors/index.ts';
 import { actions as announcementActions } from '../../src/routes/admin/announcements/+page.server.ts';
 import { actions as auditActions } from '../../src/routes/admin/audit/+page.server.ts';
@@ -11,11 +8,10 @@ import { actions as rulesActions } from '../../src/routes/admin/rules/+page.serv
 import { actions as sponsorActions } from '../../src/routes/admin/sponsors/+page.server.ts';
 import { actions as newSponsorActions } from '../../src/routes/admin/sponsors/new/+page.server.ts';
 import { actions as editSponsorActions } from '../../src/routes/admin/sponsors/[id]/+page.server.ts';
-import { actions as syncActions } from '../../src/routes/admin/sync/+page.server.ts';
 import { png } from '../sponsors/images.ts';
-import { codeAt } from '../auth/stepup-fixture.ts';
 import {
 	ADMIN,
+	ADMIN_ACTOR,
 	auditActions as written,
 	dataOf,
 	send,
@@ -53,41 +49,13 @@ const sponsorForm = (extra: Record<string, string> = {}, file?: File): FormData 
 	return body;
 };
 const seedSponsor = (name = 'Seeded') =>
-	createSponsor(db(), ADMIN, { name, tier: 'silver', linkUrl: 'https://seeded.example.com' }).id;
+	createSponsor(db(), ADMIN_ACTOR, {
+		name,
+		tier: 'silver',
+		linkUrl: 'https://seeded.example.com'
+	}).id;
 
 const NOW = Date.now();
-function seedFinished(id = 'tour0001'): void {
-	db()
-		.insert(season)
-		.values({
-			id: 'season1',
-			name: 'Season 1',
-			perfs: ['blitz'],
-			startsAt: NOW - 86_400_000,
-			endsAt: NOW + 86_400_000,
-			status: 'live',
-			config: {},
-			teamId: 'hocvui',
-			createdAt: NOW - 2 * 86_400_000
-		})
-		.onConflictDoNothing()
-		.run();
-	db()
-		.insert(tournament)
-		.values({
-			id,
-			lichessId: `li${id}`,
-			kind: 'arena',
-			seasonId: 'season1',
-			name: 'Friday arena',
-			clock: '3+2',
-			startsAt: NOW - 7_200_000,
-			status: 'finished',
-			finishedAt: NOW - 3_600_000
-		})
-		.run();
-}
-
 // every action of the console: where it lives, what it needs, and the audit row it must leave
 type Case = {
 	name: string;
@@ -144,38 +112,6 @@ const cases: Case[] = [
 		audit: 'sponsor.update'
 	},
 	{
-		name: 'sync?/resync',
-		route: '/admin/sync',
-		query: '?/resync',
-		run: syncActions.resync as never,
-		form: () => {
-			seedFinished();
-			return { tournamentId: 'tour0001' };
-		},
-		audit: 'sync.resync'
-	},
-	{
-		name: 'sync?/accept',
-		route: '/admin/sync',
-		query: '?/accept',
-		run: syncActions.accept as never,
-		form: () => {
-			seedFinished();
-			setJson(
-				db(),
-				blockedKey('tour0001'),
-				{ at: NOW, reason: 'short_count', got: 2, expected: 4 },
-				NOW
-			);
-			return {
-				tournamentId: 'tour0001',
-				reason: 'two players left early',
-				stepUpCode: codeAt(Date.now())
-			};
-		},
-		audit: 'sync.accept_blocked'
-	},
-	{
 		name: 'rules?/publish',
 		route: '/admin/rules',
 		query: '?/publish',
@@ -208,7 +144,7 @@ const cases: Case[] = [
 				.prepare(
 					'insert into announcement (id, text_vi, text_en, starts_at, ends_at, author_id, created_at) values (?,?,?,?,?,?,?)'
 				)
-				.run('ann00001', 'vi', 'en', NOW - 60_000, null, ADMIN, NOW - 60_000);
+				.run('ann00001', 'vi', 'en', NOW - 60_000, null, ADMIN_ACTOR, NOW - 60_000);
 			return { id: 'ann00001' };
 		},
 		audit: 'announcement.end'
@@ -290,9 +226,9 @@ describe('every action asks for the step-up itself, as a second layer behind the
 			form: body ? undefined : c.form(),
 			locals: {
 				user: {
-					lichessId: ADMIN,
-					username: ADMIN,
-					title: null,
+					id: ADMIN,
+					displayName: 'Boss',
+					emailVerified: true,
 					roles: ['player', 'admin'],
 					permissions: ['admin:access']
 				},
@@ -503,63 +439,6 @@ describe('sponsors: forms, money and logos', () => {
 	});
 });
 
-describe('sync actions', () => {
-	it('refuses to resync a tournament that has not finished', async () => {
-		const sent = await send(syncActions.resync as never, {
-			url: '/admin/sync?/resync&lang=en',
-			route: '/admin/sync',
-			form: { tournamentId: 'nothing' }
-		});
-		expect(statusOf(sent.result)).toBe(400);
-		expect(dataOf(sent.result).message).toBe(translate('en', 'admin.sync.err.notFinished'));
-		expect(written()).toEqual([]);
-	});
-
-	it('needs a reason to accept a blocked result and accepts it once', async () => {
-		seedFinished();
-		setJson(
-			db(),
-			blockedKey('tour0001'),
-			{ at: NOW, reason: 'short_count', got: 2, expected: 4 },
-			NOW
-		);
-		// every code is a fresh 30 s step (a spent step cannot be used twice)
-		vi.useFakeTimers({ toFake: ['Date'] });
-		vi.setSystemTime(Date.now() + 5 * 60_000);
-		const next = (form: Record<string, string>) => {
-			vi.setSystemTime(Date.now() + 31_000);
-			return {
-				url: '/admin/sync?/accept&lang=en',
-				route: '/admin/sync',
-				form: { tournamentId: 'tour0001', ...form, stepUpCode: codeAt(Date.now()) }
-			};
-		};
-		const noReason = await send(syncActions.accept as never, next({ reason: '' }));
-		expect(statusOf(noReason.result)).toBe(400);
-		const noCode = await send(syncActions.accept as never, {
-			url: '/admin/sync?/accept&lang=en',
-			route: '/admin/sync',
-			form: { tournamentId: 'tour0001', reason: 'two left early' }
-		});
-		expect(noCode.error?.body).toMatchObject({ code: 'code_required' });
-		expect(
-			dataOf(
-				(await send(syncActions.accept as never, next({ reason: 'two left early' }))).result
-			)
-		).toEqual({
-			ok: true
-		});
-		const again = await send(syncActions.accept as never, next({ reason: 'two left early' }));
-		vi.useRealTimers();
-		expect(dataOf(again.result).message).toBe(translate('en', 'admin.sync.err.notBlocked'));
-		const row = db()
-			.$client.prepare("select payload from audit_log where action = 'sync.accept_blocked'")
-			.all() as { payload: string }[];
-		expect(row).toHaveLength(1);
-		expect(JSON.parse(row[0]!.payload)).toEqual({ reason: 'two left early' });
-	});
-});
-
 describe('rules actions: prospective only, in the page language', () => {
 	const publish = (form: Record<string, string>, lang = 'en') =>
 		send(rulesActions.publish as never, {
@@ -622,16 +501,14 @@ describe('announcement actions', () => {
 			form: { textVi: 'vi', textEn: 'en', startsAt: '', endsAt: '', ...form }
 		});
 
-	it('queues a team message once an hour', async () => {
-		expect(dataOf((await create({ sendTeamPm: 'on' })).result)).toEqual({
-			ok: true,
-			teamMessageQueued: true
-		});
-		const second = await create({ sendTeamPm: 'on' });
-		expect(statusOf(second.result)).toBe(429);
-		expect(JSON.stringify(dataOf(second.result).errors)).toContain(
-			translate('en', 'admin.ann.err.rate_limited', { minutes: 60 })
-		);
+	it('creates a banner, audited as the admin; a team message field is ignored', async () => {
+		expect(dataOf((await create({ sendTeamPm: 'on' })).result)).toEqual({ ok: true });
+		expect(written()).toEqual(['announcement.create']);
+		const actor = db()
+			.$client.prepare("select actor from audit_log where action = 'announcement.create'")
+			.get() as { actor: string };
+		expect(actor.actor).toBe(ADMIN_ACTOR);
+		expect(db().$client.prepare('select count(*) as n from outbox').get()).toEqual({ n: 0 });
 	});
 
 	it('refuses an empty text and an end before the start', async () => {

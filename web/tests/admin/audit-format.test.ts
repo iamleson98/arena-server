@@ -4,7 +4,7 @@ import {
 	describePayload,
 	readAuditFilters
 } from '../../src/lib/features/admin/audit/format.ts';
-import { counters, jobState, tokenState } from '../../src/lib/features/admin/dashboard/model.ts';
+import { counters, jobState } from '../../src/lib/features/admin/dashboard/model.ts';
 import { ADMIN_NAV, activeNavPath } from '../../src/lib/features/admin/shell/nav.ts';
 
 describe('describePayload', () => {
@@ -67,14 +67,6 @@ describe('dashboard view models', () => {
 		expect(jobState({ ...job, enabled: false, stale: true }).label).toBe(
 			'admin.sync.state.off'
 		);
-	});
-
-	it('words the organizer token', () => {
-		expect(tokenState('valid').tone).toBe('ok');
-		expect(tokenState('absent').tone).toBe('bad');
-		expect(tokenState('expired').tone).toBe('bad');
-		expect(tokenState('unknown').tone).toBe('warn');
-		expect(tokenState('whatever').label).toBe('admin.sync.token.unknown');
 	});
 
 	it('flags the counters that wait on someone', () => {

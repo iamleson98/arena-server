@@ -14,7 +14,7 @@ import { load as sponsorLoad } from '../../src/routes/admin/sponsors/[id]/+page.
 import { load as sponsorsLoad } from '../../src/routes/admin/sponsors/+page.server.ts';
 import { load as syncLoad } from '../../src/routes/admin/sync/+page.server.ts';
 import { ADMIN_KEY, ORIGIN, makeEvent } from '../auth/harness.ts';
-import { ADMIN, setupAdminWorld } from './support.ts';
+import { ADMIN, ADMIN_ACTOR, setupAdminWorld } from './support.ts';
 
 let world: ReturnType<typeof setupAdminWorld>;
 beforeEach(() => {
@@ -29,9 +29,9 @@ const asAdmin = (until: number | null, url = '/admin') =>
 		route: url,
 		locals: {
 			user: {
-				lichessId: ADMIN,
-				username: ADMIN,
-				title: null,
+				id: ADMIN,
+				displayName: 'Boss',
+				emailVerified: true,
 				roles: ['player', 'admin'],
 				permissions: ['admin:access']
 			},
@@ -102,7 +102,7 @@ describe('loads', () => {
 		expect(data).toMatchObject({
 			lang: 'en',
 			stepUpUntil: NOW + 120_000,
-			admin: { username: ADMIN }
+			admin: { name: 'Boss' }
 		});
 	});
 
@@ -114,7 +114,7 @@ describe('loads', () => {
 	});
 
 	it('the dashboard shows recent audit rows without their payload', () => {
-		createSponsor(db(), ADMIN, {
+		createSponsor(db(), ADMIN_ACTOR, {
 			name: 'Secret Co',
 			tier: 'gold',
 			linkUrl: 'https://secret.example.com',
@@ -140,7 +140,7 @@ describe('loads', () => {
 	});
 
 	it('the audit log pages, filters and lists the actions that exist', () => {
-		createSponsor(db(), ADMIN, {
+		createSponsor(db(), ADMIN_ACTOR, {
 			name: 'One',
 			tier: 'gold',
 			linkUrl: 'https://one.example.com'
@@ -175,7 +175,6 @@ describe('loads', () => {
 			'environment',
 			'gate',
 			'mediaWritable',
-			'organizerToken',
 			'serverNow',
 			'stepUpMinutes',
 			'syncEnabled',
@@ -185,14 +184,14 @@ describe('loads', () => {
 	});
 
 	it('the sponsors list carries money totals per currency, and a missing sponsor is a 404', () => {
-		createSponsor(db(), ADMIN, {
+		createSponsor(db(), ADMIN_ACTOR, {
 			name: 'Usd Co',
 			tier: 'gold',
 			linkUrl: 'https://usd.example.com',
 			amount: 5000,
 			currency: 'USD'
 		});
-		createSponsor(db(), ADMIN, {
+		createSponsor(db(), ADMIN_ACTOR, {
 			name: 'Vnd Co',
 			tier: 'gold',
 			linkUrl: 'https://vnd.example.com',
@@ -218,8 +217,7 @@ describe('loads', () => {
 		expect(
 			run(announcementsLoad as never, asAdmin(null, '/admin/announcements'))
 		).toMatchObject({
-			announcements: [],
-			teamConfigured: true
+			announcements: []
 		});
 	});
 

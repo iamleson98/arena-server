@@ -13,8 +13,8 @@ import { backupDir, databasePath, log, rcloneUpload, rcloneUploadDir } from './c
  *   BACKUP_KEEP_DAILY     older snapshots: the newest of each UTC day, for this many days (default 30)
  *   RCLONE_REMOTE         optional off-box target, never required (see docs/RUNBOOK.md)
  *
- * The database holds sealed secrets only (organizer token, admin TOTP); ORGANIZER_TOKEN_KEY and
- * ADMIN_SECRET_KEY are not read here and must never be put next to a snapshot.
+ * The database holds sealed secrets only (admin TOTP) and password hashes; ADMIN_SECRET_KEY is
+ * not read here and must never be put next to a snapshot.
  * Exit 0 done, 1 failed (nothing kept from this run), 3 snapshot kept but the upload failed.
  */
 

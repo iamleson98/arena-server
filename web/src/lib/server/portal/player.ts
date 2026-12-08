@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNull } from 'drizzle-orm';
 import type { Db } from '../db/connection.ts';
 import {
 	season,
@@ -11,54 +11,30 @@ import {
 import { pointsDenominator, type BreakdownEntry } from '../season/index.ts';
 import { currentSeason } from '../standings/api.ts';
 import { seasonConfig } from '../standings/loader.ts';
-import { isGamePerf } from '../sync/jobs/userProfiles.ts';
+import { NAME_MAX_CHARS, nameKey, normaliseName } from '../auth/names.ts';
 import { dataAge } from './common.ts';
 import type { PlayerModel, PlayerResult, TrophyView } from './types.ts';
 
-const toNumber = (value: unknown): number | null =>
-	typeof value === 'number' && Number.isFinite(value) ? value : null;
-
-/** Only Lichess public data: ratings of real game perfs, never the `ratedGames`/`peak90.*` bookkeeping. */
-function publicRatings(ratings: Record<string, unknown> | null): PlayerModel['ratings'] {
-	return Object.entries(ratings ?? {})
-		.flatMap(([perf, value]) => {
-			const rating = toNumber(value);
-			return isGamePerf(perf) && rating !== null && rating > 0 ? [{ perf, rating }] : [];
-		})
-		.sort((a, b) => (a.perf < b.perf ? -1 : 1));
-}
-
 /**
- * The public profile of a player by Lichess id or username (case-insensitive). Only active
+ * The public profile of a player by display name (case-insensitive). Only active
  * participants and trophy holders have one; everyone else (pending, removed, disqualified, unknown)
  * gets null, so a profile never reveals an exclusion or a reason.
  */
-export function getPlayer(
-	db: Db,
-	idOrUsername: string,
-	now: number = Date.now()
-): PlayerModel | null {
-	const key = idOrUsername.trim().toLowerCase();
-	if (key === '' || key.length > 64) return null;
-	const found =
-		db.select().from(user).where(eq(user.lichessId, key)).get() ??
-		db
-			.select()
-			.from(user)
-			.where(sql`lower(${user.username}) = ${key}`)
-			.get();
+export function getPlayer(db: Db, name: string, now: number = Date.now()): PlayerModel | null {
+	const wanted = normaliseName(name);
+	if (wanted === '' || [...wanted].length > NAME_MAX_CHARS) return null;
+	const found = db
+		.select({ id: user.id, displayName: user.displayName })
+		.from(user)
+		.where(eq(user.nameKey, nameKey(wanted)))
+		.get();
 	if (!found) return null;
 
 	const memberships = db
-		.select({ season, joinedAt: seasonParticipant.joinedAt, band: seasonParticipant.band })
+		.select({ season, joinedAt: seasonParticipant.joinedAt })
 		.from(seasonParticipant)
 		.innerJoin(season, eq(season.id, seasonParticipant.seasonId))
-		.where(
-			and(
-				eq(seasonParticipant.userId, found.lichessId),
-				eq(seasonParticipant.status, 'active')
-			)
-		)
+		.where(and(eq(seasonParticipant.userId, found.id), eq(seasonParticipant.status, 'active')))
 		.orderBy(desc(season.startsAt))
 		.all();
 	const trophies: TrophyView[] = db
@@ -71,7 +47,7 @@ export function getPlayer(
 		})
 		.from(trophy)
 		.innerJoin(season, eq(season.id, trophy.seasonId))
-		.where(and(eq(trophy.userId, found.lichessId), isNull(trophy.revokedAt)))
+		.where(and(eq(trophy.userId, found.id), isNull(trophy.revokedAt)))
 		.orderBy(desc(trophy.awardedAt), asc(trophy.rank))
 		.all();
 	if (memberships.length === 0 && trophies.length === 0) return null;
@@ -86,7 +62,7 @@ export function getPlayer(
 			.where(
 				and(
 					eq(seasonStanding.seasonId, shown.season.id),
-					eq(seasonStanding.userId, found.lichessId)
+					eq(seasonStanding.userId, found.id)
 				)
 			)
 			.get();
@@ -127,7 +103,6 @@ export function getPlayer(
 		seasonBlock = {
 			seasonId: shown.season.id,
 			seasonName: shown.season.name,
-			band: shown.band,
 			rank: standing?.rank ?? null,
 			pointsNum: Math.round((standing?.points ?? 0) * den),
 			points: standing?.points ?? 0,
@@ -139,11 +114,7 @@ export function getPlayer(
 	}
 	return {
 		serverNow: now,
-		userId: found.lichessId,
-		username: found.username,
-		title: found.title,
-		lichessUrl: `https://lichess.org/@/${found.username}`,
-		ratings: publicRatings(found.ratings),
+		name: found.displayName,
 		joinedAt: memberships.length > 0 ? Math.min(...memberships.map((m) => m.joinedAt)) : null,
 		season: seasonBlock,
 		trophies,

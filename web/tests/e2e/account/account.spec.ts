@@ -2,7 +2,6 @@ import {
 	checkTargets,
 	createPlayer,
 	expect,
-	joinTeam,
 	scanBothThemes,
 	setParticipation,
 	shot,
@@ -13,16 +12,14 @@ import {
 // Join flow, account, rules and appeal pages against the production build with the demo season.
 
 test.describe('signed out', () => {
-	test('/me asks for a Lichess sign-in with a link that is never preloaded', async ({
-		page
-	}, info) => {
+	test('/me asks for a sign-in that comes back to the page', async ({ page }, info) => {
 		await page.goto('/en/me');
 		await expect(page.getByTestId('me-signed-out')).toBeVisible();
 		const link = page
 			.getByTestId('me-signed-out')
-			.getByRole('link', { name: 'Sign in with Lichess' });
-		await expect(link).toHaveAttribute('href', '/auth/login?returnTo=%2Fen%2Fme');
-		await expect(link).toHaveAttribute('data-sveltekit-reload');
+			.getByRole('link', { name: 'Sign in', exact: true });
+		await expect(link).toHaveAttribute('href', '/en/signin?returnTo=%2Fen%2Fme');
+		await expect(page.getByTestId('account-settings')).toHaveCount(0);
 		await scanBothThemes(page);
 		await shot(page, 'me-signed-out', info.project.name);
 	});
@@ -76,11 +73,14 @@ test.describe('signed out', () => {
 			'aria-current',
 			'step'
 		);
-		const link = sheet.getByRole('link', { name: 'Sign in with Lichess' });
-		await expect(link).toHaveAttribute('data-sveltekit-reload');
-		await expect(
-			sheet.getByRole('link', { name: /Create a free Lichess account/ })
-		).toBeVisible();
+		await expect(sheet.getByRole('link', { name: 'Sign in', exact: true })).toHaveAttribute(
+			'href',
+			'/en/signin?returnTo=%2Fen%2Fjoin'
+		);
+		await expect(sheet.getByRole('link', { name: 'Create a free account' })).toHaveAttribute(
+			'href',
+			'/en/signup'
+		);
 		await scanBothThemes(page, '[data-testid=join-sheet]');
 		await checkTargets(page, '[data-testid=join-sheet]');
 		await shot(page, 'join-signed-out', info.project.name);
@@ -106,7 +106,7 @@ test.describe('signed out', () => {
 });
 
 test.describe('join flow as a new player', () => {
-	test('walks the four steps to a finished join and the account page', async ({ page }, info) => {
+	test('walks the steps to a finished join and the account page', async ({ page }, info) => {
 		test.setTimeout(90_000);
 		const name = info.project.name;
 		const player = createPlayer(`e2e_${name}`);
@@ -117,9 +117,7 @@ test.describe('join flow as a new player', () => {
 
 		// step 2: the checklist ticks in
 		await expect(sheet.getByRole('heading', { name: 'Checking the conditions' })).toBeVisible();
-		await expect(sheet.getByText('Account is 100 days old')).toBeVisible();
-		await expect(sheet.getByText('120 rated games')).toBeVisible();
-		await expect(sheet.getByText('Your Lichess account is in good standing.')).toBeVisible();
+		await expect(sheet.getByText('Your account is in good standing.')).toBeVisible();
 		await page.waitForTimeout(900);
 		await shot(page, 'join-2-checklist', name);
 		const box = (await sheet.boundingBox())!;
@@ -148,18 +146,14 @@ test.describe('join flow as a new player', () => {
 		await accept.click();
 		await sheet.getByRole('button', { name: 'Accept and join' }).click();
 
-		// step 4: the team; it updates by itself when the mirror says the player is a member
-		await expect(sheet.getByRole('heading', { name: 'Join the Lichess team' })).toBeVisible();
-		await expect(sheet.getByRole('status').filter({ hasText: 'Approved' })).toBeVisible();
-		await scanBothThemes(page, '[data-testid=join-sheet]');
-		await shot(page, 'join-4-team', name);
-		joinTeam(player.id);
+		// the demo season is open: accepting the rules is the last step
 		await expect(
 			sheet.getByRole('heading', { name: 'You have joined the season' })
-		).toBeVisible({
-			timeout: 30_000
-		});
-		await expect(sheet.getByRole('link', { name: 'Play on Lichess' })).toBeVisible();
+		).toBeVisible();
+		await expect(sheet.getByRole('link', { name: 'Play now' })).toHaveAttribute(
+			'href',
+			'/en/play'
+		);
 		await scanBothThemes(page, '[data-testid=join-sheet]');
 		await shot(page, 'join-5-done', name);
 
@@ -168,7 +162,6 @@ test.describe('join flow as a new player', () => {
 		await expect(page.getByTestId('me-signed-in')).toBeVisible();
 		await expect(page.getByText('Playing', { exact: true })).toBeVisible();
 		await expect(page.getByTestId('me-next')).toContainText('You are ready');
-		await expect(page.getByText('Band ')).toBeVisible();
 		await expect(page.getByText('You have no official rank yet')).toBeVisible();
 		await expect(page.getByText('No trophies yet')).toBeVisible();
 		await scanBothThemes(page);
@@ -179,24 +172,21 @@ test.describe('join flow as a new player', () => {
 		await expect(page.getByTestId('appeal-closed')).toContainText('not in review yet');
 	});
 
-	test('explains what to fix when a condition is not met, with no dead end', async ({
+	test('a disabled account is signed out and starts again at the sign-in step', async ({
 		page
 	}, info) => {
-		const player = createPlayer(`e2e_young_${info.project.name}`, {
-			ratedGames: 4,
-			ageDays: 3
-		});
+		const player = createPlayer(`e2e_off_${info.project.name}`, { disabled: true });
 		await page.goto('/en');
 		await signIn(page, player);
 		await page.goto('/en/join');
 		const sheet = page.getByTestId('join-sheet');
-		await expect(sheet.getByText('Account is only 3 days old')).toBeVisible();
-		await expect(sheet.getByText('Only 4 rated games')).toBeVisible();
-		await expect(sheet.getByText('Come back when the account is old enough.')).toBeVisible();
-		await expect(sheet.getByRole('button', { name: 'Check again' })).toBeVisible();
-		await expect(sheet.getByRole('button', { name: 'Continue' })).toBeDisabled();
+		await expect(sheet.getByRole('listitem').filter({ hasText: '1. Sign in' })).toHaveAttribute(
+			'aria-current',
+			'step'
+		);
+		await expect(sheet.getByRole('link', { name: 'Sign in', exact: true })).toBeVisible();
 		await scanBothThemes(page, '[data-testid=join-sheet]');
-		await shot(page, 'join-checklist-fail', info.project.name);
+		await shot(page, 'join-disabled', info.project.name);
 	});
 
 	test('a signed-in player who has not joined sees the invitation to join', async ({
@@ -237,9 +227,7 @@ test.describe('account states and served HTML', () => {
 		await shot(page, 'me-dq', info.project.name);
 	});
 
-	test('leaving the season says what happens to the team, and the page follows', async ({
-		page
-	}, info) => {
+	test('leaving the season says it is done, and the page follows', async ({ page }, info) => {
 		const player = createPlayer(`e2e_leave_${info.project.name}`);
 		setParticipation(player.id, 'active');
 		await page.goto('/en');
@@ -249,8 +237,7 @@ test.describe('account states and served HTML', () => {
 		await page.getByText('Leave the season', { exact: true }).first().click();
 		await page.getByRole('checkbox', { name: 'I want to leave the season' }).click();
 		await page.getByRole('button', { name: 'Leave the season' }).click();
-		// the sync engine does not run in the e2e server: the kick is queued, which is said plainly
-		await expect(page.getByTestId('me-left')).toContainText('will finish in a few minutes');
+		await expect(page.getByTestId('me-left')).toContainText('You left the season.');
 		await expect(page.getByTestId('me-next')).toContainText('no longer in this season');
 	});
 });

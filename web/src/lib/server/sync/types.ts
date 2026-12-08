@@ -1,26 +1,13 @@
 import type { Db } from '../db/connection.ts';
-import type { LichessClient } from '../lichess/client.ts';
-import type { Lane } from '../lichess/lane.ts';
-import type { OrganizerTokenProvider } from '../lichess/token.ts';
 
 export interface SyncConfig {
 	enabled: boolean;
-	userAgent: string;
-	baseUrl: string;
-	/** Team used when no non-final season names one. */
-	teamId?: string;
 	lockPath: string;
-	/** Allow an `http:` Lichess base URL: tests only. */
-	allowInsecureBaseUrl: boolean;
 	tickMs: number;
-	minGapMs: number;
 }
 
 export interface JobContext {
 	db: Db;
-	client: LichessClient;
-	lane: Lane;
-	tokens: OrganizerTokenProvider;
 	config: SyncConfig;
 	now: () => number;
 	/** Aborts on shutdown or when the job's time budget is spent. */

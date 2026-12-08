@@ -12,7 +12,6 @@
 	import PlayerAvatar from '#lib/components/site/PlayerAvatar.svelte';
 	import RankMedal from '#lib/components/site/RankMedal.svelte';
 	import Seo from '#lib/components/site/Seo.svelte';
-	import TitleChip from '#lib/components/site/TitleChip.svelte';
 	import { formatPoints, formatWhen } from '#lib/features/format.js';
 	import { breadcrumbs } from '#lib/features/seo.js';
 	import { pageCount } from '#lib/features/standings/query.js';
@@ -182,10 +181,10 @@
 						</tr>
 					</thead>
 					<tbody>
-						{#each model.results as row (row.userId)}
+						{#each model.results as row (row.name)}
 							<tr
 								class="border-border hover:bg-surface-2 border-b last:border-b-0"
-								style={row.userId === me.user?.lichessId
+								style={row.name === me.user?.displayName
 									? 'background: color-mix(in srgb, var(--primary) 12%, transparent)'
 									: undefined}
 							>
@@ -194,16 +193,11 @@
 								>
 								<td class="px-2 py-1 sm:px-3.5 sm:py-2">
 									<a
-										href={localized(`/players/${row.userId}`)}
+										href={localized(`/players/${encodeURIComponent(row.name)}`)}
 										class="flex min-h-11 items-center gap-2.5 rounded-lg"
 									>
-										<PlayerAvatar
-											userId={row.userId}
-											username={row.username}
-											size={32}
-										/>
-										<span class="text-text font-semibold">{row.username}</span>
-										<TitleChip title={row.title} />
+										<PlayerAvatar name={row.name} size={32} />
+										<span class="text-text font-semibold">{row.name}</span>
 									</a>
 								</td>
 								<td class="px-2 py-1 sm:px-3.5 sm:py-2 text-right tabular-nums"

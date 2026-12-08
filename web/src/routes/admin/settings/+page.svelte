@@ -3,7 +3,6 @@
 	import Panel from '#lib/components/admin/Panel.svelte';
 	import RefreshButton from '#lib/components/admin/RefreshButton.svelte';
 	import StatusPill from '#lib/components/admin/StatusPill.svelte';
-	import { tokenState } from '#lib/features/admin/dashboard/model.js';
 	import { formatIct } from '#lib/features/admin/format.js';
 	import { formatBytes } from '#lib/features/admin/settings/model.js';
 	import { useI18n } from '#lib/i18n/index.js';
@@ -11,7 +10,6 @@
 
 	let { data }: PageProps = $props();
 	const { t, locale } = useI18n();
-	const token = $derived(tokenState(data.organizerToken));
 	const gate = $derived(data.gate);
 </script>
 
@@ -67,9 +65,6 @@
 				<StatusPill tone="bad">{t('admin.settings.invalid')}</StatusPill>
 			{/if}
 		</dd>
-
-		<dt class="text-text-muted">{t('admin.settings.token')}</dt>
-		<dd><StatusPill tone={token.tone}>{t(token.label)}</StatusPill></dd>
 
 		<dt class="text-text-muted">{t('admin.settings.sync')}</dt>
 		<dd class="grid justify-items-start gap-1">

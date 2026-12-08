@@ -42,7 +42,7 @@ export function storeStandings(
 
 export interface LiveRow {
 	rank: number;
-	userId: string;
+	userId: number;
 	officialRank: number | null;
 	officialPointsNum: number;
 	pointsIfEndedNowNum: number;

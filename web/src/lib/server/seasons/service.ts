@@ -10,13 +10,11 @@ import {
 	seasonLive,
 	seasonParticipant,
 	seasonStanding,
-	tournament,
-	user
+	tournament
 } from '../db/schema.ts';
-import { canonicalJson } from '../organizer/audit.ts';
-import { ulid } from '../organizer/ids.ts';
+import { ulid } from '../db/ids.ts';
+import { canonicalJson } from '../standings/audit.ts';
 import { getCurrentRules } from '../participation/rules.ts';
-import { PROFILE_MAX_AGE_MS } from '../participation/join.ts';
 import { DAY_MS, closingCapAt, type SeasonState } from '../season/index.ts';
 import { audit } from '../standings/audit.ts';
 import { effectiveConfig, mergeConfig, SeasonConfigPatch } from './config.ts';
@@ -30,7 +28,6 @@ const Fields = {
 	perfs: z.array(PERF).min(1).max(8),
 	startsAt: z.number().int(),
 	endsAt: z.number().int(),
-	teamId: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
 	registration: z.enum(REGISTRATION_MODES),
 	rulesVersion: z.string().min(1).max(64).nullable(),
 	config: z.unknown()
@@ -41,7 +38,6 @@ export const CreateSeasonInput = z.object({
 	perfs: Fields.perfs.default(['blitz']),
 	startsAt: Fields.startsAt,
 	endsAt: Fields.endsAt,
-	teamId: Fields.teamId,
 	registration: Fields.registration.default('open'),
 	/** Default: the rules in force now. */
 	rulesVersion: Fields.rulesVersion.optional(),
@@ -56,7 +52,6 @@ export const UpdateSeasonInput = z
 		perfs: Fields.perfs,
 		startsAt: Fields.startsAt,
 		endsAt: Fields.endsAt,
-		teamId: Fields.teamId,
 		registration: Fields.registration,
 		rulesVersion: Fields.rulesVersion,
 		config: SeasonConfigPatch
@@ -69,7 +64,7 @@ export type SeasonError =
 	| 'invalid_window'
 	| 'invalid_config'
 	| 'unknown_rules_version'
-	| 'team_in_use'
+	| 'season_overlap'
 	| 'unknown_season'
 	| 'season_final'
 	| 'field_locked'
@@ -93,10 +88,9 @@ const rulesExist = (conn: Pick<Db, 'select'>, version: string): boolean =>
 		.where(eq(rulesVersion.version, version))
 		.get() !== undefined;
 
-/** Another unfinished season of the same Lichess team over an overlapping window. */
-function teamBusy(
+/** Another unfinished season over an overlapping window. */
+function seasonOverlaps(
 	conn: Pick<Db, 'select'>,
-	teamId: string,
 	startsAt: number,
 	endsAt: number,
 	exceptId: string | null
@@ -107,7 +101,6 @@ function teamBusy(
 			.from(season)
 			.where(
 				and(
-					eq(season.teamId, teamId),
 					ne(season.status, 'final'),
 					exceptId === null ? undefined : ne(season.id, exceptId),
 					lt(season.startsAt, endsAt),
@@ -120,7 +113,7 @@ function teamBusy(
 
 /**
  * Creates a `scheduled` season: the config is validated and stored whole (defaults merged in), the
- * window must be sane and the team not busy with an overlapping season. Audited.
+ * window must be sane and no other unfinished season may overlap it. Audited.
  */
 export function createSeason(
 	db: Db,
@@ -145,8 +138,8 @@ export function createSeason(
 		if (rules !== null && !rulesExist(tx, rules)) {
 			return { ok: false, error: 'unknown_rules_version' };
 		}
-		if (teamBusy(tx, data.teamId, data.startsAt, data.endsAt, null)) {
-			return { ok: false, error: 'team_in_use' };
+		if (seasonOverlaps(tx, data.startsAt, data.endsAt, null)) {
+			return { ok: false, error: 'season_overlap' };
 		}
 		const seasonId = ulid(now);
 		tx.insert(season)
@@ -159,7 +152,6 @@ export function createSeason(
 				status: 'scheduled',
 				config: config.stored,
 				rulesVersion: rules,
-				teamId: data.teamId,
 				registration: data.registration,
 				createdAt: now
 			})
@@ -175,7 +167,6 @@ export function createSeason(
 				perfs: data.perfs,
 				startsAt: data.startsAt,
 				endsAt: data.endsAt,
-				teamId: data.teamId,
 				registration: data.registration,
 				rulesVersion: rules,
 				config: config.stored
@@ -228,14 +219,7 @@ export function updateSeason(
 			const changes: Record<string, Change> = {};
 			const values: Partial<typeof season.$inferInsert> = {};
 			const set = <
-				K extends
-					| 'name'
-					| 'perfs'
-					| 'startsAt'
-					| 'endsAt'
-					| 'teamId'
-					| 'registration'
-					| 'rulesVersion'
+				K extends 'name' | 'perfs' | 'startsAt' | 'endsAt' | 'registration' | 'rulesVersion'
 			>(
 				key: K,
 				next: (typeof season.$inferInsert)[K] | undefined
@@ -248,7 +232,6 @@ export function updateSeason(
 			set('perfs', data.perfs);
 			set('startsAt', data.startsAt);
 			set('endsAt', data.endsAt);
-			set('teamId', data.teamId);
 			set('registration', data.registration);
 			set('rulesVersion', data.rulesVersion);
 
@@ -290,14 +273,11 @@ export function updateSeason(
 			if ((values.startsAt !== undefined || values.endsAt !== undefined) && outside) {
 				return { ok: false, error: 'tournaments_outside_window' };
 			}
-			const teamId = values.teamId ?? row.teamId;
 			if (
-				(values.teamId !== undefined ||
-					values.startsAt !== undefined ||
-					values.endsAt !== undefined) &&
-				teamBusy(tx, teamId, startsAt, endsAt, seasonId)
+				(values.startsAt !== undefined || values.endsAt !== undefined) &&
+				seasonOverlaps(tx, startsAt, endsAt, seasonId)
 			) {
-				return { ok: false, error: 'team_in_use' };
+				return { ok: false, error: 'season_overlap' };
 			}
 			if (values.rulesVersion != null && !rulesExist(tx, values.rulesVersion)) {
 				return { ok: false, error: 'unknown_rules_version' };
@@ -327,7 +307,6 @@ export interface SeasonListing {
 	startsAt: number;
 	endsAt: number;
 	registration: string;
-	teamId: string;
 	rulesVersion: string | null;
 }
 
@@ -341,7 +320,6 @@ export function listSeasons(db: Db): SeasonListing[] {
 			startsAt: season.startsAt,
 			endsAt: season.endsAt,
 			registration: season.registration,
-			teamId: season.teamId,
 			rulesVersion: season.rulesVersion
 		})
 		.from(season)
@@ -361,8 +339,6 @@ export interface SeasonOverview {
 	freshness: {
 		standingsComputedAt: number | null;
 		liveComputedAt: number | null;
-		/** Active or pending participants whose mirrored profile is missing or older than 6 h. */
-		staleProfiles: number;
 	};
 	openAppeals: number;
 	openFlagReports: number;
@@ -372,7 +348,7 @@ const counts = (rows: { key: string; n: number }[]): Record<string, number> =>
 	Object.fromEntries(rows.map((r) => [r.key, r.n]));
 
 /** The admin dashboard of one season, from the mirror only. */
-export function getSeasonOverview(db: Db, seasonId: string, now: number): SeasonOverview | null {
+export function getSeasonOverview(db: Db, seasonId: string): SeasonOverview | null {
 	const row = db.select().from(season).where(eq(season.id, seasonId)).get();
 	if (!row) return null;
 	const cfg = effectiveConfig(row);
@@ -409,21 +385,6 @@ export function getSeasonOverview(db: Db, seasonId: string, now: number): Season
 		.from(seasonLive)
 		.where(eq(seasonLive.seasonId, seasonId))
 		.get();
-	const stale = db
-		.select({ n: sql<number>`count(*)` })
-		.from(seasonParticipant)
-		.leftJoin(user, eq(user.lichessId, seasonParticipant.userId))
-		.where(
-			and(
-				eq(seasonParticipant.seasonId, seasonId),
-				or(eq(seasonParticipant.status, 'pending'), eq(seasonParticipant.status, 'active')),
-				or(
-					sql`${user.lastProfileSyncAt} IS NULL`,
-					lt(user.lastProfileSyncAt, now - PROFILE_MAX_AGE_MS)
-				)
-			)
-		)
-		.get();
 	const openAppeals = db
 		.select({ n: sql<number>`count(*)` })
 		.from(appeal)
@@ -443,8 +404,7 @@ export function getSeasonOverview(db: Db, seasonId: string, now: number): Season
 		nextTransitions,
 		freshness: {
 			standingsComputedAt: standings?.at ?? null,
-			liveComputedAt: live?.at ?? null,
-			staleProfiles: stale?.n ?? 0
+			liveComputedAt: live?.at ?? null
 		},
 		openAppeals: openAppeals?.n ?? 0,
 		openFlagReports: openFlags?.n ?? 0

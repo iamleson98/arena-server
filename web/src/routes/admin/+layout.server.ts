@@ -10,7 +10,7 @@ export const load: LayoutServerLoad = (event) => {
 	const user = requireAdmin(event, { stepUp: false });
 	return {
 		lang: adminPageLang(event.url),
-		admin: { username: user.username, title: user.title },
+		admin: { name: user.displayName },
 		stepUpUntil: event.locals.session?.adminVerifiedUntil ?? null,
 		serverNow: Date.now()
 	};

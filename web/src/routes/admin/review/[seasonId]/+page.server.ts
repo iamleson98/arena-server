@@ -1,12 +1,5 @@
 import { disqualifyAction } from '#lib/features/admin/participants/actions.server.js';
-import {
-	award,
-	finalise,
-	pgn,
-	resync,
-	revoke,
-	tie
-} from '#lib/features/admin/review/actions.server.js';
+import { award, finalise, pgn, revoke, tie } from '#lib/features/admin/review/actions.server.js';
 import { reviewLoad } from '#lib/features/admin/review/load.server.js';
 import type { Actions, PageServerLoad } from './$types';
 
@@ -17,7 +10,6 @@ export const load: PageServerLoad = (event) => reviewLoad(event);
 
 export const actions: Actions = {
 	finalise,
-	resync,
 	tie,
 	pgn,
 	disqualify: disqualifyAction,

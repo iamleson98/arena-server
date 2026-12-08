@@ -11,9 +11,7 @@ export interface LiveBody {
 		computedAt: number | null;
 		rows: {
 			rank: number;
-			userId: string;
-			username: string;
-			title: string | null;
+			name: string;
 			pointsNum: number;
 			countedCount: number;
 		}[];
@@ -22,9 +20,7 @@ export interface LiveBody {
 		computedAt: number;
 		rows: {
 			rank: number;
-			userId: string;
-			username: string;
-			title: string | null;
+			name: string;
 			officialRank: number | null;
 			pointsIfEndedNowNum: number;
 			provisionalDeltaNum: number;
@@ -33,7 +29,7 @@ export interface LiveBody {
 		}[];
 	} | null;
 	sync: { available: boolean; state: string; stale: boolean };
-	age: { official: number | null; live: number | null; syncLag: number | null };
+	age: { official: number | null; live: number | null; liveSource: number | null };
 }
 
 const isObject = (value: unknown): value is Record<string, unknown> =>
@@ -49,35 +45,28 @@ export const isLiveBody = (value: unknown): value is LiveBody =>
 	isObject(value.age);
 
 /** The rows to show: the live projection when there is one, else the official ranking. */
-export function rowsFromBody(body: LiveBody, previous: readonly RankedPlayer[]): RankedPlayer[] {
+export function rowsFromBody(body: LiveBody): RankedPlayer[] {
 	const den = body.pointsDen ?? 1;
-	const bands = new Map(previous.map((row) => [row.userId, row.band]));
 	if (body.live) {
 		return body.live.rows.map((row) => ({
-			userId: row.userId,
-			username: row.username,
-			title: row.title,
+			name: row.name,
 			rank: row.rank,
 			officialRank: row.officialRank,
 			pointsNum: row.pointsIfEndedNowNum,
 			points: row.pointsIfEndedNowNum / den,
 			countedCount: row.countedCount,
-			band: bands.get(row.userId) ?? null,
 			provisional: row.provisional,
 			rankDelta: row.officialRank === null ? null : row.officialRank - row.rank
 		}));
 	}
 	return (
 		body.official?.rows.map((row) => ({
-			userId: row.userId,
-			username: row.username,
-			title: row.title,
+			name: row.name,
 			rank: row.rank,
 			officialRank: row.rank,
 			pointsNum: row.pointsNum,
 			points: row.pointsNum / den,
 			countedCount: row.countedCount,
-			band: bands.get(row.userId) ?? null,
 			provisional: false,
 			rankDelta: null
 		})) ?? []
@@ -91,16 +80,16 @@ export const POLL_MAX_MS = 120_000;
 export const pollDelay = (failures: number, base = POLL_BASE_MS, max = POLL_MAX_MS): number =>
 	Math.min(max, base * 2 ** Math.max(0, Math.min(failures, 10)));
 
-/** Rows whose rank moved compared with `before` (keyed by user id); new rows count as moved. */
+/** Rows whose rank moved compared with `before` (keyed by display name); rows new to the list are not marked. */
 export function movedKeys(
-	before: readonly { userId: string; rank: number }[],
-	after: readonly { userId: string; rank: number }[]
+	before: readonly { name: string; rank: number }[],
+	after: readonly { name: string; rank: number }[]
 ): Set<string> {
-	const was = new Map(before.map((row) => [row.userId, row.rank]));
+	const was = new Map(before.map((row) => [row.name, row.rank]));
 	const moved = new Set<string>();
 	for (const row of after) {
-		const rank = was.get(row.userId);
-		if (rank !== undefined && rank !== row.rank) moved.add(row.userId);
+		const rank = was.get(row.name);
+		if (rank !== undefined && rank !== row.rank) moved.add(row.name);
 	}
 	return moved;
 }

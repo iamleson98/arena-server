@@ -10,9 +10,10 @@ import {
 	uniqueIndex
 } from 'drizzle-orm/sqlite-core';
 
-// Conventions: snake_case names (drizzle `casing`), text ids (ULID, or the Lichess id when it
-// is the natural key), times are UTC milliseconds in integer `*_at` columns, booleans are
-// 0/1 integers, JSON is text. Derived numbers (`season_standing`) are recomputable at any time.
+// Conventions: snake_case names (drizzle `casing`), text ids (ULID) except `user.id`, an
+// integer that is never reused (it is the arena ticket `sub`), times are UTC milliseconds in
+// integer `*_at` columns, booleans are 0/1 integers, JSON is text. Derived numbers
+// (`season_standing`) are recomputable at any time.
 
 const bool = (name: string) => integer(name, { mode: 'boolean' });
 const json = <T>(name: string) => text(name, { mode: 'json' }).$type<T>();
@@ -26,44 +27,120 @@ export const OUTBOX_STATUSES = ['pending', 'done', 'failed'] as const;
 export const APPEAL_STATUSES = ['open', 'accepted', 'rejected', 'withdrawn'] as const;
 export const SPONSOR_TIERS = ['title', 'gold', 'silver', 'bronze'] as const;
 export const REGISTRATION_MODES = ['open', 'approval', 'invite_only'] as const;
-export const INTENT_KINDS = [
-	'create_arena',
-	'create_swiss',
-	'update_allowlist',
-	'terminate',
-	'accept_request',
-	'decline_request',
-	'kick_member'
-] as const;
-export const INTENT_STATUSES = ['planned', 'sent', 'confirmed', 'failed', 'abandoned'] as const;
-export type IntentKind = (typeof INTENT_KINDS)[number];
-export type IntentStatus = (typeof INTENT_STATUSES)[number];
 export const SYNC_RUN_STATUSES = ['running', 'ok', 'failed', 'paused'] as const;
+/** How a person signs in: Google (OIDC `sub`) or our own email + password (the email). */
+export const IDENTITY_PROVIDERS = ['google', 'password'] as const;
+export type IdentityProvider = (typeof IDENTITY_PROVIDERS)[number];
+/** Single-use links sent by email, and the pending Google sign-up held in a cookie. */
+export const ACCOUNT_TOKEN_PURPOSES = [
+	'signup',
+	'google_signup',
+	'change_email',
+	'reset_password'
+] as const;
+export type AccountTokenPurpose = (typeof ACCOUNT_TOKEN_PURPOSES)[number];
+export const OAUTH_PURPOSES = ['signin', 'link'] as const;
+export type OAuthPurpose = (typeof OAUTH_PURPOSES)[number];
+/** The largest user id: arena tickets carry it as a JSON number (PROTOCOL section 5.2). */
+export const MAX_USER_ID = Number.MAX_SAFE_INTEGER;
 
-export const user = sqliteTable('user', {
-	lichessId: text().primaryKey(),
-	username: text().notNull(),
-	title: text(),
-	createdAtLichess: integer(),
-	disabled: bool('disabled').notNull().default(false),
-	tosViolation: bool('tos_violation').notNull().default(false),
-	lastProfileSyncAt: integer(),
-	ratings: json<Record<string, unknown>>('ratings'),
-	ratingsSyncedAt: integer(),
-	// Not read by auth: the env allow-list (ADMIN_LICHESS_IDS) is the only source of roles (F1).
-	roles: json<string[]>('roles')
-		.notNull()
-		.default(sql`'[]'`),
-	createdAt: integer().notNull()
+export const rulesVersion = sqliteTable('rules_version', {
+	version: text().primaryKey(),
+	textVi: text().notNull(),
+	textEn: text().notNull(),
+	changelog: text().notNull().default(''),
+	effectiveAt: integer().notNull(),
+	material: bool('material').notNull().default(false)
 });
+
+// AUTOINCREMENT: SQLite never hands out an id again, even after the row is deleted.
+export const user = sqliteTable(
+	'user',
+	{
+		id: integer().primaryKey({ autoIncrement: true }),
+		/** Public name, chosen at sign-up (NFC, arena rules: `auth/names.ts`); never the Google name. */
+		displayName: text().notNull(),
+		/** `displayName` case-folded: names are unique without regard to case. */
+		nameKey: text().notNull().unique(),
+		/** `YYYY-MM-DD` as declared at sign-up (16+; a guardian's consent under 18). */
+		birthDate: text().notNull(),
+		guardianConsent: bool('guardian_consent').notNull().default(false),
+		/** The platform rules accepted at sign-up (`rules_version`), when any were published. */
+		rulesVersion: text().references(() => rulesVersion.version),
+		rulesAcceptedAt: integer().notNull(),
+		disabled: bool('disabled').notNull().default(false),
+		createdAt: integer().notNull()
+	},
+	() => [check('user_id_range_check', sql`id BETWEEN 1 AND ${sql.raw(String(MAX_USER_ID))}`)]
+);
+
+/**
+ * How a user signs in. `subject` is the Google `sub` or, for `password`, the normalised email
+ * (lower case, NFC). One identity per provider per user; a (provider, subject) belongs to one
+ * user only. Google identities are never linked by email: only the explicit "link" on `/me`.
+ */
+export const identity = sqliteTable(
+	'identity',
+	{
+		provider: text().$type<IdentityProvider>().notNull(),
+		subject: text().notNull(),
+		userId: integer()
+			.notNull()
+			.references(() => user.id),
+		/** The address of this identity: the Google `email` claim, or the sign-in email. */
+		email: text(),
+		/** When that address was proven (our link, or Google's `email_verified`). */
+		emailVerifiedAt: integer(),
+		createdAt: integer().notNull()
+	},
+	(t) => [
+		primaryKey({ columns: [t.provider, t.subject] }),
+		uniqueIndex('identity_user_provider').on(t.userId, t.provider),
+		check('identity_provider_check', inList('provider', IDENTITY_PROVIDERS))
+	]
+);
+
+/** The scrypt hash of a password identity: `scrypt$N$r$p$salt$key` (base64url), see auth/password.ts. */
+export const passwordCredential = sqliteTable('password_credential', {
+	userId: integer()
+		.primaryKey()
+		.references(() => user.id),
+	hash: text().notNull(),
+	updatedAt: integer().notNull()
+});
+
+/**
+ * Single-use tokens: only the SHA-256 of the token is stored. `signup` and `change_email` links
+ * prove an address, `reset_password` sets a new password (all sessions revoked), and
+ * `google_signup` holds a verified Google identity (from its own cookie) until the person
+ * chooses a display name.
+ */
+export const accountToken = sqliteTable(
+	'account_token',
+	{
+		id: text().primaryKey(), // SHA-256 of the token, never the token
+		purpose: text().$type<AccountTokenPurpose>().notNull(),
+		userId: integer().references(() => user.id), // null for the sign-up purposes
+		email: text().notNull(), // the address the link was sent to (or Google's)
+		subject: text(), // the Google `sub` of a `google_signup`
+		createdAt: integer().notNull(),
+		expiresAt: integer().notNull(),
+		usedAt: integer()
+	},
+	(t) => [
+		check('account_token_purpose_check', inList('purpose', ACCOUNT_TOKEN_PURPOSES)),
+		index('account_token_expires_idx').on(t.expiresAt),
+		index('account_token_user_idx').on(t.userId, t.purpose)
+	]
+);
 
 export const session = sqliteTable(
 	'session',
 	{
 		id: text().primaryKey(), // hash of the opaque token, never the token
-		userId: text()
+		userId: integer()
 			.notNull()
-			.references(() => user.lichessId),
+			.references(() => user.id),
 		createdAt: integer().notNull(),
 		expiresAt: integer().notNull(),
 		lastSeenAt: integer().notNull(),
@@ -76,38 +153,26 @@ export const session = sqliteTable(
 	(t) => [index('session_user_idx').on(t.userId), index('session_expires_idx').on(t.expiresAt)]
 );
 
+/** A pending OpenID Connect sign-in (or link): single use, 10 minutes, bound to the browser. */
 export const oauthState = sqliteTable(
 	'oauth_state',
 	{
-		state: text().primaryKey(), // SHA-256 of the state sent to Lichess
+		state: text().primaryKey(), // SHA-256 of the state sent to the provider
+		provider: text().$type<IdentityProvider>().notNull(),
+		purpose: text().$type<OAuthPurpose>().notNull(),
 		verifier: text().notNull(), // PKCE verifier sealed under the browser cookie secret
+		nonceHash: text().notNull(), // SHA-256 of the nonce the ID token must carry
+		userId: integer().references(() => user.id), // the signed-in user of a `link`
 		redirectTo: text().notNull().default('/'),
 		createdAt: integer().notNull(),
 		expiresAt: integer().notNull(),
 		usedAt: integer()
 	},
-	(t) => [index('oauth_state_expires_idx').on(t.expiresAt)]
+	(t) => [
+		check('oauth_state_purpose_check', inList('purpose', OAUTH_PURPOSES)),
+		index('oauth_state_expires_idx').on(t.expiresAt)
+	]
 );
-
-export const organizerToken = sqliteTable('organizer_token', {
-	id: text().primaryKey(),
-	lichessId: text().notNull(),
-	ciphertext: text().notNull(), // AES-GCM, key from env, never in backups
-	iv: text().notNull(),
-	scopes: json<string[]>('scopes').notNull(),
-	expiresAt: integer(),
-	createdAt: integer().notNull(),
-	revokedAt: integer()
-});
-
-export const rulesVersion = sqliteTable('rules_version', {
-	version: text().primaryKey(),
-	textVi: text().notNull(),
-	textEn: text().notNull(),
-	changelog: text().notNull().default(''),
-	effectiveAt: integer().notNull(),
-	material: bool('material').notNull().default(false)
-});
 
 export const season = sqliteTable(
 	'season',
@@ -122,7 +187,6 @@ export const season = sqliteTable(
 		reviewEndsAt: integer(),
 		config: json<Record<string, unknown>>('config').notNull(),
 		rulesVersion: text().references(() => rulesVersion.version),
-		teamId: text().notNull(),
 		registration: text().notNull().default('open'),
 		// Bumped by every write that moves the standings (DQ, reinstate, exit, approve, finalise, the
 		// recompute): a recompute that loaded an older revision must not store what it computed.
@@ -166,20 +230,15 @@ export const seasonParticipant = sqliteTable(
 		seasonId: text()
 			.notNull()
 			.references(() => season.id),
-		userId: text()
+		userId: integer()
 			.notNull()
-			.references(() => user.lichessId),
+			.references(() => user.id),
 		joinedAt: integer().notNull(),
 		rulesVersionAccepted: text().references(() => rulesVersion.version),
 		rulesAcceptedAt: integer(),
 		status: text().notNull().default('pending'),
 		reason: text(),
-		inviteId: text().references(() => seasonInvite.id),
-		// Rating band, fixed at joining from the strongest Lichess rating in the season's perf over
-		// the previous 90 days, so nobody can drop a rating to enter a weaker band.
-		band: text(),
-		ratingAtJoin: integer(),
-		ratingPeak90: integer()
+		inviteId: text().references(() => seasonInvite.id)
 	},
 	(t) => [
 		primaryKey({ columns: [t.seasonId, t.userId] }),
@@ -220,9 +279,9 @@ export const tournamentResult = sqliteTable(
 		tournamentId: text()
 			.notNull()
 			.references(() => tournament.id),
-		userId: text()
+		userId: integer()
 			.notNull()
-			.references(() => user.lichessId),
+			.references(() => user.id),
 		lichessRank: integer().notNull(),
 		score: real().notNull().default(0),
 		points: real(),
@@ -266,9 +325,9 @@ export const seasonStanding = sqliteTable(
 		seasonId: text()
 			.notNull()
 			.references(() => season.id),
-		userId: text()
+		userId: integer()
 			.notNull()
-			.references(() => user.lichessId),
+			.references(() => user.id),
 		points: real().notNull(),
 		breakdown: json<unknown[]>('breakdown').notNull(),
 		rank: integer().notNull(),
@@ -280,33 +339,15 @@ export const seasonStanding = sqliteTable(
 	]
 );
 
-export const ratingHistorySnapshot = sqliteTable(
-	'rating_history_snapshot',
-	{
-		id: text().primaryKey(),
-		seasonId: text()
-			.notNull()
-			.references(() => season.id),
-		userId: text()
-			.notNull()
-			.references(() => user.lichessId),
-		perf: text().notNull(),
-		peakRating: integer().notNull(),
-		sourceHash: text().notNull(),
-		fetchedAt: integer().notNull()
-	},
-	(t) => [uniqueIndex('rating_history_snapshot_unique').on(t.seasonId, t.userId, t.perf)]
-);
-
 export const podiumWatch = sqliteTable(
 	'podium_watch',
 	{
 		seasonId: text()
 			.notNull()
 			.references(() => season.id),
-		userId: text()
+		userId: integer()
 			.notNull()
-			.references(() => user.lichessId),
+			.references(() => user.id),
 		rank: integer().notNull(),
 		nextCheckAt: integer().notNull(),
 		watchUntil: integer().notNull(), // final + 180 days
@@ -325,9 +366,9 @@ export const trophy = sqliteTable(
 		seasonId: text()
 			.notNull()
 			.references(() => season.id),
-		userId: text()
+		userId: integer()
 			.notNull()
-			.references(() => user.lichessId),
+			.references(() => user.id),
 		rank: integer().notNull(),
 		awardedAt: integer().notNull(),
 		revokedAt: integer(),
@@ -445,9 +486,9 @@ export const appeal = sqliteTable(
 		seasonId: text()
 			.notNull()
 			.references(() => season.id),
-		userId: text()
+		userId: integer()
 			.notNull()
-			.references(() => user.lichessId),
+			.references(() => user.id),
 		text: text().notNull(),
 		status: text().notNull().default('open'),
 		deadlineAt: integer().notNull(),
@@ -515,9 +556,9 @@ export const flagReport = sqliteTable(
 		seasonId: text()
 			.notNull()
 			.references(() => season.id),
-		userId: text()
+		userId: integer()
 			.notNull()
-			.references(() => user.lichessId),
+			.references(() => user.id),
 		note: text().notNull(),
 		status: text().notNull().default('open'),
 		createdBy: text().notNull(),
@@ -533,34 +574,14 @@ export const evidenceSnapshot = sqliteTable(
 		seasonId: text()
 			.notNull()
 			.references(() => season.id),
-		userId: text()
+		userId: integer()
 			.notNull()
-			.references(() => user.lichessId),
+			.references(() => user.id),
 		frozenAt: integer().notNull(),
 		payload: json<Record<string, unknown>>('payload').notNull(),
 		purgeAfter: integer().notNull() // end of the appeal window
 	},
 	(t) => [index('evidence_snapshot_season_idx').on(t.seasonId, t.userId)]
-);
-
-export const teamMember = sqliteTable(
-	'team_member',
-	{
-		teamId: text().notNull(),
-		userId: text()
-			.notNull()
-			.references(() => user.lichessId),
-		joinedAt: integer().notNull(),
-		leftAt: integer(),
-		lastSeenAt: integer().notNull()
-	},
-	(t) => [
-		primaryKey({ columns: [t.teamId, t.userId] }),
-		index('team_member_active_idx')
-			.on(t.teamId, t.userId)
-			.where(sql`left_at IS NULL`),
-		index('team_member_user_idx').on(t.userId)
-	]
 );
 
 export const seasonLive = sqliteTable('season_live', {
@@ -571,40 +592,11 @@ export const seasonLive = sqliteTable('season_live', {
 	computedAt: integer().notNull()
 });
 
-// Written BEFORE the Lichess call of every organizer action (create, update, terminate, accept,
-// decline, kick); the outcome is recorded after. `marker` (`[sa:<ULID>]`, the id for creates) is
-// what the discover job and the reconcile step match a tournament against.
-export const organizerIntent = sqliteTable(
-	'organizer_intent',
-	{
-		id: text().primaryKey(), // ULID
-		kind: text().$type<IntentKind>().notNull(),
-		seasonId: text().references(() => season.id),
-		dedupeKey: text().notNull(),
-		payload: json<Record<string, unknown>>('payload').notNull(),
-		marker: text().unique(),
-		status: text().$type<IntentStatus>().notNull().default('planned'),
-		lichessId: text(),
-		attempts: integer().notNull().default(0),
-		lastError: text(),
-		createdAt: integer().notNull(),
-		updatedAt: integer().notNull(),
-		createdBy: text().notNull()
-	},
-	(t) => [
-		check('organizer_intent_kind_check', inList('kind', INTENT_KINDS)),
-		check('organizer_intent_status_check', inList('status', INTENT_STATUSES)),
-		uniqueIndex('organizer_intent_dedupe').on(t.kind, t.dedupeKey),
-		index('organizer_intent_status_idx').on(t.status, t.updatedAt),
-		index('organizer_intent_lichess_idx').on(t.lichessId)
-	]
-);
-
 // Admin second factor (TOTP). The secret is AES-GCM sealed under an env key that is never backed up.
 export const adminTotp = sqliteTable('admin_totp', {
-	userId: text()
+	userId: integer()
 		.primaryKey()
-		.references(() => user.lichessId),
+		.references(() => user.id),
 	secretEnc: text().notNull(),
 	lastStep: integer().notNull().default(0), // last accepted 30 s step: blocks replay
 	failedCount: integer().notNull().default(0),
@@ -617,7 +609,9 @@ export const adminEnrolCode = sqliteTable(
 	'admin_enrol_code',
 	{
 		id: text().primaryKey(),
-		userId: text().notNull(),
+		userId: integer()
+			.notNull()
+			.references(() => user.id),
 		codeHash: text().notNull().unique(),
 		expiresAt: integer().notNull(),
 		usedAt: integer(),

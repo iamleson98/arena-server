@@ -1,10 +1,8 @@
 import { eq } from 'drizzle-orm';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
 	create,
-	createTournament,
 	invite,
-	plan,
 	revoke,
 	update
 } from '../../src/lib/features/admin/seasons/actions.server.ts';
@@ -17,16 +15,13 @@ import { ictLocalToUtcMs, utcMsToIctLocal } from '../../src/lib/features/admin/f
 import { db } from '../../src/lib/server/db/index.ts';
 import { season, seasonInvite } from '../../src/lib/server/db/schema.ts';
 import { hashInviteCode } from '../../src/lib/server/seasons/index.ts';
-import { TEAM_ID } from '../mock-lichess/fixtures.ts';
-import type { MockLichess } from '../mock-lichess/server.ts';
-import { createHarness, type Harness } from '../sync/harness.ts';
 import {
+	ADMIN_ACTOR,
 	DAY,
 	NOW,
 	ORIGIN,
 	SEASON,
 	act,
-	addPlayer,
 	addSeason,
 	auditActions,
 	boot,
@@ -36,22 +31,11 @@ import {
 	shutdown
 } from './helpers.ts';
 
-// The organizer's route context is the sync engine's; in these tests it is a client over the mock
-// Lichess, or absent (the engine is not running).
-const organizer = vi.hoisted(() => ({ ctx: null as unknown }));
-vi.mock('../../src/lib/server/organizer/context.ts', () => ({
-	organizerContext: () =>
-		organizer.ctx ? { ok: true, ctx: organizer.ctx } : { ok: false, error: 'sync_not_running' }
-}));
-
 const ROUTE = '/admin/seasons/[id]';
 const params = { id: SEASON };
 
 beforeEach(boot);
-afterEach(() => {
-	organizer.ctx = null;
-	shutdown();
-});
+afterEach(shutdown);
 
 const seasonForm = (over: Record<string, string> = {}) => {
 	const starts = NOW + 2 * DAY;
@@ -64,7 +48,6 @@ const seasonForm = (over: Record<string, string> = {}) => {
 	return {
 		...flat,
 		name: 'Winter 2027',
-		teamId: 'winter-team',
 		startsAt: utcMsToIctLocal(starts),
 		endsAt: utcMsToIctLocal(starts + 84 * DAY),
 		...over
@@ -76,13 +59,11 @@ describe('the season form', () => {
 		const values = defaultValues(NOW, 'v1');
 		expect(values.pointsTable).toBe('25, 18, 15, 12, 10, 8, 6, 4, 2, 1');
 		expect(values.bestN).toBe(8);
-		expect(values.arenaTime).toBe('20:30');
-		expect(values.arenaDay3 && values.arenaDay6 && !values.arenaDay0).toBe(true);
+		expect(values.requireRulesAccepted).toBe(true);
 		expect(ictLocalToUtcMs(values.startsAt)).toBeGreaterThan(NOW);
 		const id = addSeason({ id: 'x', status: 'scheduled' });
 		const row = db().select().from(season).where(eq(season.id, id)).get()!;
-		expect(valuesFromSeason(row).bestN).toBe(8);
-		expect(valuesFromSeason(row).swissWeekday).toBe('6');
+		expect(valuesFromSeason(row)).toMatchObject({ bestN: 8, name: 'Season 1' });
 	});
 });
 
@@ -97,14 +78,13 @@ describe('create', () => {
 		expect(created).toHaveLength(1);
 		expect(created[0]).toMatchObject({
 			name: 'Winter 2027',
-			status: 'scheduled',
-			teamId: 'winter-team'
+			status: 'scheduled'
 		});
 		expect(result.kind === 'redirect' && result.location).toBe(
 			`/admin/seasons/${created[0]!.id}`
 		);
 		expect(auditActions()).toContain('season.create');
-		expect(lastAudit('season.create')?.actor).toBe('boss');
+		expect(lastAudit('season.create')?.actor).toBe(ADMIN_ACTOR);
 	});
 
 	it('keeps English for ?lang=en in the redirect', async () => {
@@ -126,15 +106,14 @@ describe('create', () => {
 		expect(result.kind).toBe('failure');
 		expect(errors(result)[0]).toMatch(/Một số thiết lập/);
 		expect(errors(result).join(' ')).toMatch(/pointsTable/);
-		const bands = await call(seasonForm({ bands: 'nonsense' }));
-		expect(bands.kind).toBe('failure');
 	});
 
-	it('refuses a team that another unfinished season uses over the same period', async () => {
+	it('refuses a window that another unfinished season overlaps', async () => {
 		await call(seasonForm());
 		const again = await call(seasonForm());
 		expect(again.kind === 'failure' && again.status).toBe(422);
-		expect(errors(again)[0]).toMatch(/Đội Lichess/);
+		expect(errors(again)[0]).toMatch(/trùng thời gian/);
+		expect(db().select().from(season).all()).toHaveLength(1);
 	});
 
 	it('needs a step-up, a same-origin post and nothing else to be a mutation', async () => {
@@ -162,7 +141,7 @@ describe('update', () => {
 		addSeason({ status: 'scheduled', startsAt: NOW + 3 * DAY, endsAt: NOW + 80 * DAY });
 		const row = db().select().from(season).get()!;
 		const form = {
-			...seasonForm({ name: 'Renamed', teamId: TEAM_ID, bestN: '6' }),
+			...seasonForm({ name: 'Renamed', bestN: '6' }),
 			startsAt: utcMsToIctLocal(row.startsAt),
 			endsAt: utcMsToIctLocal(row.endsAt)
 		};
@@ -313,160 +292,14 @@ describe('loads', () => {
 		expect(newLoad(event()).values.bestN).toBe(8);
 	});
 
-	it('plans the schedule: Wednesday and Saturday arenas and the final swiss, dated and dry-run', () => {
-		addSeason({ status: 'scheduled', startsAt: NOW + DAY, endsAt: NOW + 60 * DAY });
-		addPlayer('p1');
-		const view = detailLoad(event('/x', params));
-		const planner = view.planner;
-		expect(planner.creatable).toBe(true);
-		expect(planner.rows.length).toBeGreaterThan(8);
-		const arenas = planner.rows.filter((row) => row.kind === 'arena');
-		const swiss = planner.rows.filter((row) => row.kind === 'swiss');
-		expect(swiss).toHaveLength(1);
-		expect(arenas.length).toBeGreaterThan(6);
-		for (const arena of arenas) {
-			const ict = new Date(arena.startsAt + 7 * 3_600_000);
-			expect([3, 6]).toContain(ict.getUTCDay());
-			expect(ict.getUTCHours() * 60 + ict.getUTCMinutes()).toBe(20 * 60 + 30);
-		}
-		expect(planner.dryRun.checks).toHaveLength(planner.rows.length);
-		expect(planner.dryRun.quota.perDay).toBe(12);
-		expect(planner.dryRun.weeks.every((week) => week.count <= week.cap)).toBe(true);
-	});
-
-	it('shows no planner rows for a final season', () => {
+	it('loads the overview and the form of one season, and answers 404 for an unknown one', () => {
 		addSeason({ status: 'final' });
-		expect(detailLoad(event('/x', params)).planner).toMatchObject({
-			creatable: false,
-			rows: []
-		});
-	});
-});
-
-describe('the planner: dry run and creation against the mock Lichess', () => {
-	let harness: Harness;
-	let mock: MockLichess;
-	beforeEach(async () => {
-		harness = await createHarness();
-		mock = harness.mock;
-		organizer.ctx = {
-			db: db(),
-			client: harness.client,
-			tokens: harness.tokens,
-			now: () => Date.now()
-		};
-		addSeason({ status: 'live', startsAt: NOW - DAY, endsAt: NOW + 40 * DAY });
-		addPlayer('alice');
-		addPlayer('bob');
-	});
-	afterEach(async () => {
-		await harness.close();
-	});
-
-	const planned = () => {
-		const view = detailLoad({
-			params,
-			url: new URL(`${ORIGIN}/x`),
-			locals: { user: { roles: ['admin'], permissions: ['admin:access'] }, session: null }
-		} as never);
-		return view.planner.rows;
-	};
-	const rowJson = (row: ReturnType<typeof planned>[number]) => {
-		const { key: _k, createOnDay: _d, endsAt: _e, ...rest } = row;
-		return JSON.stringify(rest);
-	};
-	const send = (row: ReturnType<typeof planned>[number]) =>
-		act(createTournament as never, {
-			route: ROUTE,
-			params,
-			form: { row: rowJson(row) },
-			token: login()
-		});
-	const writes = () =>
-		mock.requests.filter(
-			(r) => r.method === 'POST' && /^\/api\/(tournament|swiss)/.test(r.path)
+		const view = detailLoad(event('/x', params));
+		expect(view.season).toMatchObject({ id: SEASON, status: 'final' });
+		expect(view.values.name).toBe('Season 1');
+		expect(view.invites).toEqual([]);
+		expect(() => detailLoad(event('/x', { id: 'nope' }))).toThrow(
+			expect.objectContaining({ status: 404 })
 		);
-
-	it('a dry run of the rows as edited says what creating them would do and writes nothing', async () => {
-		const rows = planned();
-		const before = writes().length;
-		const body = rows.map((row) => JSON.parse(rowJson(row)) as Record<string, unknown>);
-		body[0]!.startsAt = NOW - 3_600_000; // already past: that row is flagged, the others are not
-		const result = await act(plan as never, {
-			route: ROUTE,
-			params,
-			form: { rows: JSON.stringify(body) },
-			token: login()
-		});
-		expect(result.kind).toBe('success');
-		const dry = (result.kind === 'success' ? result.data.dryRun : null) as {
-			checks: { key: string; errors: string[] }[];
-		};
-		expect(dry.checks[0]!.errors).toContain('starts_in_past');
-		expect(dry.checks.slice(1).every((c) => c.errors.length === 0)).toBe(true);
-		expect(writes().length).toBe(before);
-		expect(auditActions().filter((a) => a.startsWith('organizer.'))).toHaveLength(0);
-	});
-
-	it('creates a row once: sending it again never duplicates it', async () => {
-		const [row] = planned();
-		const first = await send(row!);
-		expect(first).toMatchObject({ kind: 'success', data: { result: { status: 'confirmed' } } });
-		const sent = writes().length;
-		expect(sent).toBe(1);
-		const again = await send(row!);
-		expect(again).toMatchObject({ kind: 'success', data: { result: { status: 'confirmed' } } });
-		expect(writes().length).toBe(sent);
-		expect(auditActions().filter((a) => a === 'organizer.create_arena.planned')).toHaveLength(
-			1
-		);
-		// the planner no longer proposes what exists
-		expect(planned().some((r) => r.key === row!.key)).toBe(false);
-	});
-
-	it('answers a refused row with its reasons, not a failure of the request', async () => {
-		const [row] = planned();
-		const result = await act(createTournament as never, {
-			route: ROUTE,
-			params,
-			form: {
-				row: JSON.stringify({ ...JSON.parse(rowJson(row!)), startsAt: NOW - 3_600_000 })
-			},
-			token: login()
-		});
-		expect(result).toMatchObject({
-			kind: 'success',
-			data: { result: { status: 'refused' } }
-		});
-		expect(result.kind === 'success' && JSON.stringify(result.data.result)).toContain(
-			'starts_in_past'
-		);
-		expect(writes()).toHaveLength(0);
-	});
-
-	it('says so when the sync engine is not running, and sends nothing', async () => {
-		organizer.ctx = null;
-		const [row] = planned();
-		const result = await send(row!);
-		expect(result).toMatchObject({
-			kind: 'success',
-			data: { result: { status: 'unavailable', detail: 'sync_not_running' } }
-		});
-		expect(writes()).toHaveLength(0);
-	});
-
-	it('needs a step-up for the dry run and for every creation', async () => {
-		const [row] = planned();
-		for (const run of [plan, createTournament]) {
-			expect(
-				await act(run as never, {
-					route: ROUTE,
-					params,
-					form: { row: rowJson(row!), rows: '[]' },
-					token: login(false)
-				})
-			).toEqual({ kind: 'refused', status: 403 });
-		}
-		expect(writes()).toHaveLength(0);
 	});
 });

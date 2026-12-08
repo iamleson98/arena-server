@@ -18,15 +18,23 @@ export const STEP_UP_MS = 5 * MINUTE;
 export const codeAt = (now: number, secret: Buffer = SECRET): string => hotp(secret, stepAt(now));
 
 /** A user with a stored (sealed) TOTP, as if enrolled at `now`. */
-export function enrolAdmin(db: Db, lichessId = 'boss', now = T0, secret: Buffer = SECRET): void {
+export function enrolAdmin(db: Db, userId = 1, now = T0, secret: Buffer = SECRET): void {
+	const displayName = `admin${userId}`;
 	db.insert(user)
-		.values({ lichessId, username: lichessId, createdAt: 1 })
+		.values({
+			id: userId,
+			displayName,
+			nameKey: displayName,
+			birthDate: '2000-01-01',
+			rulesAcceptedAt: 1,
+			createdAt: 1
+		})
 		.onConflictDoNothing()
 		.run();
 	db.insert(adminTotp)
 		.values({
-			userId: lichessId,
-			secretEnc: sealTotpSecret(secret, KEY, lichessId),
+			userId,
+			secretEnc: sealTotpSecret(secret, KEY, userId),
 			lastStep: 0,
 			failedCount: 0,
 			lockedUntil: null,
@@ -37,8 +45,8 @@ export function enrolAdmin(db: Db, lichessId = 'boss', now = T0, secret: Buffer 
 }
 
 /** An admin session (8 h absolute, 1 h idle) and its stored id. */
-export function adminSession(db: Db, lichessId = 'boss', now = T0) {
-	const { token } = createSession(db, { userId: lichessId, admin: true, userAgent: 'ua', now });
+export function adminSession(db: Db, userId = 1, now = T0) {
+	const { token } = createSession(db, { userId, admin: true, userAgent: 'ua', now });
 	return { token, id: sha256Hex(token) };
 }
 

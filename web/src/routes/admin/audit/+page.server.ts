@@ -4,7 +4,7 @@ import { translate } from '#lib/i18n/index.js';
 import { requireAdmin, stepUpRedirect } from '#lib/server/auth/index.js';
 import { adminPageLang } from '#lib/server/auth/stepup/page.js';
 import { db } from '#lib/server/db/index.js';
-import { AUDIT_GENESIS } from '#lib/server/organizer/index.js';
+import { GENESIS_HASH } from '#lib/server/standings/audit.js';
 import { adminAudit, verifyAuditChunk } from '#lib/server/portal/index.js';
 import type { Actions, PageServerLoad } from './$types';
 
@@ -45,7 +45,7 @@ export const actions: Actions = {
 			10
 		);
 		const afterSeq = Number.isSafeInteger(raw) && raw > 0 ? raw : 0;
-		let from = { afterSeq: 0, prevHash: AUDIT_GENESIS };
+		let from = { afterSeq: 0, prevHash: GENESIS_HASH };
 		if (afterSeq > 0) {
 			const anchor = db()
 				.$client.prepare('SELECT hash FROM audit_log WHERE seq = ?')

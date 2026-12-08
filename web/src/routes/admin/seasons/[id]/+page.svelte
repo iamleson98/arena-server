@@ -1,7 +1,6 @@
 <script lang="ts">
 	import PageHeader from '#lib/components/admin/PageHeader.svelte';
 	import InvitesPanel from '#lib/components/admin-season/InvitesPanel.svelte';
-	import SchedulePlanner from '#lib/components/admin-season/SchedulePlanner.svelte';
 	import SeasonForm from '#lib/components/admin-season/SeasonForm.svelte';
 	import SeasonOverview from '#lib/components/admin-season/SeasonOverview.svelte';
 	import StateChip from '#lib/components/admin-season/StateChip.svelte';
@@ -64,7 +63,6 @@
 
 <div class="grid gap-6">
 	{#if data.overview}<SeasonOverview overview={data.overview} />{/if}
-	<SchedulePlanner planner={data.planner} />
 	<InvitesPanel invites={data.invites} final={data.season.status === 'final'} />
 	{#if data.season.status === 'final'}
 		<p class="text-text-muted text-sm" data-testid="final-note">

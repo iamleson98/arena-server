@@ -1,23 +1,23 @@
 import { isHttpError, isRedirect, type RequestEvent } from '@sveltejs/kit';
 import { vi } from 'vitest';
 import { openDatabase, type Db } from '../../src/lib/server/db/connection.ts';
+import { readCookie } from '../../src/lib/server/auth/cookies.ts';
 import { migrateDb } from '../../src/lib/server/db/migrate.ts';
 import { user } from '../../src/lib/server/db/schema.ts';
 
 export const ORIGIN = 'https://chess.example.org';
-export const PLAYER_TOKEN = 'lio_playerTokenThatMustNeverLeak0123456789';
 export const CLIENT_IP = '203.0.113.77';
-export const AUTH_CODE = 'liu_authorizationCode0123456789abcd';
 /** 32 bytes, base64: `ADMIN_SECRET_KEY` of the test deployment. */
 export const ADMIN_KEY = Buffer.alloc(32, 7).toString('base64');
+/** The admins of the test deployment (`ADMIN_USER_IDS`). */
+export const ADMIN_ID = 1;
+export const SECOND_ADMIN_ID = 900;
 
-/** The environment of a correctly configured production deployment. */
+/** The environment of a correctly configured production deployment (Google sign-in off). */
 export function stubAuthEnv(overrides: Record<string, string> = {}): void {
 	const env: Record<string, string> = {
 		ORIGIN,
-		LICHESS_CLIENT_ID: 'chess-arena-test',
-		LICHESS_BASE_URL: 'https://lichess.org',
-		ADMIN_LICHESS_IDS: 'Boss, admin1',
+		ADMIN_USER_IDS: `${ADMIN_ID}, ${SECOND_ADMIN_ID}`,
 		AUTH_INSECURE_DEV_COOKIES: '',
 		NODE_ENV: 'production',
 		ADMIN_SECRET_KEY: ADMIN_KEY,
@@ -35,83 +35,29 @@ export function memoryDb(): Db {
 	return database;
 }
 
+/** A user row as sign-up leaves it (display name `player<id>` unless given). */
 export function seedUser(
 	database: Db,
-	lichessId: string,
+	id: number,
 	extra: Partial<typeof user.$inferInsert> = {}
 ): void {
+	const displayName = extra.displayName ?? `player${id}`;
 	database
 		.insert(user)
-		.values({ lichessId, username: lichessId, createdAt: 1, ...extra })
+		.values({
+			id,
+			displayName,
+			nameKey: displayName.toLowerCase(),
+			birthDate: '2000-01-01',
+			rulesAcceptedAt: 1,
+			createdAt: 1,
+			...extra
+		})
 		.run();
 }
 
 export const json = (body: unknown, status = 200): Response =>
 	new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
-
-type Behavior = Response | Error | ((call: LichessCall) => Response | Promise<Response>);
-export type LichessCall = {
-	method: string;
-	path: string;
-	headers: Headers;
-	body: string;
-	init: RequestInit;
-};
-
-export type FakeLichess = {
-	fetch: typeof fetch;
-	calls: LichessCall[];
-	/** The bearer tokens sent to `DELETE /api/token`. */
-	revoked: () => string[];
-	paths: () => string[];
-};
-
-/** A scripted Lichess: token exchange, `/api/account` and token revocation. No network. */
-export function fakeLichess(
-	script: Partial<Record<'token' | 'account' | 'revoke', Behavior>> = {}
-): FakeLichess {
-	const calls: LichessCall[] = [];
-	const defaults: Record<'token' | 'account' | 'revoke', Behavior> = {
-		token: json({ token_type: 'Bearer', access_token: PLAYER_TOKEN, expires_in: 31_536_000 }),
-		account: json({
-			id: 'magnus',
-			username: 'Magnus',
-			title: 'GM',
-			createdAt: 1_500_000_000_000
-		}),
-		revoke: new Response(null, { status: 204 })
-	};
-	const fetchImpl = (async (input: string | URL | Request, init: RequestInit = {}) => {
-		const url = new URL(String(input));
-		const call: LichessCall = {
-			method: init.method ?? 'GET',
-			path: url.pathname,
-			headers: new Headers(init.headers),
-			body: String(init.body ?? ''),
-			init
-		};
-		calls.push(call);
-		const key =
-			call.method === 'POST' ? 'token' : call.method === 'DELETE' ? 'revoke' : 'account';
-		const behavior = script[key] ?? defaults[key];
-		if (behavior instanceof Error) throw behavior;
-		if (typeof behavior === 'function') return behavior(call);
-		const text = await behavior.clone().text();
-		return new Response(behavior.status === 204 ? null : text, {
-			status: behavior.status,
-			headers: behavior.headers
-		});
-	}) as typeof fetch;
-	return {
-		fetch: fetchImpl,
-		calls,
-		revoked: () =>
-			calls
-				.filter((call) => call.method === 'DELETE')
-				.map((call) => call.headers.get('authorization')?.replace('Bearer ', '') ?? ''),
-		paths: () => calls.map((call) => `${call.method} ${call.path}`)
-	};
-}
 
 export type CookieWrite = { name: string; value?: string; options: Record<string, unknown> };
 
@@ -157,7 +103,7 @@ export function makeEvent(init: EventInit) {
 			return ip;
 		},
 		cookies: {
-			get: () => undefined,
+			get: (name: string) => readCookie(headers.get('cookie'), name) ?? undefined,
 			set: (name: string, value: string, options: Record<string, unknown>) =>
 				set.push({ name, value, options }),
 			delete: (name: string, options: Record<string, unknown>) =>
@@ -195,10 +141,3 @@ export const runHandler = <E>(
 	handler: (event: E) => unknown,
 	event: RequestEvent
 ): Promise<Outcome> => outcome(() => handler(event as unknown as E));
-
-/** Makes the process's global `fetch` the scripted Lichess (the sign-in calls use the global). */
-export function stubLichess(script: Parameters<typeof fakeLichess>[0] = {}): FakeLichess {
-	const lichess = fakeLichess(script);
-	vi.stubGlobal('fetch', lichess.fetch);
-	return lichess;
-}

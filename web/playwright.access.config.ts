@@ -44,11 +44,11 @@ export default defineConfig({
 			ORIGIN,
 			DATABASE_PATH: DB,
 			AUTH_INSECURE_DEV_COOKIES: 'true',
-			ADMIN_LICHESS_IDS: 'demo_admin',
+			ADMIN_USER_IDS: '1',
 			ADMIN_SECRET_KEY: 'ZGVtby1hZG1pbi1zZWNyZXQta2V5LTMyLWJ5dGVzISE=',
 			ACCESS_TEAM_DOMAIN: TEAM,
 			ACCESS_AUD: AUD,
-			ADMIN_ACCESS_EMAILS: `demo_admin=${EMAIL}`,
+			ADMIN_ACCESS_EMAILS: `1=${EMAIL}`,
 			E2E_ACCESS_KEY_FILE: KEY_FILE
 		},
 		url: `${ORIGIN}/healthz`,

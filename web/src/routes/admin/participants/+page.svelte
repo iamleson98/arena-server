@@ -30,6 +30,5 @@
 		season={data.season}
 		model={data.model}
 		filters={data.filters}
-		bands={data.bands}
 	/>
 {/if}

@@ -15,7 +15,6 @@ export {
 	podiumDigest,
 	recordTieDecision,
 	reinstateParticipant,
-	requestFreshResyncForReview,
 	revokeTrophy,
 	type AwardOutcome,
 	type DisqualifyOutcome,

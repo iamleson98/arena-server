@@ -1,5 +1,3 @@
-import { effectiveConfig } from '#lib/server/seasons/index.js';
-import { DEFAULT_BANDS } from '#lib/server/season/index.js';
 import { db } from '#lib/server/db/index.js';
 import {
 	evidenceAdmin,
@@ -23,13 +21,11 @@ export function participantsLoad(event: AdminEvent) {
 	const params = event.url.searchParams;
 	const filters = {
 		status: params.get('status') ?? '',
-		band: params.get('band') ?? '',
 		q: (params.get('q') ?? '').slice(0, 40)
 	};
 	if (!selected) {
-		return { lang, serverNow: now, seasons, season: null, model: null, filters, bands: [] };
+		return { lang, serverNow: now, seasons, season: null, model: null, filters };
 	}
-	const config = effectiveConfig(selected);
 	return {
 		lang,
 		serverNow: now,
@@ -43,7 +39,6 @@ export function participantsLoad(event: AdminEvent) {
 			frozen: selected.frozenAt !== null && selected.status !== 'final'
 		},
 		filters,
-		bands: (config.bands ?? DEFAULT_BANDS).map((band) => band.key),
 		model: queryParticipants(
 			db(),
 			{

@@ -4,11 +4,13 @@ import { auditAdminAuth } from '../../../src/lib/server/auth/stepup/audit.ts';
 import { base32Decode } from '../../../src/lib/server/auth/stepup/base32.ts';
 import { hotp } from '../../../src/lib/server/auth/stepup/totp.ts';
 import { openDatabase, type Db } from '../../../src/lib/server/db/connection.ts';
+import { userActor } from '../../../src/lib/server/db/ids.ts';
 
 /** The database of the shared e2e server (playwright.config.ts) and the demo seed's secrets. */
 export const MAIN_DB = './data/e2e.db';
 const COOKIES = 'data/demo-cookies.json';
-export const ADMIN = 'demo_admin';
+/** The demo admin's user id (the seed inserts it first; `ADMIN_USER_IDS=1`). */
+export const ADMIN = 1;
 
 type DemoFile = {
 	cookies: Record<string, { name: string; value: string }>;
@@ -71,6 +73,11 @@ export function resetSecondFactor(file: string): void {
 				'update admin_totp set last_step = 0, failed_count = 0, locked_until = null where user_id = ?'
 			)
 			.run(ADMIN);
-		auditAdminAuth(db, { at: Date.now(), actor: 'e2e', action: 'admin.reset', target: ADMIN });
+		auditAdminAuth(db, {
+			at: Date.now(),
+			actor: 'e2e',
+			action: 'admin.reset',
+			target: userActor(ADMIN)
+		});
 	});
 }

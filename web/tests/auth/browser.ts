@@ -1,20 +1,66 @@
-import { isHttpError, isRedirect, type RequestEvent } from '@sveltejs/kit';
+import { isActionFailure, isHttpError, isRedirect, type RequestEvent } from '@sveltejs/kit';
 import { handle } from '../../src/hooks.server.ts';
+import { actions as meActions } from '../../src/routes/[[lang=lang]]/me/+page.server.ts';
+import { actions as resetActions } from '../../src/routes/[[lang=lang]]/reset/+page.server.ts';
+import { actions as signinActions } from '../../src/routes/[[lang=lang]]/signin/+page.server.ts';
+import { actions as googleSignupActions } from '../../src/routes/[[lang=lang]]/signup/google/+page.server.ts';
+import { actions as signupActions } from '../../src/routes/[[lang=lang]]/signup/+page.server.ts';
+import { actions as verifyActions } from '../../src/routes/[[lang=lang]]/verify/+page.server.ts';
+import { GET as account } from '../../src/routes/api/me/account/+server.ts';
 import { GET as me } from '../../src/routes/api/me/+server.ts';
-import { GET as callback } from '../../src/routes/auth/callback/+server.ts';
-import { GET as login } from '../../src/routes/auth/login/+server.ts';
+import { GET as googleCallback } from '../../src/routes/auth/google/callback/+server.ts';
+import { POST as googleStart } from '../../src/routes/auth/google/+server.ts';
 import { POST as logoutAll } from '../../src/routes/auth/logout-all/+server.ts';
 import { POST as logout } from '../../src/routes/auth/logout/+server.ts';
 import { ORIGIN, makeEvent, type CookieWrite, type EventInit } from './harness.ts';
 
 type Handler = (event: RequestEvent) => unknown;
 const ROUTES: Record<string, { id: string; run: Handler }> = {
-	'GET /auth/login': { id: '/auth/login', run: login as Handler },
-	'GET /auth/callback': { id: '/auth/callback', run: callback as Handler },
+	'POST /auth/google': { id: '/auth/google', run: googleStart as Handler },
+	'GET /auth/google/callback': { id: '/auth/google/callback', run: googleCallback as Handler },
 	'GET /api/me': { id: '/api/me', run: me as Handler },
+	'GET /api/me/account': { id: '/api/me/account', run: account as Handler },
 	'POST /auth/logout': { id: '/auth/logout', run: logout as Handler },
 	'POST /auth/logout-all': { id: '/auth/logout-all', run: logoutAll as Handler }
 };
+
+type Actions = Record<string, (event: never) => unknown>;
+/** Form actions by page: `POST /signup?/request` runs `request`, a bare POST runs `default`. */
+const PAGES: Record<string, { id: string; actions: Actions }> = {
+	'/signin': { id: '/[[lang=lang]]/signin', actions: signinActions },
+	'/signup': { id: '/[[lang=lang]]/signup', actions: signupActions },
+	'/signup/google': { id: '/[[lang=lang]]/signup/google', actions: googleSignupActions },
+	'/verify': { id: '/[[lang=lang]]/verify', actions: verifyActions },
+	'/reset': { id: '/[[lang=lang]]/reset', actions: resetActions },
+	'/me': { id: '/[[lang=lang]]/me', actions: meActions }
+};
+
+/** What SvelteKit answers an enhanced form POST with, simplified: the result as JSON. */
+async function runAction(page: { actions: Actions }, url: URL, event: RequestEvent) {
+	const name = url.search.startsWith('?/') ? url.search.slice(2) : 'default';
+	const action = page.actions[name];
+	if (!action) return Response.json({ type: 'error' }, { status: 404 });
+	const result = await action(event as never);
+	if (isActionFailure(result)) {
+		return Response.json(
+			{ type: 'failure', status: result.status, data: result.data },
+			{ status: result.status }
+		);
+	}
+	return Response.json({ type: 'success', data: result ?? null });
+}
+
+/** A thrown redirect or HTTP error as the response SvelteKit would send. */
+function asResponse(thrown: unknown): Response {
+	if (isRedirect(thrown)) {
+		return new Response(null, {
+			status: thrown.status,
+			headers: { location: thrown.location }
+		});
+	}
+	if (isHttpError(thrown)) return Response.json(thrown.body, { status: thrown.status });
+	throw thrown;
+}
 
 /** What SvelteKit puts in a `Set-Cookie` header for a `cookies.set` / `cookies.delete` call. */
 function serialize({ name, value, options }: CookieWrite, deleted: boolean): string {
@@ -66,11 +112,13 @@ export class Browser {
 		const eventInit: EventInit = { url: url.toString(), method, headers, form: init.form };
 		if (init.ip) eventInit.ip = init.ip;
 		const key = `${method} ${url.pathname}`;
-		const made = makeEvent({ ...eventInit, route: ROUTES[key]?.id ?? '/x' });
+		const page = method === 'POST' ? PAGES[url.pathname] : undefined;
+		const made = makeEvent({ ...eventInit, route: page?.id ?? ROUTES[key]?.id ?? '/x' });
 		const response = await handle({
 			event: made.event,
 			resolve: (async () => {
 				const route = ROUTES[key];
+				if (page) return runAction(page, url, made.event).catch(asResponse);
 				if (!route)
 					return new Response('<html></html>', {
 						headers: { 'content-type': 'text/html' }
@@ -78,15 +126,7 @@ export class Browser {
 				try {
 					return (await route.run(made.event)) as Response;
 				} catch (thrown) {
-					if (isRedirect(thrown)) {
-						return new Response(null, {
-							status: thrown.status,
-							headers: { location: thrown.location }
-						});
-					}
-					if (isHttpError(thrown))
-						return Response.json(thrown.body, { status: thrown.status });
-					throw thrown;
+					return asResponse(thrown);
 				}
 			}) as Parameters<typeof handle>[0]['resolve']
 		});

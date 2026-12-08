@@ -3,38 +3,30 @@ import type { Db } from '#lib/server/db/connection.js';
 import { flagReport, seasonStanding, user as userTable } from '#lib/server/db/schema.js';
 import {
 	APPEAL_TOP_RANK,
-	PROFILE_MAX_AGE_MS,
 	getCurrentRules,
 	getMyParticipation,
 	getMyAppeal
 } from '#lib/server/participation/index.js';
 import { getPlayer } from '#lib/server/portal/index.js';
 import { pickSeason, seasonSummary } from '#lib/server/portal/common.js';
-import { DAY_MS } from './time.js';
 import { appealSeasonRow } from './seasons.server.js';
 import { effectiveConfig } from '#lib/server/seasons/config.js';
-import type {
-	AppealState,
-	CheckStatus,
-	EligibilityItem,
-	ParticipationView,
-	SeasonBasics
-} from './types.js';
-
-const ratedGamesOf = (ratings: Record<string, unknown> | null): number | null => {
-	const value = ratings?.ratedGames;
-	return typeof value === 'number' && Number.isFinite(value) ? Math.round(value) : null;
-};
-
-const atLeast = (have: number | null, need: number): CheckStatus =>
-	have === null ? 'unknown' : have >= need ? 'pass' : 'fail';
+import type { AppealState, EligibilityItem, ParticipationView, SeasonBasics } from './types.js';
 
 /**
- * Everything the account UI needs about one signed-in player, read from the mirror only:
+ * Everything the account UI needs about one signed-in player, read from the database only:
  * the season, their participation, the eligibility checklist and the appeal state. Never a
- * Lichess call and never a write, so it can be polled.
+ * write, so it can be polled.
  */
-type Profile = typeof userTable.$inferSelect;
+type Profile = Pick<typeof userTable.$inferSelect, 'displayName' | 'disabled'>;
+
+const isFlagged = (db: Db, seasonId: string, userId: number, profile: Profile): boolean =>
+	profile.disabled ||
+	db
+		.select({ id: flagReport.id })
+		.from(flagReport)
+		.where(and(eq(flagReport.seasonId, seasonId), eq(flagReport.userId, userId)))
+		.get() !== undefined;
 
 /**
  * The appeal side of a player, about the season in REVIEW (not the one a new player would join): the
@@ -42,7 +34,7 @@ type Profile = typeof userTable.$inferSelect;
  */
 function appealState(
 	db: Db,
-	userId: string,
+	userId: number,
 	now: number,
 	profile: Profile
 ): Pick<
@@ -60,14 +52,7 @@ function appealState(
 		};
 	}
 	const mine = getMyParticipation(db, { seasonId: row.id, userId }, now);
-	const flagged =
-		profile.disabled ||
-		profile.tosViolation ||
-		db
-			.select({ id: flagReport.id })
-			.from(flagReport)
-			.where(and(eq(flagReport.seasonId, row.id), eq(flagReport.userId, userId)))
-			.get() !== undefined;
+	const flagged = isFlagged(db, row.id, userId, profile);
 	const ranked =
 		db
 			.select({ rank: seasonStanding.rank })
@@ -106,17 +91,21 @@ function appealState(
 
 export function buildParticipationView(
 	db: Db,
-	userId: string,
+	userId: number,
 	now: number
 ): ParticipationView | null {
-	const profile = db.select().from(userTable).where(eq(userTable.lichessId, userId)).get();
+	const profile = db
+		.select({ displayName: userTable.displayName, disabled: userTable.disabled })
+		.from(userTable)
+		.where(eq(userTable.id, userId))
+		.get();
 	if (!profile) return null;
 	const row = pickSeason(db);
 	const rules = getCurrentRules(db, now);
 	const base = {
 		serverNow: now,
 		authenticated: true as const,
-		user: { lichessId: profile.lichessId, username: profile.username, title: profile.title },
+		user: { name: profile.displayName },
 		rulesVersion: rules?.version ?? null
 	};
 	if (!row) {
@@ -124,7 +113,6 @@ export function buildParticipationView(
 			...base,
 			season: null,
 			participation: null,
-			profileFresh: false,
 			eligibility: [],
 			inviteRequired: false,
 			...appealState(db, userId, now, profile),
@@ -142,46 +130,16 @@ export function buildParticipationView(
 		startsAt: summary.startsAt,
 		endsAt: summary.endsAt,
 		reviewEndsAt: summary.reviewEndsAt,
-		joinable: summary.status === 'scheduled' || summary.status === 'live',
-		teamUrl: `https://lichess.org/team/${encodeURIComponent(row.teamId)}`
+		joinable: summary.status === 'scheduled' || summary.status === 'live'
 	};
 	const mine = getMyParticipation(db, { seasonId: row.id, userId }, now);
 	const cfg = effectiveConfig(row);
-	const profileFresh =
-		profile.lastProfileSyncAt !== null && now - profile.lastProfileSyncAt <= PROFILE_MAX_AGE_MS;
-	const flagged =
-		profile.disabled ||
-		profile.tosViolation ||
-		db
-			.select({ id: flagReport.id })
-			.from(flagReport)
-			.where(and(eq(flagReport.seasonId, row.id), eq(flagReport.userId, userId)))
-			.get() !== undefined;
-
-	const ageDays =
-		profile.createdAtLichess === null
-			? null
-			: Math.max(0, Math.floor((now - profile.createdAtLichess) / DAY_MS));
-	const games = ratedGamesOf(profile.ratings);
-	const needDays = Math.ceil(cfg.eligibility.minAccountAgeMs / DAY_MS);
-	const known = (status: CheckStatus): CheckStatus => (profileFresh ? status : 'unknown');
+	const flagged = isFlagged(db, row.id, userId, profile);
 	const accepted = mine !== null && mine.rulesVersionAccepted !== null && !mine.needsReacceptance;
 	const eligibility: EligibilityItem[] = [
 		{
-			key: 'accountAge',
-			status: known(atLeast(ageDays, needDays)),
-			need: needDays,
-			have: ageDays
-		},
-		{
-			key: 'ratedGames',
-			status: known(atLeast(games, cfg.eligibility.minRatedGames)),
-			need: cfg.eligibility.minRatedGames,
-			have: games
-		},
-		{
 			key: 'goodStanding',
-			status: known(profile.disabled || profile.tosViolation ? 'fail' : 'pass'),
+			status: profile.disabled ? 'fail' : 'pass',
 			need: null,
 			have: null
 		},
@@ -195,19 +153,14 @@ export function buildParticipationView(
 		season,
 		participation: mine && {
 			status: mine.status,
-			band: mine.band,
-			bandProvisional: mine.bandProvisional,
-			ratingAtJoin: mine.ratingAtJoin,
 			rulesVersionAccepted: mine.rulesVersionAccepted,
 			needsReacceptance: mine.needsReacceptance,
-			inTeam: mine.inTeam,
 			nextStep: mine.nextStep
 		},
-		profileFresh,
 		eligibility,
 		inviteRequired: cfg.registration === 'invite_only',
 		...review,
 		flagged,
-		player: getPlayer(db, userId, now)
+		player: getPlayer(db, profile.displayName, now)
 	};
 }

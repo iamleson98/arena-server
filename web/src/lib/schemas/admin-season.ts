@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { isIctLocal } from '#lib/features/admin/format.js';
 
-// Forms of the season console (seasons, participants, tournaments, appeals, flags, review). The
+// Forms of the season console (seasons, participants, appeals, flags, review). The
 // browser validates with these schemas and the actions parse the same ones, so a rule lives once.
 
 /** The sentences a failed field says, in the page's language. */
@@ -54,16 +54,12 @@ const text = (m: AdminSeasonMessages, max = 200) =>
 const num = (m: AdminSeasonMessages) => z.number({ error: m.number });
 const int = (m: AdminSeasonMessages) => num(m).int(m.number);
 const moment = (m: AdminSeasonMessages) => z.string().refine(isIctLocal, m.time);
-const clock = (m: AdminSeasonMessages) => z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, m.time);
-
-export const WEEKDAYS = [0, 1, 2, 3, 4, 5, 6] as const;
 
 /** One season, as the console edits it: plain fields (days, hours, minutes) the server maps onto the stored config. */
 export const seasonFormSchema = (m: AdminSeasonMessages) =>
 	z.object({
 		name: text(m, 80),
 		perfs: z.string().trim().min(1, m.required).max(120),
-		teamId: text(m, 64),
 		registration: z.enum(['open', 'approval', 'invite_only']),
 		rulesVersion: z.string().trim().max(64),
 		startsAt: moment(m),
@@ -79,43 +75,12 @@ export const seasonFormSchema = (m: AdminSeasonMessages) =>
 		weeklyCap: int(m),
 		minCountedTournaments: int(m),
 
-		minAccountAgeDays: num(m),
-		minRatedGames: int(m),
 		requireRulesAccepted: z.boolean(),
 		finalMonthRequired: z.boolean(),
 		finalMonthWindowDays: num(m),
 
 		reviewHoldDays: num(m),
-		closingCapHours: num(m),
-		berserkable: z.boolean(),
-		bands: z.string().trim().min(1, m.required).max(600),
-
-		arenaEnabled: z.boolean(),
-		arenaName: z.string().trim().max(24),
-		arenaDay0: z.boolean(),
-		arenaDay1: z.boolean(),
-		arenaDay2: z.boolean(),
-		arenaDay3: z.boolean(),
-		arenaDay4: z.boolean(),
-		arenaDay5: z.boolean(),
-		arenaDay6: z.boolean(),
-		arenaTime: clock(m),
-		arenaMinutes: int(m),
-		arenaClockMinutes: num(m),
-		arenaIncrement: int(m),
-		arenaRated: z.boolean(),
-		arenaBerserkable: z.boolean(),
-
-		swissEnabled: z.boolean(),
-		swissName: z.string().trim().max(24),
-		swissWeekday: z.enum(['0', '1', '2', '3', '4', '5', '6']),
-		swissTime: clock(m),
-		swissStartsAt: z.union([z.literal(''), moment(m)]),
-		swissRounds: int(m),
-		swissInterval: int(m),
-		swissClockMinutes: num(m),
-		swissIncrement: int(m),
-		swissRated: z.boolean()
+		closingCapHours: num(m)
 	});
 export type SeasonFormValues = z.infer<ReturnType<typeof seasonFormSchema>>;
 
@@ -139,35 +104,26 @@ export const decideAppealSchema = (m: AdminSeasonMessages) =>
 
 export const flagDecisionSchema = (m: AdminSeasonMessages) => z.object({ reason: reasonField(m) });
 
-/** The playoff result: every tied player, best first, comma separated Lichess ids. */
+/** The playoff result: every tied player, best first, comma separated user ids. */
 export const tieFormSchema = (m: AdminSeasonMessages) =>
 	z.object({
 		kind: z.enum(['playoff', 'shared']),
-		order: z.string().trim().max(400),
+		order: z
+			.string()
+			.trim()
+			.max(400)
+			.regex(/^(\d{1,15}(\s*,\s*\d{1,15})*)?$/, m.list),
 		note: reasonField(m)
 	});
 
 export const awardFormSchema = (m: AdminSeasonMessages) =>
 	z.object({
-		userId: text(m, 64),
+		userId: z
+			.string({ error: m.number })
+			.regex(/^[1-9]\d{0,14}$/, m.number)
+			.transform(Number),
 		rank: z.enum(['1', '2', '3']),
 		shared: z.boolean(),
 		reason: reasonField(m),
 		stepUpCode: codeField(m)
 	});
-
-/** Server-side: one planned tournament as the planner posts it (UTC ms, already validated by the planner). */
-export const PlannedRowSchema = z.object({
-	kind: z.enum(['arena', 'swiss']),
-	name: z.string().trim().min(2).max(30),
-	startsAt: z.number().int(),
-	minutes: z.number().int().min(1).max(1440).optional(),
-	rounds: z.number().int().min(1).max(200).optional(),
-	roundIntervalSeconds: z.number().int().min(-1).max(604_800).optional(),
-	limitSeconds: z.number().int().min(0).max(10_800),
-	incrementSeconds: z.number().int().min(0).max(180),
-	rated: z.boolean(),
-	berserkable: z.boolean().optional(),
-	prizeDeciding: z.boolean()
-});
-export type PlannedRow = z.infer<typeof PlannedRowSchema>;

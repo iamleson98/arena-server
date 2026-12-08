@@ -121,35 +121,35 @@ describe('base32 and the otpauth URI', () => {
 
 describe('sealed secrets', () => {
 	it('opens only with the same key, account and context', () => {
-		const sealed = sealTotpSecret(SECRET, KEY, 'boss');
-		expect(openTotpSecret(sealed, KEY, 'boss')?.equals(SECRET)).toBe(true);
-		expect(openTotpSecret(sealed, KEY, 'other')).toBeNull();
-		expect(openTotpSecret(sealed, Buffer.alloc(32, 8), 'boss')).toBeNull();
+		const sealed = sealTotpSecret(SECRET, KEY, 1);
+		expect(openTotpSecret(sealed, KEY, 1)?.equals(SECRET)).toBe(true);
+		expect(openTotpSecret(sealed, KEY, 2)).toBeNull();
+		expect(openTotpSecret(sealed, Buffer.alloc(32, 8), 1)).toBeNull();
 		// a secret sealed for another purpose is not a TOTP secret
-		const blob = sealBytes(SECRET, KEY, 'admin-enrol', 'boss');
-		expect(openTotpSecret(blob, KEY, 'boss')).toBeNull();
-		expect(openBytes(blob, KEY, 'admin-enrol', 'boss')?.equals(SECRET)).toBe(true);
+		const blob = sealBytes(SECRET, KEY, 'admin-enrol', 1);
+		expect(openTotpSecret(blob, KEY, 1)).toBeNull();
+		expect(openBytes(blob, KEY, 'admin-enrol', 1)?.equals(SECRET)).toBe(true);
 	});
 
 	it('uses a fresh IV every time and carries a version byte', () => {
-		const a = sealTotpSecret(SECRET, KEY, 'boss');
-		expect(a).not.toBe(sealTotpSecret(SECRET, KEY, 'boss'));
+		const a = sealTotpSecret(SECRET, KEY, 1);
+		expect(a).not.toBe(sealTotpSecret(SECRET, KEY, 1));
 		expect(Buffer.from(a, 'base64url')[0]).toBe(1);
 		expect(a).not.toContain(SECRET.toString('base64url'));
 	});
 
 	it('rejects damage, truncation and an unknown version', () => {
-		const raw = Buffer.from(sealTotpSecret(SECRET, KEY, 'boss'), 'base64url');
+		const raw = Buffer.from(sealTotpSecret(SECRET, KEY, 1), 'base64url');
 		for (const index of [1, 14, raw.length - 1]) {
 			const damaged = Buffer.from(raw);
 			damaged[index] ^= 1;
-			expect(openTotpSecret(damaged.toString('base64url'), KEY, 'boss')).toBeNull();
+			expect(openTotpSecret(damaged.toString('base64url'), KEY, 1)).toBeNull();
 		}
 		const future = Buffer.from(raw);
 		future[0] = 2;
-		expect(openTotpSecret(future.toString('base64url'), KEY, 'boss')).toBeNull();
-		expect(openTotpSecret(raw.subarray(0, 20).toString('base64url'), KEY, 'boss')).toBeNull();
-		expect(openTotpSecret('', KEY, 'boss')).toBeNull();
+		expect(openTotpSecret(future.toString('base64url'), KEY, 1)).toBeNull();
+		expect(openTotpSecret(raw.subarray(0, 20).toString('base64url'), KEY, 1)).toBeNull();
+		expect(openTotpSecret('', KEY, 1)).toBeNull();
 	});
 });
 
@@ -174,18 +174,6 @@ describe('admin step-up settings', () => {
 		} catch (error) {
 			expect(String(error)).not.toContain('secret-looking-value');
 		}
-	});
-
-	it('refuses the organizer token key as the admin key', () => {
-		expect(() =>
-			adminSecretKey({ ADMIN_SECRET_KEY: ADMIN_KEY, ORGANIZER_TOKEN_KEY: ADMIN_KEY })
-		).toThrow(/differ/);
-		expect(
-			adminSecretKey({
-				ADMIN_SECRET_KEY: ADMIN_KEY,
-				ORGANIZER_TOKEN_KEY: Buffer.alloc(32, 9).toString('base64')
-			})
-		).toHaveLength(32);
 	});
 
 	it('defaults the step-up to 5 minutes and refuses anything longer', () => {
@@ -218,12 +206,5 @@ describe('admin step-up settings', () => {
 				})
 			).toThrow(/ADMIN_SECRET_KEY_PREVIOUS/);
 		}
-		expect(() =>
-			adminSecretKeys({
-				ADMIN_SECRET_KEY: ADMIN_KEY,
-				ADMIN_SECRET_KEY_PREVIOUS: old,
-				ORGANIZER_TOKEN_KEY: old
-			})
-		).toThrow(/ORGANIZER_TOKEN_KEY/);
 	});
 });

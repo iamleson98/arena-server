@@ -15,16 +15,16 @@
 	}: {
 		preview: FinalisePreview | null;
 		history: HistoryEntry[];
-		names: Record<string, string>;
+		names: Record<number, string>;
 	} = $props();
 	const { t } = useI18n();
 
-	const name = (id: string) => names[id] ?? id;
+	const name = (id: number) => names[id] ?? String(id);
 	const viewOf = (podium: PodiumNames | null): PodiumView | null =>
 		podium
 			? {
-					places: podium.places.map((p) => ({ ...p, username: name(p.userId) })),
-					ties: podium.ties.map((tie) => ({ ...tie, usernames: tie.userIds.map(name) }))
+					places: podium.places.map((p) => ({ ...p, name: name(p.userId) })),
+					ties: podium.ties.map((tie) => ({ ...tie, names: tie.userIds.map(name) }))
 				}
 			: null;
 	const ACTION: Record<string, TranslationKey> = {
@@ -32,7 +32,6 @@
 		'season.tie_decision': 'adminseason.history.season.tie_decision',
 		'season.disqualify': 'adminseason.history.season.disqualify',
 		'season.reinstate': 'adminseason.history.season.reinstate',
-		'season.resync_requested': 'adminseason.history.season.resync_requested',
 		'season.finalise': 'adminseason.history.season.finalise',
 		'trophy.revoke': 'adminseason.history.trophy.revoke',
 		'trophy.award': 'adminseason.history.trophy.award'
@@ -84,7 +83,9 @@
 						· {ACTION[entry.action] ? t(ACTION[entry.action]!) : entry.action}
 						· {entry.actor}
 						{#if entry.target && entry.action !== 'podium.provisional_changed' && entry.action !== 'season.tie_decision'}
-							· {name(entry.target)}
+							· {entry.targetUserId === null
+								? entry.target
+								: name(entry.targetUserId)}
 						{/if}
 					</p>
 					{#if entry.reason}<p class="text-text mt-1 break-words">{entry.reason}</p>{/if}

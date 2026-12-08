@@ -42,7 +42,7 @@ import {
 	sessionRow
 } from './stepup-fixture.ts';
 
-const ADMINS: ReadonlySet<string> = new Set(['boss', 'admin1']);
+const ADMINS: ReadonlySet<number> = new Set([1, 900]);
 const EMAIL = 'boss@example.org';
 
 let db: Db;
@@ -57,7 +57,7 @@ const verify = (
 	overrides: Partial<Parameters<typeof verifyStepUp>[1]> = {}
 ) =>
 	verifyStepUp(db, {
-		lichessId: 'boss',
+		userId: 1,
 		sessionId,
 		code,
 		accessEmail: EMAIL,
@@ -67,7 +67,7 @@ const verify = (
 		...overrides
 	});
 
-const totp = () => db.select().from(adminTotp).where(eq(adminTotp.userId, 'boss')).get();
+const totp = () => db.select().from(adminTotp).where(eq(adminTotp.userId, 1)).get();
 
 describe('step-up verification', () => {
 	it('accepts a valid code, rotates the session and audits the success', () => {
@@ -97,9 +97,9 @@ describe('step-up verification', () => {
 		expect(totp()).toMatchObject({ lastStep: stepAt(now), failedCount: 0, lockedUntil: null });
 		const [row] = auditRows(db);
 		expect(row).toMatchObject({
-			actor: 'boss',
+			actor: 'user:1',
 			action: 'admin.stepup.success',
-			target: 'boss',
+			target: 'user:1',
 			payload: { accessEmail: EMAIL, verifiedUntil: now + STEP_UP_MS }
 		});
 	});
@@ -116,7 +116,7 @@ describe('step-up verification', () => {
 			createdAt: before?.createdAt,
 			expiresAt: before?.expiresAt,
 			userAgent: 'ua',
-			userId: 'boss'
+			userId: 1
 		});
 		expect(after?.lastSeenAt).toBe(now);
 		expect(result.session.maxAgeSeconds).toBe((8 * HOUR - 30 * MINUTE) / 1000);
@@ -238,7 +238,7 @@ describe('step-up verification', () => {
 
 		// even the right code is refused while locked (on a new sign-in), and nothing is counted
 		const during = locking + 5 * MINUTE;
-		const second = adminSession(db, 'boss', during);
+		const second = adminSession(db, 1, during);
 		expect(verify(second.id, codeAt(during), during)).toEqual({
 			ok: false,
 			reason: 'locked',
@@ -267,7 +267,7 @@ describe('step-up verification', () => {
 	});
 
 	const lockOut = (at: number) => {
-		const { id } = adminSession(db, 'boss', at);
+		const { id } = adminSession(db, 1, at);
 		let result;
 		for (let i = 0; i < MAX_FAILURES; i += 1) result = verify(id, '000000', at + i);
 		return result;
@@ -292,7 +292,7 @@ describe('step-up verification', () => {
 
 		// no waiting it out, and the right code does not help
 		const later = T0 + 3 * 24 * HOUR;
-		const { id } = adminSession(db, 'boss', later);
+		const { id } = adminSession(db, 1, later);
 		expect(verify(id, codeAt(later), later)).toEqual({
 			ok: false,
 			reason: 'locked',
@@ -301,8 +301,13 @@ describe('step-up verification', () => {
 
 		// a reset (the CLI deletes the TOTP row and audits it) is a fresh start
 		db.delete(adminTotp).run();
-		auditAdminAuth(db, { at: later, actor: 'cli:ops', action: 'admin.reset', target: 'boss' });
-		enrolAdmin(db, 'boss', later);
+		auditAdminAuth(db, {
+			at: later,
+			actor: 'cli:ops',
+			action: 'admin.reset',
+			target: 'user:1'
+		});
+		enrolAdmin(db, 1, later);
 		expect(lockOut(later + MINUTE)).toMatchObject({ reason: 'locked', retryAfterSeconds: 900 });
 	});
 
@@ -318,7 +323,7 @@ describe('step-up verification', () => {
 
 	it('summarises lockouts for the daily mail and the console', () => {
 		enrolAdmin(db);
-		enrolAdmin(db, 'admin1');
+		enrolAdmin(db, 900);
 		lockOut(T0);
 		lockOut(T0 + HOUR);
 		lockOut(T0 + 2 * HOUR);
@@ -326,9 +331,7 @@ describe('step-up verification', () => {
 		expect(summary).toEqual({
 			since: T0 - 1,
 			total: 3,
-			accounts: [
-				{ lichessId: 'boss', lockouts: 3, lastAt: T0 + 2 * HOUR + 4, permanent: true }
-			]
+			accounts: [{ userId: 1, lockouts: 3, lastAt: T0 + 2 * HOUR + 4, permanent: true }]
 		});
 		expect(lockoutSummary(db, T0 + 3 * HOUR)).toEqual({
 			since: T0 + 3 * HOUR,
@@ -354,13 +357,13 @@ describe('step-up verification', () => {
 	});
 
 	it('refuses an account that is not enrolled, and a session that is gone, with an audit row each', () => {
-		seedUser(db, 'boss');
+		seedUser(db, 1);
 		const { id } = adminSession(db);
 		expect(verify(id, '123456', T0)).toEqual({ ok: false, reason: 'not_enrolled' });
-		enrolAdmin(db, 'other');
+		enrolAdmin(db, 2);
 		expect(
 			verifyStepUp(db, {
-				lichessId: 'other',
+				userId: 2,
 				sessionId: id,
 				code: codeAt(T0),
 				accessEmail: null,
@@ -442,12 +445,11 @@ describe('rotateSession', () => {
 
 describe('enrolment codes', () => {
 	beforeEach(() => {
-		seedUser(db, 'boss');
-		seedUser(db, 'admin1');
+		seedUser(db, 1);
+		seedUser(db, 900);
 	});
 
-	const issue = (id = 'boss', now = T0) =>
-		issueEnrolCode(db, { lichessId: id, actor: 'cli:ops', now });
+	const issue = (id = 1, now = T0) => issueEnrolCode(db, { userId: id, actor: 'cli:ops', now });
 
 	it('issues a 160-bit code and stores only its hash', () => {
 		const { code, expiresAt } = issue();
@@ -455,13 +457,13 @@ describe('enrolment codes', () => {
 		expect(expiresAt).toBe(T0 + 15 * MINUTE);
 		const rows = db.select().from(adminEnrolCode).all();
 		expect(rows).toHaveLength(1);
-		expect(rows[0]).toMatchObject({ userId: 'boss', codeHash: sha256Hex(code), usedAt: null });
+		expect(rows[0]).toMatchObject({ userId: 1, codeHash: sha256Hex(code), usedAt: null });
 		expect(JSON.stringify(rows)).not.toContain(code);
 		expect(JSON.stringify(auditRows(db))).not.toContain(code);
 		expect(auditRows(db)[0]).toMatchObject({
 			actor: 'cli:ops',
 			action: 'admin.enrol.code_issued',
-			target: 'boss'
+			target: 'user:1'
 		});
 		expect(issue().code).not.toBe(code);
 	});
@@ -478,10 +480,10 @@ describe('enrolment codes', () => {
 
 	it('spends a code once: the second use fails, even at the same instant', () => {
 		const { code } = issue();
-		expect(consumeEnrolCode(db, { lichessId: 'boss', code, now: T0 + 1 })).toMatchObject({
+		expect(consumeEnrolCode(db, { userId: 1, code, now: T0 + 1 })).toMatchObject({
 			ok: true
 		});
-		expect(consumeEnrolCode(db, { lichessId: 'boss', code, now: T0 + 1 })).toEqual({
+		expect(consumeEnrolCode(db, { userId: 1, code, now: T0 + 1 })).toEqual({
 			ok: false,
 			reason: 'used'
 		});
@@ -490,55 +492,53 @@ describe('enrolment codes', () => {
 
 	it('expires after 15 minutes, to the millisecond', () => {
 		const { code } = issue();
-		expect(consumeEnrolCode(db, { lichessId: 'boss', code, now: T0 + 15 * MINUTE })).toEqual({
+		expect(consumeEnrolCode(db, { userId: 1, code, now: T0 + 15 * MINUTE })).toEqual({
 			ok: false,
 			reason: 'expired'
 		});
-		expect(
-			consumeEnrolCode(db, { lichessId: 'boss', code, now: T0 + 15 * MINUTE - 1 })
-		).toMatchObject({ ok: true });
+		expect(consumeEnrolCode(db, { userId: 1, code, now: T0 + 15 * MINUTE - 1 })).toMatchObject({
+			ok: true
+		});
 	});
 
 	it('is bound to the account it was issued for and is not spent by someone else', () => {
-		const { code } = issue('boss');
-		expect(consumeEnrolCode(db, { lichessId: 'admin1', code, now: T0 })).toEqual({
+		const { code } = issue(1);
+		expect(consumeEnrolCode(db, { userId: 900, code, now: T0 })).toEqual({
 			ok: false,
 			reason: 'wrong_user'
 		});
 		expect(db.select().from(adminEnrolCode).get()?.usedAt).toBeNull();
-		expect(consumeEnrolCode(db, { lichessId: 'boss', code, now: T0 })).toMatchObject({
+		expect(consumeEnrolCode(db, { userId: 1, code, now: T0 })).toMatchObject({
 			ok: true
 		});
 	});
 
 	it('rejects unknown and malformed codes', () => {
 		issue();
-		expect(consumeEnrolCode(db, { lichessId: 'boss', code: 'A'.repeat(32), now: T0 })).toEqual({
+		expect(consumeEnrolCode(db, { userId: 1, code: 'A'.repeat(32), now: T0 })).toEqual({
 			ok: false,
 			reason: 'unknown'
 		});
-		expect(consumeEnrolCode(db, { lichessId: 'boss', code: 'nope', now: T0 })).toEqual({
+		expect(consumeEnrolCode(db, { userId: 1, code: 'nope', now: T0 })).toEqual({
 			ok: false,
 			reason: 'malformed'
 		});
 	});
 
 	it('invalidates the earlier unused code of the same account when a new one is issued', () => {
-		const first = issue('boss');
-		const other = issue('admin1');
-		const second = issue('boss', T0 + 1000);
-		expect(
-			consumeEnrolCode(db, { lichessId: 'boss', code: first.code, now: T0 + 2000 })
-		).toEqual({
+		const first = issue(1);
+		const other = issue(900);
+		const second = issue(1, T0 + 1000);
+		expect(consumeEnrolCode(db, { userId: 1, code: first.code, now: T0 + 2000 })).toEqual({
 			ok: false,
 			reason: 'unknown'
 		});
-		expect(
-			consumeEnrolCode(db, { lichessId: 'boss', code: second.code, now: T0 + 2000 }).ok
-		).toBe(true);
-		expect(
-			consumeEnrolCode(db, { lichessId: 'admin1', code: other.code, now: T0 + 2000 }).ok
-		).toBe(true);
+		expect(consumeEnrolCode(db, { userId: 1, code: second.code, now: T0 + 2000 }).ok).toBe(
+			true
+		);
+		expect(consumeEnrolCode(db, { userId: 900, code: other.code, now: T0 + 2000 }).ok).toBe(
+			true
+		);
 	});
 });
 
@@ -546,13 +546,13 @@ describe('enrolment', () => {
 	const ISSUER = 'Chess Arena';
 	let code: string;
 	beforeEach(() => {
-		seedUser(db, 'boss');
-		code = issueEnrolCode(db, { lichessId: 'boss', actor: 'cli:ops', now: T0 }).code;
+		seedUser(db, 1);
+		code = issueEnrolCode(db, { userId: 1, actor: 'cli:ops', now: T0 }).code;
 	});
 
-	const begin = (now = T0 + MINUTE, who = 'boss', given = code) =>
+	const begin = (now = T0 + MINUTE, who = 1, given = code) =>
 		beginEnrol(db, {
-			lichessId: who,
+			userId: who,
 			code: given,
 			accessEmail: EMAIL,
 			now,
@@ -564,10 +564,10 @@ describe('enrolment', () => {
 		sessionId: string,
 		submitted: string,
 		now: number,
-		who = 'boss'
+		who = 1
 	) =>
 		completeEnrol(db, {
-			lichessId: who,
+			userId: who,
 			pending,
 			code: submitted,
 			accessEmail: EMAIL,
@@ -582,7 +582,7 @@ describe('enrolment', () => {
 		if (!started.ok) throw new Error(started.reason);
 		expect(started.secretBase32).toMatch(/^[A-Z2-7]{32}$/);
 		expect(started.otpauthUri).toContain(`secret=${started.secretBase32}`);
-		expect(started.otpauthUri.startsWith('otpauth://totp/Chess%20Arena:boss?')).toBe(true);
+		expect(started.otpauthUri.startsWith('otpauth://totp/Chess%20Arena:user-1?')).toBe(true);
 		expect(db.select().from(adminTotp).all()).toEqual([]);
 		// the pending blob does not contain the secret in the clear
 		expect(started.pending).not.toContain(started.secretBase32);
@@ -600,12 +600,12 @@ describe('enrolment', () => {
 
 		const row = db.select().from(adminTotp).get();
 		expect(row).toMatchObject({
-			userId: 'boss',
+			userId: 1,
 			lastStep: stepAt(now),
 			failedCount: 0,
 			enrolledAt: now
 		});
-		expect(openTotpSecret(row!.secretEnc, KEY, 'boss')?.equals(secret)).toBe(true);
+		expect(openTotpSecret(row!.secretEnc, KEY, 1)?.equals(secret)).toBe(true);
 		expect(row!.secretEnc).not.toContain(started.secretBase32);
 		expect(sessionRow(db, id)).toBeUndefined();
 		expect(done.session.adminVerifiedUntil).toBe(now + STEP_UP_MS);
@@ -629,7 +629,7 @@ describe('enrolment', () => {
 		expect(db.select().from(adminTotp).all()).toEqual([]);
 		expect(auditActions(db).at(-1)).toBe('admin.enrol.failure');
 		const again = peekEnrol({
-			lichessId: 'boss',
+			userId: 1,
 			accessEmail: null,
 			now: T0 + MINUTE,
 			key: KEY,
@@ -646,10 +646,10 @@ describe('enrolment', () => {
 	it('refuses the CLI code a second time, for another account, and after it expired', () => {
 		expect(begin().ok).toBe(true);
 		expect(begin()).toEqual({ ok: false, reason: 'invalid_code' });
-		const fresh = issueEnrolCode(db, { lichessId: 'boss', actor: 'cli:ops', now: T0 }).code;
-		seedUser(db, 'admin1');
-		expect(begin(T0 + MINUTE, 'admin1', fresh)).toEqual({ ok: false, reason: 'invalid_code' });
-		expect(begin(T0 + 15 * MINUTE, 'boss', fresh)).toEqual({
+		const fresh = issueEnrolCode(db, { userId: 1, actor: 'cli:ops', now: T0 }).code;
+		seedUser(db, 900);
+		expect(begin(T0 + MINUTE, 900, fresh)).toEqual({ ok: false, reason: 'invalid_code' });
+		expect(begin(T0 + 15 * MINUTE, 1, fresh)).toEqual({
 			ok: false,
 			reason: 'invalid_code'
 		});
@@ -660,7 +660,7 @@ describe('enrolment', () => {
 	});
 
 	it('cannot be started or finished for an account that already has a TOTP', () => {
-		enrolAdmin(db, 'boss');
+		enrolAdmin(db, 1);
 		expect(begin()).toEqual({ ok: false, reason: 'already_enrolled' });
 		// the unused code was not burnt by the refusal
 		expect(db.select().from(adminEnrolCode).get()?.usedAt).toBeNull();
@@ -682,14 +682,15 @@ describe('enrolment', () => {
 		expect(
 			complete(damaged.toString('base64url'), id, right(T0 + MINUTE), T0 + MINUTE).ok
 		).toBe(false);
-		seedUser(db, 'admin1');
-		const other = adminSession(db, 'admin1');
-		expect(
-			complete(started.pending, other.id, right(T0 + MINUTE), T0 + MINUTE, 'admin1')
-		).toEqual({ ok: false, reason: 'expired' });
+		seedUser(db, 900);
+		const other = adminSession(db, 900);
+		expect(complete(started.pending, other.id, right(T0 + MINUTE), T0 + MINUTE, 900)).toEqual({
+			ok: false,
+			reason: 'expired'
+		});
 
 		// a reset removes every enrolment code of the account: the pending enrolment dies with them
-		db.delete(adminEnrolCode).where(eq(adminEnrolCode.userId, 'boss')).run();
+		db.delete(adminEnrolCode).where(eq(adminEnrolCode.userId, 1)).run();
 		expect(complete(started.pending, id, right(T0 + MINUTE), T0 + MINUTE)).toEqual({
 			ok: false,
 			reason: 'expired'
@@ -701,11 +702,11 @@ describe('enrolment', () => {
 		const first = begin();
 		if (!first.ok) throw new Error(first.reason);
 		const second = issueEnrolCode(db, {
-			lichessId: 'boss',
+			userId: 1,
 			actor: 'cli:ops',
 			now: T0 + 1000
 		}).code;
-		const newer = begin(T0 + 2000, 'boss', second);
+		const newer = begin(T0 + 2000, 1, second);
 		if (!newer.ok) throw new Error(newer.reason);
 		// begin(B) removed every other code row of the account, the spent one of A included
 		expect(db.select().from(adminEnrolCode).all()).toHaveLength(1);
@@ -746,7 +747,7 @@ describe('enrolment', () => {
 
 	const verify = (sessionId: string, submitted: string, now: number) =>
 		verifyStepUp(db, {
-			lichessId: 'boss',
+			userId: 1,
 			sessionId,
 			code: submitted,
 			accessEmail: null,
@@ -762,7 +763,7 @@ describe('ADMIN_SECRET_KEY rotation', () => {
 	it('opens a secret sealed with the previous key and re-seals it with the current one', () => {
 		enrolAdmin(db);
 		db.update(adminTotp)
-			.set({ secretEnc: sealTotpSecret(SECRET, OLD, 'boss') })
+			.set({ secretEnc: sealTotpSecret(SECRET, OLD, 1) })
 			.run();
 		const { id } = adminSession(db);
 		const now = T0 + MINUTE;
@@ -771,8 +772,8 @@ describe('ADMIN_SECRET_KEY rotation', () => {
 		const result = verify(id, codeAt(now), now, { previousKey: OLD });
 		expect(result.ok).toBe(true);
 		const stored = totp()!.secretEnc;
-		expect(openTotpSecret(stored, KEY, 'boss')?.equals(SECRET)).toBe(true);
-		expect(openTotpSecret(stored, OLD, 'boss')).toBeNull();
+		expect(openTotpSecret(stored, KEY, 1)?.equals(SECRET)).toBe(true);
+		expect(openTotpSecret(stored, OLD, 1)).toBeNull();
 		expect(auditRows(db).at(-1)).toMatchObject({
 			action: 'admin.stepup.success',
 			payload: { resealed: true }
@@ -791,7 +792,7 @@ describe('ADMIN_SECRET_KEY rotation', () => {
 describe('a fresh code for an irreversible action', () => {
 	const fresh = (sessionId: string, code: string, now: number, purpose = 'season.finalise') =>
 		verifyFreshCode(db, {
-			lichessId: 'boss',
+			userId: 1,
 			sessionId,
 			code,
 			accessEmail: EMAIL,

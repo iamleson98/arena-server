@@ -13,9 +13,8 @@
 	import Pager from './Pager.svelte';
 	import StateChip from './StateChip.svelte';
 
-	// Flag reports: what the sync opened when Lichess marked an account. The reports are OURS to
-	// close (confirm keeps the exclusion, dismiss calls it a false positive); Lichess's own marks on
-	// the account are shown beside them and stay binding whatever is decided here.
+	// Flag reports on players. Confirm keeps the exclusion, dismiss calls it a false positive; whether
+	// the account is disabled is shown beside each and stays as it is whatever is decided here.
 	let {
 		model,
 		status,
@@ -34,13 +33,6 @@
 			{ status, season: seasonId, page: page === 1 ? '' : page },
 			locale
 		);
-	const marks = (row: FlagReportRow) =>
-		[
-			row.disabled ? t('adminseason.flag.disabled') : '',
-			row.tosViolation ? t('adminseason.flag.tosViolation') : ''
-		]
-			.filter(Boolean)
-			.join(', ');
 </script>
 
 <p
@@ -65,7 +57,7 @@
 			>
 				<div class="flex flex-wrap items-start justify-between gap-2">
 					<div>
-						<h2 class="text-text text-base">{row.username}</h2>
+						<h2 class="text-text text-base">{row.name}</h2>
 						<p class="text-text-muted text-sm">
 							{t('adminseason.flags.opened')}: <AdminTime at={row.createdAt} /> · {row.createdBy}
 						</p>
@@ -78,9 +70,9 @@
 				</div>
 				<p class="text-text mt-2 text-sm break-words">{row.note}</p>
 				<p class="mt-2 text-sm">
-					<span class="text-text-muted">{t('adminseason.flags.lichessMarks')}:</span>
-					<span class={marks(row) ? 'text-danger font-medium' : 'text-text-muted'}>
-						{marks(row) || t('adminseason.none')}
+					<span class="text-text-muted">{t('adminseason.flags.account')}:</span>
+					<span class={row.disabled ? 'text-danger font-medium' : 'text-text-muted'}>
+						{row.disabled ? t('adminseason.flag.disabled') : t('adminseason.none')}
 					</span>
 				</p>
 				{#if row.status === 'open'}
@@ -122,7 +114,7 @@
 	action="confirm"
 	bind:open={confirmOpen}
 	destructive={false}
-	title={t('adminseason.flags.confirm.title', { name: target?.username ?? '' })}
+	title={t('adminseason.flags.confirm.title', { name: target?.name ?? '' })}
 	description={t('adminseason.flags.confirm.body')}
 	confirmLabel={t('adminseason.flags.confirm')}
 	hidden={{ reportId: target?.id ?? '' }}
@@ -135,7 +127,7 @@
 	action="dismiss"
 	bind:open={dismissOpen}
 	destructive={false}
-	title={t('adminseason.flags.dismiss.title', { name: target?.username ?? '' })}
+	title={t('adminseason.flags.dismiss.title', { name: target?.name ?? '' })}
 	description={t('adminseason.flags.dismiss.body')}
 	confirmLabel={t('adminseason.flags.dismiss')}
 	hidden={{ reportId: target?.id ?? '' }}

@@ -66,6 +66,8 @@ test('unknown players and tournaments are plain 404 pages', async ({ page }) => 
 	expect(response?.status()).toBe(404);
 	await expect(page.getByTestId('error-page')).toBeVisible();
 	expect((await page.goto('/tournaments/zzzzzzzz'))?.status()).toBe(404);
+	// a profile is found by its display name whatever the case
+	expect((await page.goto('/players/DEMO_Player'))?.status()).toBe(200);
 });
 
 test('pages carry unique SEO metadata, JSON-LD and hreflang', async ({ page, request }) => {

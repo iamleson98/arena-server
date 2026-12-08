@@ -1,18 +1,21 @@
-import { describe, expect, it } from 'vitest';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { afterAll, describe, expect, it } from 'vitest';
 import {
 	AuthConfigError,
+	GOOGLE_PROVIDER,
 	adminIds,
-	deployment,
 	allowedOrigin,
-	oauthSettings
+	deployment,
+	googleClient,
+	googleEnabled,
+	maxPendingStates,
+	parseUserId
 } from '../../src/lib/server/auth/config.ts';
 import { cookieOptions, readCookie } from '../../src/lib/server/auth/cookies.ts';
 
-const PROD = {
-	ORIGIN: 'https://chess.example.org',
-	LICHESS_CLIENT_ID: 'chess-arena',
-	NODE_ENV: 'production'
-};
+const PROD = { ORIGIN: 'https://chess.example.org', NODE_ENV: 'production' };
 const DEV = {
 	ORIGIN: 'http://localhost:3003',
 	AUTH_INSECURE_DEV_COOKIES: 'true',
@@ -25,7 +28,11 @@ describe('deployment', () => {
 		expect(config).toEqual({
 			origin: 'https://chess.example.org',
 			secureCookies: true,
-			cookieNames: { session: '__Host-session', oauth: '__Host-oauth' }
+			cookieNames: {
+				session: '__Host-session',
+				oauth: '__Host-oauth',
+				signup: '__Host-signup'
+			}
 		});
 		expect(cookieOptions(config, 600)).toEqual({
 			path: '/',
@@ -54,7 +61,11 @@ describe('deployment', () => {
 	it('offers separate non-Secure dev cookies only on http loopback outside production', () => {
 		const config = deployment(DEV);
 		expect(config.secureCookies).toBe(false);
-		expect(config.cookieNames).toEqual({ session: 'dev-session', oauth: 'dev-oauth' });
+		expect(config.cookieNames).toEqual({
+			session: 'dev-session',
+			oauth: 'dev-oauth',
+			signup: 'dev-signup'
+		});
 		expect(cookieOptions(config)).toMatchObject({
 			secure: false,
 			httpOnly: true,
@@ -75,54 +86,86 @@ describe('deployment', () => {
 	});
 });
 
-describe('oauthSettings', () => {
-	it('derives the exact redirect_uri and defaults to lichess.org', () => {
-		expect(oauthSettings(PROD)).toMatchObject({
-			clientId: 'chess-arena',
-			lichessBase: 'https://lichess.org',
-			redirectUri: 'https://chess.example.org/auth/callback'
-		});
-		expect(
-			oauthSettings({
-				...PROD,
-				LICHESS_BASE_URL: 'https://lichess.org//',
-				LICHESS_USER_AGENT: ' app (a@b.c) '
-			})
-		).toMatchObject({ lichessBase: 'https://lichess.org', userAgent: 'app (a@b.c)' });
+const secrets = mkdtempSync(path.join(tmpdir(), 'arena-google-'));
+const SECRET_FILE = path.join(secrets, 'client-secret');
+writeFileSync(SECRET_FILE, 'google-client-secret\n');
+afterAll(() => rmSync(secrets, { recursive: true, force: true }));
+
+const GOOGLE = {
+	...PROD,
+	GOOGLE_CLIENT_ID: '1234-abc.apps.googleusercontent.com',
+	GOOGLE_CLIENT_SECRET_FILE: SECRET_FILE,
+	GOOGLE_REDIRECT_URL: 'https://chess.example.org/auth/google/callback'
+};
+
+describe('googleClient', () => {
+	it('is off without a client id, and the button is hidden', () => {
+		expect(googleClient(PROD)).toBeNull();
+		expect(googleEnabled(PROD)).toBe(false);
+		expect(googleEnabled({ ...PROD, GOOGLE_CLIENT_ID: '  ' })).toBe(false);
 	});
 
-	it('needs a client id and an https Lichess outside the dev mode', () => {
-		expect(() => oauthSettings({ ...PROD, LICHESS_CLIENT_ID: '  ' })).toThrow(AuthConfigError);
-		expect(() => oauthSettings({ ...PROD, LICHESS_CLIENT_ID: undefined })).toThrow(
-			AuthConfigError
-		);
-		expect(() => oauthSettings({ ...PROD, LICHESS_BASE_URL: 'http://lichess.org' })).toThrow(
-			AuthConfigError
-		);
-		expect(
-			oauthSettings({
-				...DEV,
-				LICHESS_CLIENT_ID: 'x',
-				LICHESS_BASE_URL: 'http://127.0.0.1:9999'
-			}).lichessBase
-		).toBe('http://127.0.0.1:9999');
+	it("reads the secret from its file and pins Google's endpoints", () => {
+		expect(googleEnabled(GOOGLE)).toBe(true);
+		expect(googleClient(GOOGLE)).toEqual({
+			...GOOGLE_PROVIDER,
+			clientId: '1234-abc.apps.googleusercontent.com',
+			clientSecret: 'google-client-secret',
+			redirectUri: 'https://chess.example.org/auth/google/callback'
+		});
+	});
+
+	it.each([
+		['a malformed client id', { GOOGLE_CLIENT_ID: 'id with spaces' }],
+		[
+			'a redirect on another origin',
+			{ GOOGLE_REDIRECT_URL: 'https://evil.example/auth/google/callback' }
+		],
+		[
+			'a redirect to another path',
+			{ GOOGLE_REDIRECT_URL: 'https://chess.example.org/auth/callback' }
+		],
+		[
+			'a redirect with a query',
+			{ GOOGLE_REDIRECT_URL: 'https://chess.example.org/auth/google/callback?x=1' }
+		],
+		['a relative redirect', { GOOGLE_REDIRECT_URL: '/auth/google/callback' }],
+		['no secret file', { GOOGLE_CLIENT_SECRET_FILE: '' }],
+		['a missing secret file', { GOOGLE_CLIENT_SECRET_FILE: path.join(secrets, 'nope') }]
+	])('refuses %s without echoing a value', (_name, override) => {
+		let message = '';
+		try {
+			googleClient({ ...GOOGLE, ...override });
+		} catch (error) {
+			expect(error).toBeInstanceOf(AuthConfigError);
+			message = (error as Error).message;
+		}
+		expect(message).toMatch(/GOOGLE_/);
+		expect(message).not.toContain('google-client-secret');
+		expect(message).not.toContain('evil.example');
 	});
 });
 
 describe('adminIds', () => {
-	it('parses a comma list into lowercase ids', () => {
-		expect(adminIds({ ADMIN_LICHESS_IDS: 'Boss, Admin1 ,,' })).toEqual(
-			new Set(['boss', 'admin1'])
-		);
+	it('parses a comma list of user ids', () => {
+		expect(adminIds({ ADMIN_USER_IDS: '1, 900 ,,' })).toEqual(new Set([1, 900]));
 		expect(adminIds({})).toEqual(new Set());
 	});
 
-	it.each(['x', 'bo ss', 'boss;drop', '-boss', 'a'.repeat(31), 'adm.in', 'a@b'])(
+	it.each(['x', '0', '-1', '1.5', '01', '9007199254740992', '1 2', 'boss'])(
 		'fails on the invalid entry %j instead of skipping it',
 		(entry) => {
-			expect(() => adminIds({ ADMIN_LICHESS_IDS: `boss,${entry}` })).toThrow(AuthConfigError);
+			expect(() => adminIds({ ADMIN_USER_IDS: `1,${entry}` })).toThrow(AuthConfigError);
 		}
 	);
+
+	it('parses user ids in the arena range only', () => {
+		expect(parseUserId('1')).toBe(1);
+		expect(parseUserId('9007199254740991')).toBe(9_007_199_254_740_991);
+		for (const bad of ['', '0', '-3', '+3', '3e2', ' 3', '9007199254740992']) {
+			expect(parseUserId(bad), bad).toBeNull();
+		}
+	});
 });
 
 describe('allowedOrigin', () => {
@@ -148,12 +191,10 @@ describe('allowedOrigin', () => {
 
 describe('pending sign-in limit', () => {
 	it('defaults to 20000 and takes AUTH_MAX_PENDING_STATES', () => {
-		expect(oauthSettings(PROD).maxPendingStates).toBe(20_000);
-		expect(oauthSettings({ ...PROD, AUTH_MAX_PENDING_STATES: '500' }).maxPendingStates).toBe(
-			500
-		);
+		expect(maxPendingStates(PROD)).toBe(20_000);
+		expect(maxPendingStates({ ...PROD, AUTH_MAX_PENDING_STATES: '500' })).toBe(500);
 		for (const bad of ['0', '-1', 'many', '1.5']) {
-			expect(() => oauthSettings({ ...PROD, AUTH_MAX_PENDING_STATES: bad })).toThrow(
+			expect(() => maxPendingStates({ ...PROD, AUTH_MAX_PENDING_STATES: bad })).toThrow(
 				AuthConfigError
 			);
 		}

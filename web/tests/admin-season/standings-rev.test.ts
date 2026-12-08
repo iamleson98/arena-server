@@ -4,8 +4,7 @@ import {
 	auditLog,
 	season,
 	seasonParticipant,
-	seasonStanding,
-	user
+	seasonStanding
 } from '../../src/lib/server/db/schema.ts';
 import { approveParticipant, removeParticipant } from '../../src/lib/server/participation/index.ts';
 import { resetDirty, officialDirty } from '../../src/lib/server/standings/dirty.ts';
@@ -21,8 +20,6 @@ import {
 	finaliseSeason,
 	reinstateParticipant
 } from '../../src/lib/server/standings/service.ts';
-import { recomputeKey } from '../../src/lib/server/sync/jobs/tournamentFinalize.ts';
-import { setJson } from '../../src/lib/server/sync/state.ts';
 import type { JobContext } from '../../src/lib/server/sync/types.ts';
 import {
 	DAY,
@@ -54,7 +51,7 @@ vi.mock('../../src/lib/server/sync/mirror.ts', async (original) => {
 });
 
 let t: TestDb;
-let users: string[];
+let users: number[];
 beforeEach(() => {
 	t = tempDb();
 	users = seedSeason(t.db);
@@ -64,10 +61,6 @@ beforeEach(() => {
 		.set({ status: 'review', frozenAt: ENDS_AT, reviewEndsAt: ENDS_AT + 7 * DAY })
 		.run();
 	for (const id of ['t1', 't2', 't3', 't4', 't5']) addFinalSnapshot(t.db, id, NOW - 600_000);
-	t.db
-		.update(user)
-		.set({ lastProfileSyncAt: NOW - 300_000 })
-		.run();
 	recomputeSeason(t.db, SEASON_ID, NOW - 10_000);
 	gap.run = null;
 	gap.calls = 0;
@@ -98,25 +91,20 @@ describe('season.standings_rev', () => {
 		};
 		recomputeSeason(t.db, SEASON_ID, NOW);
 		expect(moved()).toBe(true);
-		disqualify(t.db, SEASON_ID, 'u05', 'engine', 'owner', NOW);
+		disqualify(t.db, SEASON_ID, 5, 'engine', 'owner', NOW);
 		expect(moved()).toBe(true);
-		reinstateParticipant(t.db, SEASON_ID, 'u05', 'appeal', 'owner', NOW + 1);
+		reinstateParticipant(t.db, SEASON_ID, 5, 'appeal', 'owner', NOW + 1);
 		expect(moved()).toBe(true);
 		t.db.update(season).set({ frozenAt: null }).run(); // an exit while the season is not frozen
-		removeParticipant(
-			t.db,
-			{ seasonId: SEASON_ID, userId: 'u06', reason: 'asked' },
-			'owner',
-			NOW
-		);
+		removeParticipant(t.db, { seasonId: SEASON_ID, userId: 6, reason: 'asked' }, 'owner', NOW);
 		expect(moved()).toBe(true);
 		t.db
 			.update(seasonParticipant)
 			.set({ status: 'pending' })
-			.where(eq(seasonParticipant.userId, 'u07'))
+			.where(eq(seasonParticipant.userId, 7))
 			.run();
 		expect(
-			approveParticipant(t.db, { seasonId: SEASON_ID, userId: 'u07' }, 'owner', NOW)
+			approveParticipant(t.db, { seasonId: SEASON_ID, userId: 7 }, 'owner', NOW)
 		).toMatchObject({
 			ok: true,
 			changed: true
@@ -131,14 +119,14 @@ describe('season.standings_rev', () => {
 		const loaded = loadSeason(t.db, SEASON_ID)!;
 		const scored = scoreLoaded(loaded);
 		if (!scored.ok) throw new Error('score');
-		disqualify(t.db, SEASON_ID, 'u03', 'engine', 'owner', NOW);
+		disqualify(t.db, SEASON_ID, 3, 'engine', 'owner', NOW);
 		const rows = standingIds();
 		const audits = auditCount();
 		expect(t.db.transaction((tx) => persistIfCurrent(tx, loaded, scored.value, NOW + 1))).toBe(
 			'stale'
 		);
 		expect(standingIds()).toEqual(rows);
-		expect(rows).not.toContain('u03');
+		expect(rows).not.toContain(3);
 		expect(auditCount()).toBe(audits);
 	});
 
@@ -158,13 +146,7 @@ describe('season.standings_rev', () => {
 
 	it('writes when nothing moved, and the job notices a stale write and goes again', async () => {
 		const ctx = { db: t.db, now: () => NOW } as unknown as JobContext;
-		const flag = () =>
-			setJson(
-				t.db,
-				recomputeKey('t1'),
-				{ at: NOW - 60_000, seasonId: SEASON_ID, step: 0 },
-				NOW - 60_000
-			);
+		const flag = () => officialDirty.mark(SEASON_ID, NOW - 60_000);
 		flag();
 		await expect(standingsRecomputeJob.run(ctx)).resolves.toEqual({ items: 1 });
 
@@ -172,11 +154,11 @@ describe('season.standings_rev', () => {
 		flag();
 		gap.calls = 0;
 		gap.at = 3; // yields: before the load, after the load, after the score
-		gap.run = () => void disqualify(t.db, SEASON_ID, 'u04', 'engine', 'owner', NOW);
+		gap.run = () => void disqualify(t.db, SEASON_ID, 4, 'engine', 'owner', NOW);
 		const dqRev = rev();
 		await expect(standingsRecomputeJob.run(ctx)).resolves.toEqual({ items: 0 });
 		expect(rev()).toBe(dqRev + 1); // only the disqualification wrote
-		expect(standingIds()).not.toContain('u04'); // the disqualification's own recompute stands
+		expect(standingIds()).not.toContain(4); // the disqualification's own recompute stands
 		expect(officialDirty.has(SEASON_ID)).toBe(true); // and the season is marked to compute again
 		gap.run = null;
 		flag();
@@ -185,12 +167,7 @@ describe('season.standings_rev', () => {
 
 	it('the job writes nothing when the final came between load and write', async () => {
 		const ctx = { db: t.db, now: () => NOW } as unknown as JobContext;
-		setJson(
-			t.db,
-			recomputeKey('t1'),
-			{ at: NOW - 60_000, seasonId: SEASON_ID, step: 0 },
-			NOW - 60_000
-		);
+		officialDirty.mark(SEASON_ID, NOW - 60_000);
 		gap.calls = 0;
 		gap.at = 3;
 		gap.run = () => void finaliseSeason(t.db, SEASON_ID, 'owner', undefined, NOW);

@@ -4,7 +4,7 @@ import type { PlayerModel } from '#lib/server/portal/types.js';
 
 export type CheckStatus = 'pass' | 'fail' | 'unknown';
 
-export type EligibilityKey = 'accountAge' | 'ratedGames' | 'goodStanding' | 'rulesAccepted';
+export type EligibilityKey = 'goodStanding' | 'rulesAccepted';
 
 export interface EligibilityItem {
 	key: EligibilityKey;
@@ -21,17 +21,12 @@ export type NextStepKey =
 	| 'participation.next.disqualified'
 	| 'participation.next.accept_rules'
 	| 'participation.next.await_approval'
-	| 'participation.next.join_team'
 	| 'participation.next.play';
 
 export interface ParticipationSummary {
 	status: ParticipationStatus;
-	band: string | null;
-	bandProvisional: boolean;
-	ratingAtJoin: number | null;
 	rulesVersionAccepted: string | null;
 	needsReacceptance: boolean;
-	inTeam: boolean;
 	nextStep: NextStepKey;
 }
 
@@ -45,7 +40,6 @@ export interface SeasonBasics {
 	reviewEndsAt: number | null;
 	/** Players can still join (the season is scheduled or live). */
 	joinable: boolean;
-	teamUrl: string | null;
 }
 
 export interface AppealState {
@@ -61,11 +55,10 @@ export interface AppealState {
 export interface ParticipationView {
 	serverNow: number;
 	authenticated: true;
-	user: { lichessId: string; username: string; title: string | null };
+	/** The signed-in player's public display name. */
+	user: { name: string };
 	season: SeasonBasics | null;
 	participation: ParticipationSummary | null;
-	/** The mirrored profile is recent enough for an eligibility decision. */
-	profileFresh: boolean;
 	eligibility: EligibilityItem[];
 	/** The current Official Rules version (null before the first is published). */
 	rulesVersion: string | null;
@@ -91,7 +84,6 @@ export type JoinErrorCode =
 	| 'invalid_input'
 	| 'unknown_season'
 	| 'not_allowed'
-	| 'profile_refresh_needed'
 	| 'no_rules_published'
 	| 'not_eligible'
 	| 'rate_limited'

@@ -22,22 +22,18 @@
 			{#if who}
 				<TrophyIcon class="mb-1 h-6 w-6" style="color: var(--mc)" aria-hidden="true" />
 				<a
-					href={localized(`/players/${who.userId}`)}
+					href={localized(`/players/${encodeURIComponent(who.name)}`)}
 					class="flex max-w-full flex-col items-center rounded-lg"
 				>
 					<span
 						class="rounded-full"
 						style="box-shadow: 0 0 0 3px var(--surface), 0 0 0 5px var(--mc)"
 					>
-						<PlayerAvatar
-							userId={who.userId}
-							username={who.username}
-							size={place === 1 ? 56 : 48}
-						/>
+						<PlayerAvatar name={who.name} size={place === 1 ? 56 : 48} />
 					</span>
 					<b
 						class="mt-2.5 block max-w-full truncate text-[13px] leading-[18px] font-semibold"
-						>{who.username}</b
+						>{who.name}</b
 					>
 				</a>
 				<span class="text-lg leading-6 font-bold tabular-nums"

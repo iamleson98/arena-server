@@ -64,7 +64,7 @@ const failure = (
 });
 
 type Context = {
-	lichessId: string;
+	userId: number;
 	sessionId: string;
 	accessEmail: string | null;
 	now: number;
@@ -106,14 +106,14 @@ function prepare(
 	const limit = takeAll(
 		[
 			[limiters.ip, caller],
-			[limiters.user, user.lichessId],
+			[limiters.user, String(user.id)],
 			[limiters.global, GLOBAL]
 		],
 		now
 	);
 	if (!limit.ok) return failure('rate_limited', { retryAfterSeconds: limit.retryAfterSeconds });
 	return {
-		lichessId: user.lichessId,
+		userId: user.id,
 		sessionId: session.id,
 		accessEmail: event.locals.accessEmail,
 		now,

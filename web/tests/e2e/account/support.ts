@@ -22,56 +22,34 @@ function withDb<T>(run: (db: Database.Database) => T): T {
 }
 
 export interface TestPlayer {
-	id: string;
+	id: number;
+	name: string;
 	token: string;
 }
 
-/** A healthy account (100 days old, 120 rated games, profile read a minute ago) with a session. */
-export function createPlayer(
-	id: string,
-	over: { ratedGames?: number; ageDays?: number } = {}
-): TestPlayer {
+/** A signed-up account with a session; `disabled` closes it. Re-running with a name reuses it. */
+export function createPlayer(name: string, over: { disabled?: boolean } = {}): TestPlayer {
 	const now = Date.now();
 	const token = randomBytes(32).toString('base64url');
-	withDb((db) => {
+	const id = withDb((db) => {
 		db.prepare(
-			`INSERT OR REPLACE INTO user
-			 (lichess_id, username, created_at_lichess, last_profile_sync_at, ratings, ratings_synced_at, created_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?)`
-		).run(
-			id,
-			id,
-			now - (over.ageDays ?? 100) * DAY,
-			now - 60_000,
-			JSON.stringify({
-				blitz: 1500,
-				'peak90.blitz': 1550,
-				ratedGames: over.ratedGames ?? 120
-			}),
-			now - 60_000,
-			now - DAY
-		);
+			`INSERT OR IGNORE INTO user
+			 (display_name, name_key, birth_date, rules_accepted_at, disabled, created_at)
+			 VALUES (?, ?, ?, ?, 0, ?)`
+		).run(name, name.toLowerCase(), '2000-01-01', now - DAY, now - DAY);
+		const row = db
+			.prepare('SELECT id FROM user WHERE name_key = ?')
+			.get(name.toLowerCase()) as {
+			id: number;
+		};
+		db.prepare('UPDATE user SET disabled = ? WHERE id = ?').run(over.disabled ? 1 : 0, row.id);
 		db.prepare(
 			`INSERT INTO session (id, user_id, created_at, expires_at, last_seen_at)
 			 VALUES (?, ?, ?, ?, ?)`
-		).run(createHash('sha256').update(token).digest('hex'), id, now, now + 30 * DAY, now);
+		).run(createHash('sha256').update(token).digest('hex'), row.id, now, now + 30 * DAY, now);
+		return row.id;
 	});
-	return { id, token };
-}
-
-/** The player is now a member of the season's Lichess team (the mirror says so). */
-export function joinTeam(id: string): void {
-	withDb((db) => {
-		const team = db
-			.prepare(
-				`SELECT team_id AS teamId FROM season WHERE status IN ('live','scheduled') LIMIT 1`
-			)
-			.get() as { teamId: string };
-		const now = Date.now();
-		db.prepare(
-			`INSERT OR REPLACE INTO team_member (team_id, user_id, joined_at, last_seen_at) VALUES (?, ?, ?, ?)`
-		).run(team.teamId, id, now, now);
-	});
+	return { id, name, token };
 }
 
 export async function signIn(page: Page, player: TestPlayer): Promise<void> {
@@ -118,16 +96,16 @@ export const test = base.extend<{ problems: string[] }>({
 export { expect };
 
 /** The player is in the season with this status (`removed`, `dq`, ...), as the mirror would say. */
-export function setParticipation(id: string, status: string): void {
+export function setParticipation(id: number, status: string): void {
 	withDb((db) => {
 		const row = db
 			.prepare(`SELECT id FROM season WHERE status IN ('live','scheduled') LIMIT 1`)
 			.get() as { id: string };
 		const now = Date.now();
 		db.prepare(
-			`INSERT OR REPLACE INTO season_participant (season_id, user_id, joined_at, status, band)
-			 VALUES (?, ?, ?, ?, ?)`
-		).run(row.id, id, now - DAY, status, '1200-1599');
+			`INSERT OR REPLACE INTO season_participant (season_id, user_id, joined_at, status)
+			 VALUES (?, ?, ?, ?)`
+		).run(row.id, id, now - DAY, status);
 	});
 }
 

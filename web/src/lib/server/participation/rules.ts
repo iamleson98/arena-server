@@ -2,6 +2,7 @@ import { and, desc, eq, lte, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import type { Db } from '../db/connection.ts';
 import { rulesVersion, seasonParticipant } from '../db/schema.ts';
+import { userActor } from '../db/ids.ts';
 import { audit } from '../standings/audit.ts';
 import type { Conn } from '../sync/state.ts';
 
@@ -130,7 +131,7 @@ export type AcceptRulesResult =
 /** Records that a participant accepted the current rules (version and time); a repeat is a no-op. */
 export function acceptRules(
 	db: Db,
-	input: { seasonId: string; userId: string; version: string },
+	input: { seasonId: string; userId: number; version: string },
 	now: number
 ): AcceptRulesResult {
 	return db.transaction((tx): AcceptRulesResult => {
@@ -152,9 +153,9 @@ export function acceptRules(
 			.run();
 		audit(tx, {
 			at: now,
-			actor: input.userId,
+			actor: userActor(input.userId),
 			action: 'rules.accept',
-			target: input.userId,
+			target: userActor(input.userId),
 			payload: {
 				seasonId: input.seasonId,
 				version: current.version,

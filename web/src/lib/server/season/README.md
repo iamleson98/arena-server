@@ -29,9 +29,7 @@ scoring returns `Result` (`{ok:false, errors}`), the rest return typed decisions
   (`officialPointsNum`, `pointsIfEndedNowNum`, `provisional` entries: running or not yet final).
   Not a `StandingRow`, so it cannot reach `podium`/`finalise`. Store only in `season_live`.
 - `joinEligibility`, `finalistStats` as before (see types).
-- Bands (`bands.ts`): `assignBand(peak, config.bands)` is total and monotone; `bandStandings` re-ranks the
-  OFFICIAL rows of one band (overall standings untouched); `mostImproved` ranks rating gain since joining.
 
 Integration: `tournament_result` gains `games_played` (played = games_played > 0); trophies may be
 shared (`shared` flag); the loader must build lifecycle facts with the same predicates as scoring
-(`finishedPastCap`) and pass the CURRENT top-20 ids + `profileCheckedAt`.
+(`finishedPastCap`).

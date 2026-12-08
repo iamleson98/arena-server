@@ -5,7 +5,6 @@ import {
 	rulesVersion,
 	season,
 	seasonParticipant,
-	teamMember,
 	tournament,
 	user
 } from '../../src/lib/server/db/schema.ts';
@@ -14,7 +13,6 @@ export const DAY = 86_400_000;
 export const HOUR = 3_600_000;
 export const NOW = Date.UTC(2026, 5, 1, 12, 0, 0);
 export const SEASON_ID = 'season-1';
-export const TEAM = 'team-one';
 
 export function newDb(): Db {
 	const db = openDatabase(':memory:');
@@ -23,33 +21,26 @@ export function newDb(): Db {
 }
 
 export interface UserSeed {
-	createdAtLichess: number | null;
-	ratings: Record<string, unknown> | null;
-	lastProfileSyncAt: number | null;
+	name: string;
 	disabled: boolean;
-	tosViolation: boolean;
+	rulesVersion: string | null;
 }
 
-/** A healthy, freshly mirrored account: 100 days old, 120 rated games, blitz 1500 (peak 1650). */
-export function addUser(db: Db, id: string, over: Partial<UserSeed> = {}): void {
-	const seed: UserSeed = {
-		createdAtLichess: NOW - 100 * DAY,
-		ratings: { blitz: 1500, 'peak90.blitz': 1650, ratedGames: 120 },
-		lastProfileSyncAt: NOW - HOUR,
-		disabled: false,
-		tosViolation: false,
-		...over
-	};
+/** The display name of user `id` unless a test picks one: `P1`, `P2`... */
+export const nameOf = (id: number): string => `P${id}`;
+
+/** A signed-up account (accepted the rules 200 days ago), named `P<id>` unless given a name. */
+export function addUser(db: Db, id: number, over: Partial<UserSeed> = {}): void {
+	const seed: UserSeed = { name: nameOf(id), disabled: false, rulesVersion: null, ...over };
 	db.insert(user)
 		.values({
-			lichessId: id,
-			username: id.toUpperCase(),
-			createdAtLichess: seed.createdAtLichess,
+			id,
+			displayName: seed.name,
+			nameKey: seed.name.toLowerCase(),
+			birthDate: '2000-01-01',
+			rulesVersion: seed.rulesVersion,
+			rulesAcceptedAt: NOW - 200 * DAY,
 			disabled: seed.disabled,
-			tosViolation: seed.tosViolation,
-			lastProfileSyncAt: seed.lastProfileSyncAt,
-			ratings: seed.ratings,
-			ratingsSyncedAt: seed.lastProfileSyncAt,
 			createdAt: NOW - 200 * DAY
 		})
 		.run();
@@ -66,7 +57,6 @@ export function addSeason(db: Db, over: Partial<typeof season.$inferInsert> = {}
 			endsAt: NOW + 60 * DAY,
 			status: 'live',
 			config: {},
-			teamId: TEAM,
 			registration: 'open',
 			createdAt: NOW - 20 * DAY,
 			...over
@@ -95,7 +85,7 @@ export function addRules(
 
 export function addParticipant(
 	db: Db,
-	userId: string,
+	userId: number,
 	status = 'active',
 	seasonId = SEASON_ID
 ): void {
@@ -103,12 +93,6 @@ export function addParticipant(
 		.values({ seasonId, userId, joinedAt: NOW - DAY, status })
 		.run();
 }
-
-export const addTeamMember = (db: Db, userId: string, teamId = TEAM): void => {
-	db.insert(teamMember)
-		.values({ teamId, userId, joinedAt: NOW - DAY, lastSeenAt: NOW })
-		.run();
-};
 
 export function addTournament(
 	db: Db,

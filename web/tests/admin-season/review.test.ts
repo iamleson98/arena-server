@@ -5,7 +5,6 @@ import {
 	award,
 	finalise,
 	pgn,
-	resync,
 	revoke,
 	tie
 } from '../../src/lib/features/admin/review/actions.server.ts';
@@ -24,7 +23,6 @@ import {
 } from '../../src/lib/server/db/schema.ts';
 import { recomputeSeason } from '../../src/lib/server/standings/recompute.ts';
 import { recordTieDecision } from '../../src/lib/server/standings/service.ts';
-import { listState } from '../../src/lib/server/sync/state.ts';
 import {
 	DAY,
 	ENDS_AT,
@@ -37,6 +35,7 @@ import {
 	seedSeason
 } from '../standings/world.ts';
 import {
+	ADMIN_ACTOR,
 	ORIGIN,
 	act,
 	auditActions,
@@ -51,7 +50,7 @@ import {
 const ROUTE = '/admin/review/[seasonId]';
 const params = { seasonId: SEASON_ID };
 const REVIEW_NOW = ENDS_AT + 30 * DAY;
-let users: string[];
+let users: number[];
 
 beforeEach(() => {
 	boot();
@@ -60,7 +59,7 @@ beforeEach(() => {
 });
 afterEach(shutdown);
 
-/** In review, frozen, with a race whose re-syncs and profile checks are fresh. */
+/** In review, frozen, with a race whose final re-syncs are fresh. */
 function inReview(race = true): void {
 	db()
 		.update(season)
@@ -70,20 +69,16 @@ function inReview(race = true): void {
 	if (race) seedRace(db(), users);
 	for (const id of ['t1', 't2', 't3', 't4', 't5'])
 		addFinalSnapshot(db(), id, REVIEW_NOW - 600_000);
-	db()
-		.update(user)
-		.set({ lastProfileSyncAt: REVIEW_NOW - 300_000 })
-		.run();
 }
 
-/** u01 and u02 swap first and second in two races: equal points, no head-to-head games. */
+/** Users 1 and 2 swap first and second in two races: equal points, no head-to-head games. */
 function tied(): void {
 	inReview(false);
 	const rest = users.slice(2);
 	addTournament(db(), 'a', { startsAt: T0 + 60 * DAY });
-	addResults(db(), 'a', ['u01', 'u02', ...rest]);
+	addResults(db(), 'a', [1, 2, ...rest]);
 	addTournament(db(), 'b', { startsAt: T0 + 67 * DAY });
-	addResults(db(), 'b', ['u02', 'u01', ...rest]);
+	addResults(db(), 'b', [2, 1, ...rest]);
 	addFinalSnapshot(db(), 'a', REVIEW_NOW - 600_000);
 	addFinalSnapshot(db(), 'b', REVIEW_NOW - 600_000);
 }
@@ -164,18 +159,18 @@ describe('the review page', () => {
 				{
 					id: 'g1',
 					tournamentId: 't1',
-					whiteId: 'u01',
-					blackId: 'u02',
+					whiteId: '1',
+					blackId: '2',
 					result: 'white',
 					clocks: [30000, 30000, 29000, 29500],
-					accuracy: { u01: 91.5, u02: 70 },
+					accuracy: { '1': 91.5, '2': 70 },
 					fetchedAt: REVIEW_NOW
 				},
 				{
 					id: 'g2',
 					tournamentId: 't2',
-					whiteId: 'u03',
-					blackId: 'u01',
+					whiteId: '3',
+					blackId: '1',
 					result: 'draw',
 					clocks: null,
 					accuracy: null,
@@ -188,8 +183,8 @@ describe('the review page', () => {
 		expect(preview?.blocks).toEqual([]);
 		expect(preview?.podium.places).toHaveLength(3);
 		expect(view.report?.finalists).toHaveLength(10);
-		expect(view.opponents['u01']).toBe(2);
-		expect(view.names['u01']).toBe('U01');
+		expect(view.opponents[1]).toBe(2);
+		expect(view.names[1]).toBe('U01');
 		expect(view.history.map((h) => h.action)).toContain('podium.provisional_changed');
 		const moved = view.history.find((h) => h.action === 'podium.provisional_changed');
 		expect(moved?.to?.places).toHaveLength(3);
@@ -199,10 +194,9 @@ describe('the review page', () => {
 describe('finalise', () => {
 	it('shows every blocked reason, spends no code and changes nothing', async () => {
 		inReview();
-		db()
-			.update(user)
-			.set({ lastProfileSyncAt: REVIEW_NOW - 2 * 3_600_000 })
-			.run();
+		db().$client.prepare('DELETE FROM lichess_snapshot').run();
+		for (const id of ['t1', 't2', 't3', 't4', 't5'])
+			addFinalSnapshot(db(), id, REVIEW_NOW - 2 * 3_600_000);
 		const result = await call(finalise, {
 			digest: digest(),
 			understood: 'on',
@@ -214,7 +208,7 @@ describe('finalise', () => {
 			data: { code: 'finalise_blocked' }
 		});
 		expect(errors(result)[0]).toMatch(/Chưa thể chốt/);
-		expect(errors(result).join(' ')).toMatch(/Hồ sơ của một số người trong top 20/);
+		expect(errors(result).join(' ')).toMatch(/xác nhận kết quả cuối trong 1 giờ qua/);
 		expect(auditActions()).not.toContain('admin.code.success');
 		expect(db().select().from(season).get()?.status).toBe('review');
 		const english = await call(
@@ -253,7 +247,7 @@ describe('finalise', () => {
 		expect(auditActions()).toEqual(
 			expect.arrayContaining(['admin.code.success', 'season.finalise'])
 		);
-		expect(lastAudit('season.finalise')?.actor).toBe('boss');
+		expect(lastAudit('season.finalise')?.actor).toBe(ADMIN_ACTOR);
 
 		const again = await call(finalise, {
 			digest: 'x',
@@ -279,21 +273,6 @@ describe('finalise', () => {
 		).toEqual({ kind: 'refused', status: 403 });
 		expect(db().select().from(season).get()?.status).toBe('review');
 	});
-
-	it('the resync button flags every scoring tournament and audits it', async () => {
-		inReview();
-		const result = await call(resync);
-		expect(result).toMatchObject({ kind: 'success', data: { ok: true, requested: 5 } });
-		expect(listState(db(), 'resync_forced:')).toHaveLength(5);
-		expect(lastAudit('season.resync_requested')?.payload).toMatchObject({ requested: 5 });
-		expect(await call(resync, {}, login(false))).toEqual({ kind: 'refused', status: 403 });
-		const missing = await act(resync as never, {
-			route: ROUTE,
-			params: { seasonId: 'nope' },
-			token: login()
-		});
-		expect(missing.kind === 'failure' && missing.status).toBe(404);
-	});
 });
 
 describe('finalise is bound to the podium that was reviewed', () => {
@@ -303,7 +282,7 @@ describe('finalise is bound to the podium that was reviewed', () => {
 		const reviewed = digest();
 		const shown = reviewLoad(loadEvent());
 		const leader =
-			shown.preview.kind === 'ok' ? shown.preview.preview.podium.places[0]!.userId : '';
+			shown.preview.kind === 'ok' ? shown.preview.preview.podium.places[0]!.userId : 0;
 		// a re-sync brings other results for the leader: the podium moves
 		db()
 			.update(tournamentResult)
@@ -370,7 +349,7 @@ describe('finalise is bound to the podium that was reviewed', () => {
 			.values({
 				id: 'ap1',
 				seasonId: SEASON_ID,
-				userId: 'u02',
+				userId: 2,
 				text: 'please look',
 				status: 'open',
 				deadlineAt: REVIEW_NOW + DAY,
@@ -435,17 +414,17 @@ describe('a tie in the top three', () => {
 		});
 		expect(done.kind).toBe('success');
 		expect(active().map((t) => [t.userId, t.rank, t.shared])).toEqual([
-			['u01', 1, true],
-			['u02', 1, true],
-			['u03', 3, false]
+			[1, 1, true],
+			[2, 1, true],
+			[3, 3, false]
 		]);
 	});
 
 	it('records a playoff result as an order of the tied players, best first', async () => {
 		tied();
-		const bad = await call(tie, { kind: 'playoff', order: 'u01', note: 'playoff 12 Mar' });
+		const bad = await call(tie, { kind: 'playoff', order: '1', note: 'playoff 12 Mar' });
 		expect(errors(bad)[0]).toMatch(/Dữ liệu/);
-		const ok = await call(tie, { kind: 'playoff', order: 'u02,u01', note: 'playoff 12 Mar' });
+		const ok = await call(tie, { kind: 'playoff', order: '2, 1', note: 'playoff 12 Mar' });
 		expect(ok.kind).toBe('success');
 		const done = await call(finalise, {
 			digest: digest(),
@@ -454,9 +433,9 @@ describe('a tie in the top three', () => {
 		});
 		expect(done.kind).toBe('success');
 		expect(active().map((t) => [t.userId, t.rank, t.shared])).toEqual([
-			['u02', 1, false],
-			['u01', 2, false],
-			['u03', 3, false]
+			[2, 1, false],
+			[1, 2, false],
+			[3, 3, false]
 		]);
 	});
 
@@ -478,11 +457,11 @@ describe('disqualify from the review page', () => {
 		inReview();
 		const first = reviewLoad(loadEvent());
 		const leader = (
-			first.preview.kind === 'ok' ? first.preview.preview.podium.places[0]?.userId : ''
+			first.preview.kind === 'ok' ? first.preview.preview.podium.places[0]?.userId : 0
 		)!;
 		const form = {
 			seasonId: SEASON_ID,
-			userId: leader,
+			userId: String(leader),
 			reason: 'engine use confirmed offline'
 		};
 		expect((await call(disqualifyAction, form)).kind).toBe('failure');
@@ -510,29 +489,30 @@ describe('finalist PGN', () => {
 			.values({
 				id: 'abcd1234',
 				tournamentId: 't1',
-				whiteId: 'u01',
-				blackId: 'u02',
+				whiteId: '1',
+				blackId: '2',
 				result: 'white',
 				clocks: [30000, 30000, 29000],
-				accuracy: { u01: 91.5 },
+				accuracy: { '1': 91.5 },
 				fetchedAt: REVIEW_NOW
 			})
 			.run();
-		const result = await call(pgn, { userId: 'u01' });
+		const result = await call(pgn, { userId: '1' });
 		expect(result.kind).toBe('success');
 		const data = result.kind === 'success' ? result.data : {};
 		expect(data.games).toBe(1);
 		expect(data.filename).toMatch(/^U01-.*\.pgn$/);
 		const text = data.pgn as string;
-		expect(text).toContain('[Site "https://lichess.org/abcd1234"]');
+		expect(text).toContain('[GameId "abcd1234"]');
 		expect(text).toContain('[White "U01"]');
+		expect(text).toContain('[Black "U02"]');
 		expect(text).toContain('[Result "1-0"]');
 		expect(text).toContain('[WhiteAccuracy "91.5"]');
 		expect(text).toContain('30000 30000 29000');
 		expect(db().select().from(tournament).all().length).toBeGreaterThan(0);
-		const unknown = await call(pgn, { userId: 'ghost' });
+		const unknown = await call(pgn, { userId: '9999' });
 		expect(unknown.kind === 'failure' && unknown.status).toBe(404);
-		expect(await call(pgn, { userId: 'u01' }, login(false))).toEqual({
+		expect(await call(pgn, { userId: '1' }, login(false))).toEqual({
 			kind: 'refused',
 			status: 403
 		});
@@ -544,23 +524,23 @@ describe('finalist PGN: a hostile name cannot inject tags or moves', () => {
 		inReview();
 		db()
 			.update(user)
-			.set({ username: 'Evil\r\n[Result "0-1"]\n1. e4 {x}' })
-			.where(eq(user.lichessId, 'u02'))
+			.set({ displayName: 'Evil\r\n[Result "0-1"]\n1. e4 {x}' })
+			.where(eq(user.id, 2))
 			.run();
 		db()
 			.insert(tournamentGame)
 			.values({
 				id: 'inj00001',
 				tournamentId: 't1',
-				whiteId: 'u01',
-				blackId: 'u02',
+				whiteId: '1',
+				blackId: '2',
 				result: 'draw',
 				clocks: null,
 				accuracy: null,
 				fetchedAt: REVIEW_NOW
 			})
 			.run();
-		const result = await call(pgn, { userId: 'u01' });
+		const result = await call(pgn, { userId: '1' });
 		const text = (result.kind === 'success' ? result.data.pgn : '') as string;
 		const lines = text.split('\n');
 		const tags = lines.filter((line) => line.startsWith('['));
@@ -583,12 +563,12 @@ describe('after the final: trophies', () => {
 	it('revokes with a reason and a fresh code, never promotes, and suggests the next player only', async () => {
 		await finalised();
 		const [first] = active();
-		const form = { userId: first!.userId, reason: 'banned by Lichess' };
+		const form = { userId: String(first!.userId), reason: 'account disabled' };
 		expect((await call(revoke, form)).kind).toBe('failure');
 		const done = await call(revoke, { ...form, stepUpCode: freshCode() });
 		expect(done).toMatchObject({ kind: 'success', data: { rank: 1 } });
 		expect(active().map((t) => t.rank)).toEqual([2, 3]);
-		expect(lastAudit('trophy.revoke')?.payload).toMatchObject({ reason: 'banned by Lichess' });
+		expect(lastAudit('trophy.revoke')?.payload).toMatchObject({ reason: 'account disabled' });
 
 		const view = reviewLoad(loadEvent());
 		expect(view.suggestions).toHaveLength(1);
@@ -603,10 +583,14 @@ describe('after the final: trophies', () => {
 	it('re-awards only explicitly: a fresh code, a reason, a free place', async () => {
 		await finalised();
 		const [first, second] = active();
-		await call(revoke, { userId: first!.userId, reason: 'forfeit', stepUpCode: freshCode() });
+		await call(revoke, {
+			userId: String(first!.userId),
+			reason: 'forfeit',
+			stepUpCode: freshCode()
+		});
 		const suggestion = reviewLoad(loadEvent()).suggestions[0]!;
 		const form = {
-			userId: suggestion.userId,
+			userId: String(suggestion.userId),
 			rank: '1',
 			reason: 'next in line, eligibility checked'
 		};
@@ -616,7 +600,7 @@ describe('after the final: trophies', () => {
 		expect(errors(taken)[0]).toMatch(/vẫn có người giữ/);
 		const holder = await call(award, {
 			...form,
-			userId: second!.userId,
+			userId: String(second!.userId),
 			stepUpCode: freshCode()
 		});
 		expect(errors(holder)[0]).toMatch(/đang giữ/);
@@ -632,7 +616,7 @@ describe('after the final: trophies', () => {
 		expect(
 			await call(
 				revoke,
-				{ userId: first!.userId, reason: 'xxx', stepUpCode: '123456' },
+				{ userId: String(first!.userId), reason: 'xxx', stepUpCode: '123456' },
 				login(false)
 			)
 		).toEqual({
@@ -642,7 +626,7 @@ describe('after the final: trophies', () => {
 		expect(
 			await call(
 				award,
-				{ userId: 'u09', rank: '1', reason: 'xxx', stepUpCode: '123456' },
+				{ userId: '9', rank: '1', reason: 'xxx', stepUpCode: '123456' },
 				login(false)
 			)
 		).toEqual({

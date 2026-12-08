@@ -16,15 +16,15 @@ import { seasonPodium } from '#lib/server/standings/recompute.js';
 export type FollowUpType = AppealFollowUp['type'];
 
 export interface PodiumView {
-	places: { place: number; userId: string; username: string }[];
-	ties: { place: number; userIds: string[]; usernames: string[] }[];
+	places: { place: number; userId: number; name: string }[];
+	ties: { place: number; userIds: number[]; names: string[] }[];
 }
 
 /** The proposed follow-up and what it would do to the podium, before anything is applied. */
 export interface FollowUpProposal {
 	type: FollowUpType;
-	/** Lichess flags on the account: ours to report, never to lift. */
-	lichessFlags: ('disabled' | 'tosViolation')[];
+	/** The account is disabled: reported, never lifted by a follow-up. */
+	accountDisabled: boolean;
 	before: PodiumView | null;
 	after: PodiumView | null;
 	openReports: number;
@@ -38,16 +38,12 @@ export interface AppealContext extends AppealListing {
 	followUpDone: boolean;
 }
 
-const lichessFlags = (db: Db, userId: string): ('disabled' | 'tosViolation')[] => {
-	const profile = db.select().from(user).where(eq(user.lichessId, userId)).get();
-	return [
-		...(profile?.disabled ? (['disabled'] as const) : []),
-		...(profile?.tosViolation ? (['tosViolation'] as const) : [])
-	];
-};
+const isDisabled = (db: Db, userId: number): boolean =>
+	db.select({ disabled: user.disabled }).from(user).where(eq(user.id, userId)).get()?.disabled ===
+	true;
 
 /** The follow-up `decideAppeal` proposes for an accepted appeal, derived from the state now. */
-export function expectedFollowUp(db: Db, seasonId: string, userId: string): FollowUpType {
+export function expectedFollowUp(db: Db, seasonId: string, userId: number): FollowUpType {
 	const part = db
 		.select()
 		.from(seasonParticipant)
@@ -59,7 +55,7 @@ export function expectedFollowUp(db: Db, seasonId: string, userId: string): Foll
 		.from(flagReport)
 		.where(and(eq(flagReport.seasonId, seasonId), eq(flagReport.userId, userId)))
 		.get();
-	return lichessFlags(db, userId).length > 0 || reports ? 'clear_flag' : 'review_standing';
+	return isDisabled(db, userId) || reports ? 'clear_flag' : 'review_standing';
 }
 
 function viewOf(db: Db, p: Podium): PodiumView {
@@ -68,23 +64,23 @@ function viewOf(db: Db, p: Podium): PodiumView {
 		ids.length === 0
 			? []
 			: db
-					.select({ id: user.lichessId, name: user.username })
+					.select({ id: user.id, name: user.displayName })
 					.from(user)
-					.where(inArray(user.lichessId, ids))
+					.where(inArray(user.id, ids))
 					.all()
 					.map((u) => [u.id, u.name])
 	);
-	const name = (id: string) => names.get(id) ?? id;
+	const name = (id: number) => names.get(id) ?? '';
 	return {
 		places: p.places.map((x) => ({
 			place: x.place,
 			userId: x.userId,
-			username: name(x.userId)
+			name: name(x.userId)
 		})),
 		ties: p.ties.map((t) => ({
 			place: t.sharedPlace,
 			userIds: [...t.userIds],
-			usernames: t.userIds.map(name)
+			names: t.userIds.map(name)
 		}))
 	};
 }
@@ -96,7 +92,7 @@ function viewOf(db: Db, p: Podium): PodiumView {
 export function podiumDiff(
 	db: Db,
 	seasonId: string,
-	userId: string,
+	userId: number,
 	reinstate: boolean
 ): { before: PodiumView; after: PodiumView } | null {
 	const loaded = loadSeason(db, seasonId);
@@ -167,7 +163,7 @@ export function appealContexts(db: Db, appeals: readonly AppealListing[]): Appea
 			const diff = podiumDiff(db, a.seasonId, a.userId, type === 'reinstate_participant');
 			proposal = {
 				type,
-				lichessFlags: lichessFlags(db, a.userId),
+				accountDisabled: isDisabled(db, a.userId),
 				before: diff?.before ?? null,
 				after: diff?.after ?? null,
 				openReports: db

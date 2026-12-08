@@ -1,4 +1,4 @@
-/** Why a call to Lichess failed; the message never carries a URL, a header or a body. */
+/** Why a call to an identity provider failed; the message never carries a URL, a header or a body. */
 export class UpstreamError extends Error {
 	override readonly name = 'UpstreamError';
 	readonly kind: 'network' | 'timeout' | 'status' | 'parse';
@@ -7,7 +7,7 @@ export class UpstreamError extends Error {
 	readonly retryAfterMs?: number;
 
 	constructor(kind: UpstreamError['kind'], status?: number, retryAfterMs?: number) {
-		super(status === undefined ? `lichess ${kind}` : `lichess ${kind} ${status}`);
+		super(status === undefined ? `upstream ${kind}` : `upstream ${kind} ${status}`);
 		this.kind = kind;
 		this.status = status;
 		this.retryAfterMs = retryAfterMs;
@@ -47,16 +47,16 @@ async function readCapped(response: Response): Promise<string> {
 }
 
 /**
- * One request to Lichess for the sign-in flow: hard timeout, redirects refused (a redirect
- * would carry the bearer token elsewhere), no credentials (cookies) sent, the body capped at
- * 64 KB. Resolves with the parsed JSON (`undefined` for 204) and throws `UpstreamError`.
- * Callers pass the process's global `fetch`, never SvelteKit's `event.fetch`.
+ * One request to an identity provider (token endpoint, JWKS): hard timeout, redirects refused (a
+ * redirect would carry the client secret or the code elsewhere), no credentials (cookies) sent,
+ * the body capped at 64 KB. Resolves with the parsed JSON and the response headers, and throws
+ * `UpstreamError`. Callers pass the process's global `fetch`, never SvelteKit's `event.fetch`.
  */
-export async function lichessRequest(
+export async function upstreamRequest(
 	fetchImpl: typeof fetch,
 	url: string,
-	init: { method: 'GET' | 'POST' | 'DELETE'; headers: Record<string, string>; body?: string }
-): Promise<unknown> {
+	init: { method: 'GET' | 'POST'; headers: Record<string, string>; body?: string }
+): Promise<{ json: unknown; headers: Headers }> {
 	let response: Response;
 	try {
 		response = await fetchImpl(url, {
@@ -73,7 +73,6 @@ export async function lichessRequest(
 		void response.body?.cancel().catch(() => undefined);
 		throw new UpstreamError('status', response.status, retryAfterMs(response));
 	}
-	if (response.status === 204) return undefined;
 	let text: string;
 	try {
 		text = await readCapped(response);
@@ -84,7 +83,7 @@ export async function lichessRequest(
 		);
 	}
 	try {
-		return JSON.parse(text);
+		return { json: JSON.parse(text) as unknown, headers: response.headers };
 	} catch {
 		throw new UpstreamError('parse');
 	}

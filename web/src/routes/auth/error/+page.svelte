@@ -1,14 +1,16 @@
 <script lang="ts">
+	import { translate, type TranslationKey } from '#lib/i18n/index.js';
 	import { SuiButton } from '#lib/sui/button/index.js';
-	import { AUTH_ERROR_ACTIONS, AUTH_ERROR_MESSAGES } from './messages.js';
 
 	let { data } = $props();
 
-	const message = $derived(AUTH_ERROR_MESSAGES[data.reason]);
+	const text = (locale: 'vi' | 'en', part: 'title' | 'body') =>
+		translate(locale, `auth.error.${data.reason}.${part}` as TranslationKey);
+	const both = (key: TranslationKey) => `${translate('vi', key)} · ${translate('en', key)}`;
 </script>
 
 <svelte:head>
-	<title>{message.vi.title} · {message.en.title}</title>
+	<title>{text('vi', 'title')} · {text('en', 'title')}</title>
 	<meta name="robots" content="noindex" />
 </svelte:head>
 
@@ -18,15 +20,13 @@
 		style="box-shadow: var(--shadow-card)"
 		role="alert"
 	>
-		<h1 class="text-text" lang="vi">{message.vi.title}</h1>
-		<p class="text-text-muted mt-2" lang="vi">{message.vi.body}</p>
-		<h2 class="text-text mt-6" lang="en">{message.en.title}</h2>
-		<p class="text-text-muted mt-2" lang="en">{message.en.body}</p>
+		<h1 class="text-text" lang="vi">{text('vi', 'title')}</h1>
+		<p class="text-text-muted mt-2" lang="vi">{text('vi', 'body')}</p>
+		<h2 class="text-text mt-6" lang="en">{text('en', 'title')}</h2>
+		<p class="text-text-muted mt-2" lang="en">{text('en', 'body')}</p>
 		<div class="mt-6 flex flex-wrap gap-3">
-			<SuiButton href="/auth/login" data-sveltekit-reload
-				>{AUTH_ERROR_ACTIONS.retry}</SuiButton
-			>
-			<SuiButton href="/" variant="outline">{AUTH_ERROR_ACTIONS.home}</SuiButton>
+			<SuiButton href="/signin">{both('auth.error.retry')}</SuiButton>
+			<SuiButton href="/" variant="outline">{both('auth.error.home')}</SuiButton>
 		</div>
 	</div>
 </section>

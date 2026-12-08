@@ -1,10 +1,10 @@
 import { and, asc, desc, eq, inArray, isNull } from 'drizzle-orm';
 import type { Db } from '../db/connection.ts';
-import { season, seasonLive, seasonParticipant, seasonStanding, trophy } from '../db/schema.ts';
+import { season, seasonLive, seasonStanding, trophy } from '../db/schema.ts';
 import { pointsDenominator } from '../season/index.ts';
 import { seasonConfig, type SeasonRow } from '../standings/loader.ts';
 import type { LivePayload } from '../standings/writer.ts';
-import { playerRefs, refOf } from './common.ts';
+import { displayNames, refOf } from './common.ts';
 import type { ChampionSeason, PodiumPreview, RankedPlayer } from './types.ts';
 
 /** The live projection payload, only while it can be current (live or closing season). */
@@ -16,28 +16,6 @@ export function liveOf(db: Db, row: SeasonRow): LivePayload | undefined {
 
 export const pointsDenOf = (row: SeasonRow, live: LivePayload | undefined): number =>
 	live?.pointsDen ?? pointsDenominator(seasonConfig(row));
-
-/** Participant bands of the given users (the band is fixed at joining). */
-export function bandsByUser(
-	db: Db,
-	seasonId: string,
-	userIds: readonly string[]
-): Map<string, string | null> {
-	if (userIds.length === 0) return new Map();
-	return new Map(
-		db
-			.select({ userId: seasonParticipant.userId, band: seasonParticipant.band })
-			.from(seasonParticipant)
-			.where(
-				and(
-					eq(seasonParticipant.seasonId, seasonId),
-					inArray(seasonParticipant.userId, [...userIds])
-				)
-			)
-			.all()
-			.map((p) => [p.userId, p.band] as const)
-	);
-}
 
 /**
  * The first `limit` ranked players: the live projection's order while one runs (rank delta against
@@ -53,8 +31,7 @@ export function topRanked(
 	if (live && live.rows.length > 0) {
 		const rows = live.rows.slice(0, limit);
 		const ids = rows.map((r) => r.userId);
-		const refs = playerRefs(db, ids);
-		const bands = bandsByUser(db, row.id, ids);
+		const refs = displayNames(db, ids);
 		return rows.map((r) => ({
 			...refOf(refs, r.userId),
 			rank: r.rank,
@@ -62,7 +39,6 @@ export function topRanked(
 			pointsNum: r.pointsIfEndedNowNum,
 			points: r.pointsIfEndedNowNum / den,
 			countedCount: r.countedCount,
-			band: bands.get(r.userId) ?? null,
 			provisional: r.provisional,
 			rankDelta: r.officialRank === null ? null : r.officialRank - r.rank
 		}));
@@ -80,8 +56,7 @@ export function topRanked(
 		.limit(limit)
 		.all();
 	const ids = rows.map((r) => r.userId);
-	const refs = playerRefs(db, ids);
-	const bands = bandsByUser(db, row.id, ids);
+	const refs = displayNames(db, ids);
 	return rows.map((r) => ({
 		...refOf(refs, r.userId),
 		rank: r.rank,
@@ -89,7 +64,6 @@ export function topRanked(
 		pointsNum: Math.round(r.points * den),
 		points: r.points,
 		countedCount: r.breakdown.filter((b) => (b as { counted?: boolean }).counted).length,
-		band: bands.get(r.userId) ?? null,
 		provisional: false,
 		rankDelta: null
 	}));
@@ -112,6 +86,30 @@ export function championSeasons(db: Db, limit?: number): ChampionSeason[] {
 		.where(and(isNull(trophy.revokedAt), eq(season.status, 'final')))
 		.orderBy(desc(season.endsAt), asc(season.id), asc(trophy.rank), asc(trophy.userId))
 		.all();
+	const names = displayNames(
+		db,
+		trophies.map((t) => t.userId)
+	);
+	const points = new Map<string, number>();
+	const seasonIds = [...new Set(trophies.map((t) => t.seasonId))];
+	if (seasonIds.length > 0) {
+		for (const p of db
+			.select({
+				seasonId: seasonStanding.seasonId,
+				userId: seasonStanding.userId,
+				points: seasonStanding.points
+			})
+			.from(seasonStanding)
+			.where(
+				and(
+					inArray(seasonStanding.seasonId, seasonIds),
+					inArray(seasonStanding.userId, [...names.keys()])
+				)
+			)
+			.all()) {
+			points.set(`${p.seasonId}:${p.userId}`, p.points);
+		}
+	}
 	const bySeason = new Map<string, ChampionSeason>();
 	for (const t of trophies) {
 		if (!bySeason.has(t.seasonId) && limit !== undefined && bySeason.size >= limit) continue;
@@ -122,45 +120,15 @@ export function championSeasons(db: Db, limit?: number): ChampionSeason[] {
 			places: []
 		};
 		entry.places.push({
-			userId: t.userId,
-			username: t.userId,
-			title: null,
+			...refOf(names, t.userId),
 			rank: t.rank,
 			shared: t.shared,
-			points: null,
+			points: points.get(`${t.seasonId}:${t.userId}`) ?? null,
 			awardedAt: t.awardedAt
 		});
 		bySeason.set(t.seasonId, entry);
 	}
-	const seasons = [...bySeason.values()];
-	const refs = playerRefs(
-		db,
-		seasons.flatMap((s) => s.places.map((p) => p.userId))
-	);
-	for (const s of seasons) {
-		const points = new Map(
-			db
-				.select({ userId: seasonStanding.userId, points: seasonStanding.points })
-				.from(seasonStanding)
-				.where(
-					and(
-						eq(seasonStanding.seasonId, s.seasonId),
-						inArray(
-							seasonStanding.userId,
-							s.places.map((p) => p.userId)
-						)
-					)
-				)
-				.all()
-				.map((p) => [p.userId, p.points] as const)
-		);
-		s.places = s.places.map((p) => ({
-			...p,
-			...refOf(refs, p.userId),
-			points: points.get(p.userId) ?? null
-		}));
-	}
-	return seasons;
+	return [...bySeason.values()];
 }
 
 /** The three best now: the final trophies, else the projection's top 3, else the official top 3. */
@@ -177,9 +145,7 @@ export function podiumPreview(
 				provisional: false,
 				source: 'final',
 				places: champions.places.map((p) => ({
-					userId: p.userId,
-					username: p.username,
-					title: p.title,
+					name: p.name,
 					place: p.rank,
 					shared: p.shared,
 					rank: p.rank,
@@ -187,7 +153,6 @@ export function podiumPreview(
 					pointsNum: Math.round((p.points ?? 0) * den),
 					points: p.points ?? 0,
 					countedCount: 0,
-					band: null,
 					provisional: false,
 					rankDelta: null
 				}))

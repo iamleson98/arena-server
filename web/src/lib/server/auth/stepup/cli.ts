@@ -3,7 +3,8 @@ import { userInfo } from 'node:os';
 import { and, eq, gt, sql } from 'drizzle-orm';
 import { DEFAULT_DATABASE_PATH, openDatabase, type Db } from '../../db/connection.ts';
 import { adminEnrolCode, adminTotp, session, user } from '../../db/schema.ts';
-import { AuthConfigError, LICHESS_ID, adminIds, type Env } from '../config.ts';
+import { userActor } from '../../db/ids.ts';
+import { AuthConfigError, adminIds, parseUserId, type Env } from '../config.ts';
 import { safeErrorMessage } from '../scrub.ts';
 import { revokeAllSessions } from '../sessions.ts';
 import { auditAdminAuth } from './audit.ts';
@@ -17,8 +18,8 @@ import {
 } from './store.ts';
 
 const USAGE = `usage: portal admin <command>
-  enrol <lichess_id>   issue a one-time enrolment code (15 minutes, single use) for an allow-listed admin
-  reset <lichess_id>   delete the admin's TOTP and sign them out everywhere
+  enrol <user_id>   issue a one-time enrolment code (15 minutes, single use) for an allow-listed admin
+  reset <user_id>   delete the admin's TOTP and sign them out everywhere
   status               who is enrolled, locked, or holds a pending code`;
 
 export type PortalIo = { out: (line: string) => void; err: (line: string) => void };
@@ -35,15 +36,14 @@ const isoTime = (ms: number): string => new Date(ms).toISOString();
 
 type Run = { env: Env; io: PortalIo; now: number; db: Db };
 
-function parseId(raw: string | undefined, io: PortalIo): string | null {
-	const id = (raw ?? '').trim().toLowerCase();
-	if (LICHESS_ID.test(id)) return id;
-	io.err('error: expected a Lichess id (lowercase username)');
-	return null;
+function parseId(raw: string | undefined, io: PortalIo): number | null {
+	const id = parseUserId((raw ?? '').trim());
+	if (id === null) io.err('error: expected a user id (a positive integer)');
+	return id;
 }
 
 /**
- * `admin enrol <id>`: the id must be in `ADMIN_LICHESS_IDS`, must have signed in once, and must
+ * `admin enrol <id>`: the id must be in `ADMIN_USER_IDS`, must belong to an account, and must
  * not be enrolled already. The code is printed here and nowhere else; only its hash is stored.
  */
 function enrol(run: Run, rawId: string | undefined): number {
@@ -51,19 +51,22 @@ function enrol(run: Run, rawId: string | undefined): number {
 	const id = parseId(rawId, io);
 	if (id === null) return 2;
 	if (!adminIds(env).has(id)) {
-		io.err(`refused: ${id} is not in ADMIN_LICHESS_IDS`);
+		io.err(`refused: ${id} is not in ADMIN_USER_IDS`);
 		return 1;
 	}
 	const issued = db.transaction(
 		(tx) => {
-			const known = tx.select().from(user).where(eq(user.lichessId, id)).get();
-			if (!known)
-				return { refused: `${id} has not signed in yet: sign in with Lichess first` };
-			if (known.disabled || known.tosViolation) return { refused: `${id} is disabled` };
+			const known = tx
+				.select({ disabled: user.disabled })
+				.from(user)
+				.where(eq(user.id, id))
+				.get();
+			if (!known) return { refused: `${id} is not an account: sign up first` };
+			if (known.disabled) return { refused: `${id} is disabled` };
 			if (getTotp(tx, id)) {
 				return { refused: `${id} is already enrolled: run "admin reset ${id}" first` };
 			}
-			return issueEnrolCode(tx, { lichessId: id, actor: actor(), now });
+			return issueEnrolCode(tx, { userId: id, actor: actor(), now });
 		},
 		{ behavior: 'immediate' }
 	);
@@ -101,7 +104,7 @@ function reset(run: Run, rawId: string | undefined): number {
 				at: now,
 				actor: actor(),
 				action: 'admin.reset',
-				target: id,
+				target: userActor(id),
 				payload: { hadTotp, codesRevoked: codes, sessionsRevoked }
 			});
 			return { hadTotp, codes, sessionsRevoked };
@@ -121,14 +124,17 @@ function status(run: Run): number {
 	const { db, env, io, now } = run;
 	const listed = adminIds(env);
 	const enrolled = db.select().from(adminTotp).all();
-	const ids = [...new Set([...listed, ...enrolled.map((row) => row.userId)])].sort();
+	const ids = [...new Set([...listed, ...enrolled.map((row) => row.userId)])].sort(
+		(a, b) => a - b
+	);
 	if (ids.length === 0) {
-		io.out('no admin: ADMIN_LICHESS_IDS is empty and nobody is enrolled');
+		io.out('no admin: ADMIN_USER_IDS is empty and nobody is enrolled');
 		return 0;
 	}
 	for (const id of ids) {
 		const row = enrolled.find((candidate) => candidate.userId === id);
-		const signedIn = db.select().from(user).where(eq(user.lichessId, id)).get() !== undefined;
+		const known =
+			db.select({ id: user.id }).from(user).where(eq(user.id, id)).get() !== undefined;
 		const sessions = db
 			.select({
 				live: sql<number>`count(*)`,
@@ -138,8 +144,8 @@ function status(run: Run): number {
 			.where(and(eq(session.userId, id), gt(session.expiresAt, now)))
 			.get();
 		const parts = [
-			listed.has(id) ? 'allow-listed' : 'NOT in ADMIN_LICHESS_IDS',
-			signedIn ? 'has signed in' : 'never signed in',
+			listed.has(id) ? 'allow-listed' : 'NOT in ADMIN_USER_IDS',
+			known ? 'account exists' : 'NO such account',
 			row ? `enrolled ${isoTime(row.enrolledAt)}` : 'not enrolled'
 		];
 		if (row && row.lockedUntil !== null && row.lockedUntil >= PERMANENT_LOCK) {
@@ -156,7 +162,7 @@ function status(run: Run): number {
 }
 
 /**
- * The `portal` command line (`bun run portal -- admin enrol <lichess_id>`). It opens the same
+ * The `portal` command line (`bun run portal -- admin enrol <user_id>`). It opens the same
  * SQLite file as the server (`DATABASE_PATH`; WAL, so the server can keep running; every write
  * is one immediate transaction with its audit row). It must run as the service user that owns
  * the database (0600 files, WAL and SHM included): root, or another user than the file's owner,

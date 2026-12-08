@@ -26,7 +26,7 @@ export const load: PageServerLoad = (event) => {
 	return {
 		lang: adminPageLang(event.url),
 		returnTo: stepUpLanding(event.url.searchParams.get('returnTo')),
-		enrolled: getTotp(db(), user.lichessId) !== undefined
+		enrolled: getTotp(db(), user.id) !== undefined
 	};
 };
 
