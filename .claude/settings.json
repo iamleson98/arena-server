@@ -1,0 +1,27 @@
+{
+	"permissions": {
+		"allow": [
+			"Bash(git status:*)",
+			"Bash(git diff:*)",
+			"Bash(git log:*)",
+			"Bash(git show:*)",
+			"Bash(git branch:*)",
+			"Bash(rg:*)",
+			"Bash(bun run check)",
+			"Bash(bun run lint)",
+			"Bash(bun run test)",
+			"Bash(bun run test:*)",
+			"Bash(bun run format:check)",
+			"Bash(bun run build)"
+		],
+		"deny": [
+			"Read(./web/node_modules/**)",
+			"Read(./web/build/**)",
+			"Read(./web/.svelte-kit/**)",
+			"Read(./web/test-results/**)",
+			"Read(./.claude/worktrees/**)",
+			"Read(./**/*.log)",
+			"Edit(./web/vendor/sui/**)"
+		]
+	}
+}

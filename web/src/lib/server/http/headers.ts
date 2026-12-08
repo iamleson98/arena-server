@@ -1,0 +1,106 @@
+import { API_CSP } from './csp.ts';
+
+const FORM_CONTENT_TYPES = [
+	'application/x-www-form-urlencoded',
+	'multipart/form-data',
+	'text/plain'
+];
+const STATE_CHANGING = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
+export const PUBLIC_CACHE_CONTROL = 'public, s-maxage=30, stale-while-revalidate=120';
+export const NO_STORE = 'no-store';
+
+/** Headers every response carries. */
+export const SECURITY_HEADERS: Readonly<Record<string, string>> = {
+	'Strict-Transport-Security': 'max-age=63072000; includeSubDomains',
+	'X-Content-Type-Options': 'nosniff',
+	'Referrer-Policy': 'strict-origin-when-cross-origin',
+	'Permissions-Policy':
+		'camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()',
+	'Cross-Origin-Opener-Policy': 'same-origin'
+};
+
+const isHtml = (headers: Headers) => (headers.get('content-type') ?? '').startsWith('text/html');
+
+/**
+ * Adds the security headers; non-HTML responses also get the restrictive API policy. A handler's
+ * own `Referrer-Policy` is kept (a sponsor redirect sends `no-referrer`: the browser applies the
+ * header of a redirect response to the request it follows).
+ */
+export function applySecurityHeaders(headers: Headers): void {
+	for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
+		if (name === 'Referrer-Policy' && headers.has(name)) continue;
+		headers.set(name, value);
+	}
+	if (!isHtml(headers) && !headers.has('content-security-policy'))
+		headers.set('Content-Security-Policy', API_CSP);
+}
+
+/** Paths that are never cacheable by a shared cache, whoever asks. */
+export function isPrivatePath(pathname: string): boolean {
+	return /^\/(api|admin|r|healthz|auth)(\/|$)/.test(pathname);
+}
+
+/**
+ * Read-only API responses that carry no personal data and set their own short shared-cache
+ * header: the live standings every visitor polls (`s-maxage=5`) and the sponsor list
+ * (`s-maxage=60`). Anonymous GET 200 only.
+ */
+const PUBLIC_API_PATHS = new Set(['/api/live/standings', '/api/sponsors']);
+
+export type CacheInput = {
+	method: string;
+	pathname: string;
+	status: number;
+	hasSession: boolean;
+	headers: Headers;
+};
+
+/**
+ * Decides `Cache-Control`. Anonymous public HTML (200, GET/HEAD) is edge-cacheable; anything
+ * with a session, under /api, /admin, /r, errors and every other method is `no-store`. A
+ * handler's own header is kept unless the request is private. Anonymous HTML never sets cookies.
+ */
+export function applyCacheRules(input: CacheInput): void {
+	const { method, pathname, status, hasSession, headers } = input;
+	const html = isHtml(headers);
+	const readOnly = method === 'GET' || method === 'HEAD';
+	const publicApi = PUBLIC_API_PATHS.has(pathname) && headers.has('cache-control');
+	const mustBePrivate =
+		hasSession || (isPrivatePath(pathname) && !publicApi) || !readOnly || status >= 400;
+
+	if (mustBePrivate) {
+		headers.set('Cache-Control', NO_STORE);
+		return;
+	}
+	if (publicApi) {
+		headers.delete('Set-Cookie');
+		return;
+	}
+	if (html) {
+		headers.delete('Set-Cookie');
+		headers.set('Cache-Control', PUBLIC_CACHE_CONTROL);
+		return;
+	}
+	if (!headers.has('cache-control')) headers.set('Cache-Control', NO_STORE);
+}
+
+export type OriginDecision = { ok: true } | { ok: false; reason: string };
+
+/**
+ * CSRF guard for state-changing requests that SvelteKit's own form check does not cover
+ * (JSON `+server.ts` endpoints). A browser always sends `Origin` on these, so a missing or
+ * foreign one is refused. `allowedOrigin` comes from env `ORIGIN`.
+ */
+export function checkOrigin(request: Request, allowedOrigin: string): OriginDecision {
+	if (!STATE_CHANGING.has(request.method)) return { ok: true };
+	const contentType = (request.headers.get('content-type') ?? '')
+		.split(';')[0]
+		.trim()
+		.toLowerCase();
+	if (FORM_CONTENT_TYPES.includes(contentType)) return { ok: true };
+	const origin = request.headers.get('origin');
+	if (!origin) return { ok: false, reason: 'missing origin' };
+	if (origin !== allowedOrigin) return { ok: false, reason: 'cross-origin request' };
+	return { ok: true };
+}

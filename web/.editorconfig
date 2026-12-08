@@ -1,0 +1,17 @@
+# EditorConfig override for the web app subtree: tabs, as the sui library, so vendored
+# components re-sync byte-identical from https://github.com/iamleson98/sui.
+root = true
+
+[*]
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+charset = utf-8
+
+[*.{ts,js,mjs,cjs,svelte,json,yml,yaml}]
+indent_style = tab
+tab_width = 4
+
+[*.md]
+indent_style = tab
+trim_trailing_whitespace = false

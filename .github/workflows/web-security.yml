@@ -1,0 +1,106 @@
+# Secret scanning (blocking) and dependency audit (report only). Read-only token, no secrets.
+name: security
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    # weekly, Monday 02:17 UTC: catches an advisory published after the last merge
+    - cron: "17 2 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BUN_VERSION: "1.4.3"
+  GO_VERSION: "1.27.4"
+  GITLEAKS_VERSION: v8.30.1
+
+jobs:
+  secrets:
+    name: secret scan (gitleaks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          # the whole history: a secret removed in a later commit is still leaked
+          fetch-depth: 0
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+
+      - name: Install gitleaks
+        run: go install "github.com/gitleaks/gitleaks/v8@${GITLEAKS_VERSION}"
+
+      # A pull request or a push scans what it adds; the weekly and the manual run read the whole
+      # history, which is what catches a secret that an older rule missed.
+      - name: Scan
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          range=""
+          case "${EVENT}" in
+            pull_request) range="${PR_BASE}..${PR_HEAD}" ;;
+            push)
+              # A branch's first push has no "before": scan everything.
+              if [ "${PUSH_BEFORE}" != "0000000000000000000000000000000000000000" ]; then
+                range="${PUSH_BEFORE}..${PUSH_AFTER}"
+              fi
+              ;;
+          esac
+          args=(detect --no-banner --redact --verbose --config .gitleaks.toml)
+          if [ -n "${range}" ]; then
+            echo "scanning ${range}"
+            args+=(--log-opts "${range}")
+          else
+            echo "scanning the whole history"
+          fi
+          "$(go env GOPATH)/bin/gitleaks" "${args[@]}"
+
+  audit:
+    name: dependency audit (bun audit, report only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # A new advisory must not block an unrelated merge; the result is read in the job summary
+    # and handled as a normal dependency bump (pin the exact fixed version, run the gates).
+    continue-on-error: true
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      # Reads bun.lock; no install needed.
+      - name: Audit
+        run: |
+          status=0
+          bun audit --audit-level=high >audit.txt 2>&1 || status=$?
+          cat audit.txt
+          {
+            echo '### bun audit'
+            echo '```'
+            cat audit.txt
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+          exit "$status"

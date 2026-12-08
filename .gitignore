@@ -1,10 +1,25 @@
+# Rust game server
 /target
 /target-*
+
+# Website (web/)
+/web/node_modules
+/web/build
+/web/.svelte-kit
+/web/test-results
+/web/playwright-report
+
+# Data, secrets, local files
+/data
 *.db
 *.db-wal
 *.db-shm
-/data
+*.log
 .env
+.env.*
+!.env.example
 *.pem
 *.key
 .DS_Store
+/.claude/worktrees
+/.claude/settings.local.json

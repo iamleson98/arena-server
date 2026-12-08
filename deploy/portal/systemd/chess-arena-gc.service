@@ -1,0 +1,34 @@
+# Daily housekeeping: orphaned sponsor logos (older than 24 h) and expired oauth_state rows.
+# scripts/ops/gc.ts imports the sponsor media module, which Node's type stripping cannot load
+# yet (a TypeScript parameter property), so this one runs under bun (installed by install-server.sh).
+[Unit]
+Description=Chess Arena daily housekeeping (media GC, oauth_state purge)
+ConditionPathExists=/srv/chess-arena/current/scripts/ops/gc.ts
+
+[Service]
+Type=oneshot
+User=chess-arena
+Group=chess-arena
+WorkingDirectory=/srv/chess-arena/current
+EnvironmentFile=/etc/chess-arena/env
+Environment=HOME=/var/lib/chess-arena
+ExecStart=/usr/local/bin/bun scripts/ops/gc.ts
+TimeoutStartSec=10min
+UMask=0077
+Nice=10
+
+NoNewPrivileges=true
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ReadWritePaths=/var/lib/chess-arena
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native

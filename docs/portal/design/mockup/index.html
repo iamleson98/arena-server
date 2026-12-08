@@ -1,0 +1,3819 @@
+<!doctype html>
+<html lang="vi" data-theme="dark">
+    <head>
+        <meta charset="utf-8" />
+        <meta
+            name="viewport"
+            content="width=device-width,initial-scale=1,viewport-fit=cover"
+        />
+        <title>Cờ vua Học Vui</title>
+        <meta name="theme-color" content="#09090b" />
+        <link rel="preconnect" href="https://fonts.googleapis.com" />
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+        <link
+            rel="stylesheet"
+            href="https://fonts.googleapis.com/css2?family=Inter:wght@400..800&display=swap"
+        />
+        <script>
+            try {
+                var s = localStorage.getItem("ca-theme");
+                if (s === "light" || s === "dark")
+                    document.documentElement.dataset.theme = s;
+            } catch (e) {}
+        </script>
+        <style>
+            /* Layout: glass top bar, 28px hero, 18px cards; home is 8/4 grid on desktop, one column on mobile; bottom tab bar below 768px. */
+            :root {
+                --bg: #09090b;
+                --surface: #111116;
+                --surface-2: #18181f;
+                --border: rgb(255 255 255/0.1);
+                --text: #fafafa;
+                --muted: #a1a1b0;
+                --primary: #60a5fa;
+                --btn: #2563eb;
+                --btn-h: #1d4ed8;
+                --accent: #fcd34d;
+                --gold: #f5c451;
+                --silver: #cbd5e1;
+                --bronze: #d58a4a;
+                --success: #34d399;
+                --warn: #fbbf24;
+                --danger: #fb7185;
+                --ok-t: #34d399;
+                --warn-t: #fbbf24;
+                --bad-t: #fb7185;
+                --live: #ef4444;
+                --ring: #3b82f6;
+                --glass: rgb(9 9 11/0.7);
+                --shadow: 0 8px 30px -12px rgb(0 0 0/0.5);
+                --plate: #fff;
+                --from: #2563eb;
+                --to: #4338ca;
+                color-scheme: dark;
+            }
+            @media (prefers-color-scheme: light) {
+                :root:not([data-theme="dark"]) {
+                    --bg: #f6f7fb;
+                    --surface: #fff;
+                    --surface-2: #f1f3f9;
+                    --border: rgb(15 23 42/0.1);
+                    --text: #0f172a;
+                    --muted: #5b6478;
+                    --primary: #2563eb;
+                    --accent: #b45309;
+                    --success: #059669;
+                    --warn: #b45309;
+                    --danger: #e11d48;
+                    --ok-t: #047857;
+                    --warn-t: #92400e;
+                    --bad-t: #be123c;
+                    --glass: rgb(246 247 251/0.75);
+                    --shadow: 0 8px 30px -12px rgb(15 23 42/0.18);
+                    --plate: #f8fafc;
+                    color-scheme: light;
+                }
+            }
+            :root[data-theme="light"] {
+                --bg: #f6f7fb;
+                --surface: #fff;
+                --surface-2: #f1f3f9;
+                --border: rgb(15 23 42/0.1);
+                --text: #0f172a;
+                --muted: #5b6478;
+                --primary: #2563eb;
+                --accent: #b45309;
+                --success: #059669;
+                --warn: #b45309;
+                --danger: #e11d48;
+                --ok-t: #047857;
+                --warn-t: #92400e;
+                --bad-t: #be123c;
+                --glass: rgb(246 247 251/0.75);
+                --shadow: 0 8px 30px -12px rgb(15 23 42/0.18);
+                --plate: #f8fafc;
+                color-scheme: light;
+            }
+            * {
+                box-sizing: border-box;
+            }
+            html {
+                -webkit-text-size-adjust: 100%;
+            }
+            body {
+                margin: 0;
+                background: var(--bg);
+                color: var(--text);
+                font:
+                    400 16px/24px Inter,
+                    system-ui,
+                    -apple-system,
+                    "Segoe UI",
+                    Roboto,
+                    "Helvetica Neue",
+                    sans-serif;
+                -webkit-font-smoothing: antialiased;
+                overflow-x: hidden;
+                padding-bottom: calc(64px + env(safe-area-inset-bottom, 0px));
+                transition:
+                    background 0.25s,
+                    color 0.25s;
+            }
+            [hidden] {
+                display: none !important;
+            }
+            h1,
+            h2,
+            h3,
+            p,
+            ul,
+            ol {
+                margin: 0;
+            }
+            ul,
+            ol {
+                padding: 0;
+                list-style: none;
+            }
+            a {
+                color: inherit;
+            }
+            button {
+                font: inherit;
+                color: inherit;
+                cursor: pointer;
+            }
+            .num,
+            .tile .n,
+            .pt b,
+            .rk,
+            .dl {
+                font-variant-numeric: tabular-nums;
+            }
+            .muted {
+                color: var(--muted);
+            }
+            .sr {
+                position: absolute;
+                width: 1px;
+                height: 1px;
+                margin: -1px;
+                padding: 0;
+                overflow: hidden;
+                clip: rect(0 0 0 0);
+                white-space: nowrap;
+                border: 0;
+            }
+            .sprite {
+                position: absolute;
+                width: 0;
+                height: 0;
+                overflow: hidden;
+            }
+            .i {
+                width: 20px;
+                height: 20px;
+                flex: none;
+                fill: none;
+                stroke: currentColor;
+                stroke-width: 2;
+                stroke-linecap: round;
+                stroke-linejoin: round;
+            }
+            :focus-visible {
+                outline: 2px solid var(--ring);
+                outline-offset: 2px;
+                border-radius: 8px;
+            }
+            .skip {
+                position: absolute;
+                left: 8px;
+                top: -60px;
+                z-index: 100;
+                background: var(--btn);
+                color: #fff;
+                padding: 10px 14px;
+                border-radius: 10px;
+                transition: top 0.15s;
+            }
+            .skip:focus {
+                top: 8px;
+            }
+            .wrap {
+                max-width: 1120px;
+                margin: 0 auto;
+                padding-left: max(16px, env(safe-area-inset-left, 0px));
+                padding-right: max(16px, env(safe-area-inset-right, 0px));
+            }
+            /* top bar */
+            .top {
+                position: sticky;
+                top: 0;
+                z-index: 30;
+                padding-top: env(safe-area-inset-top, 0px);
+                background: var(--glass);
+                -webkit-backdrop-filter: blur(20px) saturate(1.4);
+                backdrop-filter: blur(20px) saturate(1.4);
+                border-bottom: 1px solid var(--border);
+            }
+            .bar {
+                display: flex;
+                align-items: center;
+                gap: 6px;
+                height: 56px;
+            }
+            .brand {
+                display: flex;
+                align-items: center;
+                gap: 10px;
+                text-decoration: none;
+                min-height: 44px;
+                font-weight: 750;
+                letter-spacing: -0.01em;
+            }
+            .sp {
+                flex: 1;
+            }
+            .ib {
+                display: inline-grid;
+                place-items: center;
+                min-width: 44px;
+                height: 44px;
+                border-radius: 12px;
+                border: 0;
+                background: transparent;
+                font-weight: 700;
+                font-size: 13px;
+                text-decoration: none;
+                transition: background 0.15s;
+            }
+            .ib:hover {
+                background: var(--surface-2);
+            }
+            .avb {
+                width: 36px;
+                height: 36px;
+                border-radius: 50%;
+                display: grid;
+                place-items: center;
+                color: #fff;
+                font-weight: 750;
+                font-size: 15px;
+                background: linear-gradient(
+                    135deg,
+                    hsl(215 62% 42%),
+                    hsl(255 62% 30%)
+                );
+            }
+            :root[data-theme="dark"] .ic-moon,
+            :root[data-theme="light"] .ic-sun {
+                display: none;
+            }
+            .dnav {
+                display: none;
+                gap: 4px;
+                margin-left: 16px;
+            }
+            .dnav a,
+            .dnav button {
+                display: inline-flex;
+                align-items: center;
+                min-height: 44px;
+                padding: 0 14px;
+                border-radius: 12px;
+                font-weight: 600;
+                font-size: 14px;
+                text-decoration: none;
+                border: 0;
+                background: none;
+                color: var(--muted);
+                transition:
+                    background 0.15s,
+                    color 0.15s;
+            }
+            .dnav a:hover,
+            .dnav button:hover {
+                background: var(--surface-2);
+                color: var(--text);
+            }
+            .dnav [aria-current] {
+                background: var(--surface-2);
+                color: var(--text);
+            }
+            .stale {
+                display: grid;
+                grid-template-rows: 0fr;
+                visibility: hidden;
+                background: color-mix(in srgb, var(--warn) 16%, var(--bg));
+                border-bottom: 1px solid transparent;
+                font-size: 14px;
+                line-height: 20px;
+                transition:
+                    grid-template-rows 0.28s cubic-bezier(0.2, 0.8, 0.2, 1),
+                    border-color 0.28s,
+                    visibility 0s linear 0.28s;
+            }
+            .stale.open {
+                grid-template-rows: 1fr;
+                visibility: visible;
+                border-bottom-color: var(--warn);
+                transition-delay: 0s;
+            }
+            .stale > .wrap {
+                overflow: hidden;
+                min-height: 0;
+            }
+            .stale .wrap {
+                display: flex;
+                align-items: center;
+                gap: 10px;
+                padding-top: 0;
+                padding-bottom: 0;
+            }
+            .stale .wrap > * {
+                margin-block: 6px;
+            }
+            .stale .i {
+                color: var(--warn-t);
+            }
+            .stale span {
+                flex: 1;
+            }
+            /* tab bar */
+            .tabs {
+                position: fixed;
+                left: 0;
+                right: 0;
+                bottom: 0;
+                z-index: 40;
+                display: grid;
+                grid-template-columns: repeat(4, 1fr);
+                background: color-mix(in srgb, var(--bg) 94%, transparent);
+                border-top: 1px solid var(--border);
+                padding: 0 env(safe-area-inset-right, 0px)
+                    env(safe-area-inset-bottom, 0px)
+                    env(safe-area-inset-left, 0px);
+            }
+            .tabs a {
+                position: relative;
+                display: flex;
+                flex-direction: column;
+                align-items: center;
+                justify-content: center;
+                gap: 2px;
+                min-height: 60px;
+                text-decoration: none;
+                font-size: 11px;
+                font-weight: 600;
+                color: var(--muted);
+                transition: color 0.15s;
+            }
+            .tabs a[aria-current] {
+                color: var(--primary);
+            }
+            .tabs a::before {
+                content: "";
+                position: absolute;
+                top: 0;
+                width: 28px;
+                height: 3px;
+                border-radius: 0 0 3px 3px;
+                background: var(--primary);
+                opacity: 0;
+                transform: scaleX(0.3);
+                transition:
+                    transform 0.28s cubic-bezier(0.2, 0.8, 0.2, 1),
+                    opacity 0.2s;
+            }
+            .tabs a[aria-current]::before {
+                opacity: 1;
+                transform: none;
+            }
+            .stk {
+                visibility: hidden;
+                position: fixed;
+                left: 0;
+                right: 0;
+                bottom: calc(60px + env(safe-area-inset-bottom, 0px));
+                z-index: 35;
+                padding: 8px max(16px, env(safe-area-inset-right, 0px)) 8px
+                    max(16px, env(safe-area-inset-left, 0px));
+                transform: translateY(160%);
+                transition:
+                    transform 0.25s cubic-bezier(0.2, 0.8, 0.2, 1),
+                    visibility 0s 0.25s;
+                pointer-events: none;
+            }
+            .stk.show {
+                transform: none;
+                visibility: visible;
+                transition-delay: 0s;
+            }
+            .stk .btn {
+                width: 100%;
+                pointer-events: auto;
+                box-shadow: 0 10px 30px -8px rgb(37 99 235/0.7);
+            }
+            /* buttons, chips */
+            .btn {
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
+                gap: 8px;
+                min-height: 44px;
+                padding: 0 18px;
+                border-radius: 12px;
+                border: 1px solid transparent;
+                font-weight: 650;
+                font-size: 15px;
+                text-decoration: none;
+                cursor: pointer;
+                transition:
+                    background 0.15s,
+                    transform 0.15s,
+                    border-color 0.15s;
+            }
+            .btn:active {
+                transform: scale(0.98);
+            }
+            .btn:disabled {
+                opacity: 0.55;
+                cursor: not-allowed;
+            }
+            .btn-p {
+                background: var(--btn);
+                color: #fff;
+            }
+            .btn-p:hover:not(:disabled) {
+                background: var(--btn-h);
+            }
+            .btn-s {
+                background: var(--surface-2);
+                border-color: var(--border);
+            }
+            .btn-s:hover {
+                border-color: var(--primary);
+            }
+            .btn-w {
+                background: #fff;
+                color: #1e1b4b;
+            }
+            .btn-w:hover {
+                background: #eef2ff;
+            }
+            .btn-g {
+                background: rgb(255 255 255/0.1);
+                border-color: rgb(255 255 255/0.35);
+                color: #fff;
+            }
+            .btn-g:hover {
+                background: rgb(255 255 255/0.18);
+            }
+            .chip {
+                display: inline-flex;
+                align-items: center;
+                gap: 4px;
+                min-height: 24px;
+                padding: 0 10px;
+                border-radius: 99px;
+                font-size: 12px;
+                font-weight: 600;
+                background: var(--surface-2);
+                border: 1px solid var(--border);
+                color: var(--text);
+                white-space: nowrap;
+            }
+            .chip .i {
+                width: 14px;
+                height: 14px;
+            }
+            .chip.ok {
+                border-color: var(--success);
+            }
+            .tag {
+                display: inline-flex;
+                align-items: center;
+                min-height: 22px;
+                padding: 0 8px;
+                border-radius: 99px;
+                font-size: 11px;
+                font-weight: 700;
+                letter-spacing: 0.04em;
+                text-transform: uppercase;
+                color: var(--warn-t);
+                border: 1px solid var(--warn);
+                background: color-mix(in srgb, var(--warn) 12%, transparent);
+            }
+            .tag.nt {
+                color: var(--muted);
+                border-color: var(--border);
+                background: transparent;
+            }
+            .live-b {
+                display: inline-flex;
+                align-items: center;
+                gap: 6px;
+                min-height: 22px;
+                padding: 0 8px;
+                border-radius: 99px;
+                background: var(--live);
+                color: #fff;
+                font-size: 11px;
+                font-weight: 800;
+                letter-spacing: 0.06em;
+            }
+            .dot {
+                width: 8px;
+                height: 8px;
+                border-radius: 50%;
+                background: var(--live);
+                display: inline-block;
+                animation: pulse 1.6s infinite;
+            }
+            .live-b .dot {
+                background: #fff;
+                animation: none;
+            }
+            @keyframes pulse {
+                0% {
+                    box-shadow: 0 0 0 0 rgb(239 68 68/0.7);
+                }
+                70%,
+                100% {
+                    box-shadow: 0 0 0 8px rgb(239 68 68/0);
+                }
+            }
+            /* layout */
+            main {
+                padding-top: 16px;
+                padding-bottom: 32px;
+            }
+            .view {
+                animation: fade 0.25s both;
+            }
+            html[data-vt-ok] .view {
+                animation: none;
+            }
+            @keyframes fade {
+                from {
+                    opacity: 0;
+                    transform: translateY(6px);
+                }
+                to {
+                    opacity: 1;
+                    transform: none;
+                }
+            }
+            .home {
+                display: grid;
+                gap: 28px;
+                grid-template-columns: minmax(0, 1fr);
+            }
+            .card {
+                background: var(--surface);
+                border: 1px solid var(--border);
+                border-radius: 18px;
+                box-shadow: var(--shadow);
+                padding: 16px;
+            }
+            .sh {
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: 12px;
+                margin-bottom: 14px;
+            }
+            h2 {
+                font-size: 22px;
+                line-height: 28px;
+                font-weight: 700;
+                letter-spacing: -0.01em;
+                text-wrap: balance;
+            }
+            .lnk {
+                display: inline-flex;
+                align-items: center;
+                gap: 2px;
+                min-height: 44px;
+                font-weight: 600;
+                font-size: 14px;
+                color: var(--primary);
+                text-decoration: none;
+            }
+            .vh {
+                margin-bottom: 16px;
+                display: flex;
+                justify-content: space-between;
+                align-items: flex-end;
+                gap: 12px;
+                flex-wrap: wrap;
+            }
+            .vh h1 {
+                font-size: 28px;
+                line-height: 32px;
+                font-weight: 750;
+                letter-spacing: -0.02em;
+            }
+            /* hero */
+            .lnk {
+                white-space: nowrap;
+            }
+            .hero-aside {
+                display: none;
+            }
+            .hero {
+                position: relative;
+                overflow: hidden;
+                isolation: isolate;
+                border-radius: 28px;
+                padding: 24px 18px 20px;
+                color: #fff;
+                background: linear-gradient(135deg, var(--from), var(--to));
+            }
+            .hero::before {
+                content: "";
+                position: absolute;
+                inset: 0;
+                z-index: -1;
+                background: repeating-conic-gradient(
+                        rgb(255 255 255/0.04) 0 25%,
+                        transparent 0 50%
+                    )
+                    0 0/56px 56px;
+            }
+            .hero::after {
+                content: "";
+                position: absolute;
+                inset: 0;
+                z-index: -1;
+                pointer-events: none;
+                background: radial-gradient(
+                    70% 55% at 50% 115%,
+                    rgb(252 211 77/0.38),
+                    transparent 70%
+                );
+            }
+            .eye {
+                display: flex;
+                align-items: center;
+                gap: 10px;
+                font-size: 12px;
+                line-height: 16px;
+                font-weight: 600;
+                letter-spacing: 0.06em;
+                text-transform: uppercase;
+                color: rgb(255 255 255/0.9);
+            }
+            .hero h1 {
+                font-size: clamp(34px, 10vw, 60px);
+                line-height: 1.08;
+                font-weight: 800;
+                letter-spacing: -0.03em;
+                margin: 14px 0 18px;
+                text-wrap: balance;
+            }
+            .hero h1 em {
+                font-style: normal;
+                color: #fcd34d;
+                background: linear-gradient(
+                        100deg,
+                        #fcd34d 40%,
+                        #fff 50%,
+                        #fcd34d 60%
+                    )
+                    0 0/250% 100%;
+                -webkit-background-clip: text;
+                background-clip: text;
+                -webkit-text-fill-color: transparent;
+                animation: shim 1.8s 0.6s 1 both ease;
+            }
+            @keyframes shim {
+                to {
+                    background-position: 100% 0;
+                }
+            }
+            .endl {
+                display: flex;
+                align-items: center;
+                gap: 10px;
+                font-weight: 600;
+                font-size: 14px;
+                margin-bottom: 10px;
+                color: rgb(255 255 255/0.92);
+            }
+            .tiles {
+                display: grid;
+                grid-template-columns: repeat(4, 1fr);
+                gap: 8px;
+            }
+            .tile {
+                display: flex;
+                flex-direction: column;
+                align-items: center;
+                justify-content: center;
+                min-height: 76px;
+                border-radius: 16px;
+                background: rgb(255 255 255/0.12);
+                border: 1px solid rgb(255 255 255/0.2);
+                overflow: hidden;
+            }
+            .tile .n {
+                font-size: 30px;
+                line-height: 40px;
+                font-weight: 750;
+                letter-spacing: -0.02em;
+            }
+            .tile .n.flip {
+                animation: flip 0.18s cubic-bezier(0.2, 0.8, 0.2, 1);
+            }
+            @keyframes flip {
+                from {
+                    transform: translateY(-45%);
+                    opacity: 0;
+                }
+                to {
+                    transform: none;
+                    opacity: 1;
+                }
+            }
+            .tile small {
+                font-size: 11px;
+                line-height: 14px;
+                font-weight: 600;
+                letter-spacing: 0.06em;
+                text-transform: uppercase;
+                color: rgb(255 255 255/0.85);
+            }
+            .progw {
+                margin-top: 18px;
+            }
+            .prl {
+                display: flex;
+                justify-content: space-between;
+                font-size: 13px;
+                font-weight: 600;
+                color: rgb(255 255 255/0.9);
+                margin-bottom: 6px;
+            }
+            .prog {
+                height: 8px;
+                border-radius: 99px;
+                background: rgb(255 255 255/0.2);
+                overflow: hidden;
+            }
+            .prog i {
+                display: block;
+                position: relative;
+                overflow: hidden;
+                height: 100%;
+                width: 42%;
+                border-radius: inherit;
+                background: linear-gradient(90deg, #fde68a, #fcd34d);
+            }
+            .prog i::after {
+                content: "";
+                position: absolute;
+                inset: 0;
+                background: linear-gradient(
+                    90deg,
+                    transparent,
+                    rgb(255 255 255/0.75),
+                    transparent
+                );
+                transform: translateX(-100%);
+                animation: sweep 1.4s 1.2s 1 forwards;
+            }
+            @keyframes sweep {
+                to {
+                    transform: translateX(100%);
+                }
+            }
+            .cta {
+                display: flex;
+                flex-wrap: wrap;
+                gap: 10px;
+                margin-top: 20px;
+            }
+            .cta .btn {
+                flex: 1 1 160px;
+            }
+            /* podium */
+            .pod {
+                display: grid;
+                grid-template-columns: 1fr 1.18fr 1fr;
+                gap: 8px;
+                align-items: end;
+                padding-top: 8px;
+            }
+            .pc {
+                display: flex;
+                flex-direction: column;
+                align-items: center;
+                text-align: center;
+                min-width: 0;
+            }
+            .pc .av {
+                box-shadow:
+                    0 0 0 3px var(--surface),
+                    0 0 0 5px var(--mc);
+            }
+            .pc b {
+                display: block;
+                max-width: 100%;
+                font-size: 13px;
+                line-height: 18px;
+                font-weight: 650;
+                overflow: hidden;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+                margin-top: 10px;
+            }
+            .pc .pp {
+                font-size: 18px;
+                line-height: 24px;
+                font-weight: 750;
+            }
+            .pc small {
+                font-size: 12px;
+                color: var(--muted);
+            }
+            .pc .tr {
+                color: var(--gold);
+                height: 24px;
+                margin-bottom: 4px;
+            }
+            .ped {
+                width: 100%;
+                margin-top: 8px;
+                border-radius: 14px 14px 0 0;
+                display: flex;
+                justify-content: center;
+                padding-top: 8px;
+                font-size: 26px;
+                font-weight: 800;
+                color: #1a1205;
+                background: linear-gradient(180deg, var(--c1), var(--c2));
+            }
+            .p1 {
+                --mc: var(--gold);
+                --c1: #fde68a;
+                --c2: #d9a528;
+            }
+            .p2 {
+                --mc: var(--silver);
+                --c1: #f1f5f9;
+                --c2: #94a3b8;
+            }
+            .p3 {
+                --mc: var(--bronze);
+                --c1: #f0b27a;
+                --c2: #b4692f;
+            }
+            .p1 .ped {
+                height: 112px;
+            }
+            .p2 .ped {
+                height: 80px;
+            }
+            .p3 .ped {
+                height: 60px;
+            }
+            /* avatars, rows */
+            .av {
+                display: grid;
+                place-items: center;
+                flex: none;
+                width: var(--s, 40px);
+                height: var(--s, 40px);
+                border-radius: 50%;
+                color: #fff;
+                font-weight: 750;
+                font-size: calc(var(--s, 40px) * 0.42);
+            }
+            .list {
+                display: flex;
+                flex-direction: column;
+                gap: 6px;
+            }
+            .row {
+                display: grid;
+                grid-template-columns: 32px 40px minmax(0, 1fr) auto;
+                align-items: center;
+                gap: 12px;
+                min-height: 60px;
+                padding: 8px 12px;
+                border-radius: 14px;
+                background: var(--surface-2);
+                border: 1px solid transparent;
+            }
+            .row.sp5 {
+                grid-template-columns: 32px 40px minmax(0, 1fr) auto auto;
+            }
+            .row.me {
+                background: color-mix(
+                    in srgb,
+                    var(--primary) 14%,
+                    var(--surface-2)
+                );
+                border-color: var(--primary);
+            }
+            .row.moved {
+                animation: slide 0.3s cubic-bezier(0.2, 0.8, 0.2, 1);
+            }
+            @keyframes slide {
+                from {
+                    transform: translateY(-14px);
+                    opacity: 0.4;
+                    background: color-mix(
+                        in srgb,
+                        var(--gold) 25%,
+                        var(--surface-2)
+                    );
+                }
+                to {
+                    transform: none;
+                    opacity: 1;
+                }
+            }
+            .rk {
+                display: grid;
+                place-items: center;
+                font-weight: 700;
+                font-size: 15px;
+                color: var(--muted);
+            }
+            .md {
+                width: 28px;
+                height: 28px;
+                border-radius: 50%;
+                display: grid;
+                place-items: center;
+                font-weight: 800;
+                font-size: 14px;
+                color: #1a1205;
+            }
+            .m1 {
+                background: linear-gradient(135deg, #fde68a, #e0a82e);
+            }
+            .m2 {
+                background: linear-gradient(135deg, #f1f5f9, #94a3b8);
+            }
+            .m3 {
+                background: linear-gradient(135deg, #f0b27a, #b4692f);
+            }
+            .nm {
+                min-width: 0;
+            }
+            .nm b {
+                display: flex;
+                align-items: center;
+                gap: 6px;
+                font-weight: 650;
+                font-size: 15px;
+                line-height: 20px;
+            }
+            .nm b span.t {
+                overflow: hidden;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+            }
+            .nm small {
+                font-size: 12px;
+                line-height: 16px;
+                color: var(--muted);
+            }
+            .tt {
+                flex: none;
+                font-size: 10px;
+                line-height: 14px;
+                font-weight: 800;
+                padding: 1px 5px;
+                border-radius: 6px;
+                border: 1px solid var(--tc, var(--border));
+                background: var(--surface);
+                color: var(--text);
+            }
+            .tt.FM {
+                --tc: var(--gold);
+            }
+            .tt.CM {
+                --tc: var(--primary);
+            }
+            .tt.NM {
+                --tc: var(--success);
+            }
+            .pt {
+                text-align: right;
+            }
+            .pt b {
+                display: block;
+                font-size: 17px;
+                line-height: 22px;
+                font-weight: 750;
+            }
+            .dl {
+                display: inline-flex;
+                align-items: center;
+                gap: 3px;
+                font-size: 12px;
+                font-weight: 700;
+                line-height: 16px;
+            }
+            .dl i {
+                font-style: normal;
+                font-size: 9px;
+            }
+            .dl.up {
+                color: var(--ok-t);
+            }
+            .dl.dn {
+                color: var(--bad-t);
+            }
+            .dl.eq {
+                color: var(--muted);
+            }
+            .dots {
+                text-align: center;
+                color: var(--muted);
+                letter-spacing: 0.3em;
+                line-height: 14px;
+                margin: 4px 0;
+            }
+            .spk {
+                color: var(--primary);
+                display: block;
+            }
+            /* next + tournament cards */
+            .eyl {
+                font-size: 12px;
+                line-height: 16px;
+                font-weight: 600;
+                letter-spacing: 0.04em;
+                text-transform: uppercase;
+                color: var(--muted);
+            }
+            .next h3,
+            .tc h3 {
+                font-size: 18px;
+                line-height: 24px;
+                font-weight: 700;
+            }
+            .chips-r {
+                display: flex;
+                flex-wrap: wrap;
+                gap: 6px;
+                margin: 10px 0;
+            }
+            .big {
+                display: flex;
+                align-items: center;
+                gap: 10px;
+                margin: 14px 0 4px;
+                font-size: 36px;
+                line-height: 40px;
+                font-weight: 800;
+                letter-spacing: -0.02em;
+            }
+            .big .i {
+                color: var(--accent);
+                width: 28px;
+                height: 28px;
+            }
+            .meta {
+                display: flex;
+                flex-wrap: wrap;
+                gap: 6px 16px;
+                color: var(--muted);
+                font-size: 14px;
+                line-height: 20px;
+                margin-bottom: 14px;
+            }
+            .meta span {
+                display: inline-flex;
+                align-items: center;
+                gap: 6px;
+            }
+            .btn.full {
+                width: 100%;
+            }
+            .snap {
+                display: flex;
+                gap: 12px;
+                overflow-x: auto;
+                scroll-snap-type: x mandatory;
+                padding: 2px 2px 12px;
+                margin: 0 -2px;
+                -webkit-overflow-scrolling: touch;
+            }
+            .snap .tc {
+                flex: 0 0 min(78%, 300px);
+                scroll-snap-align: start;
+            }
+            .tc {
+                display: flex;
+                flex-direction: column;
+                min-width: 0;
+            }
+            .tc-h {
+                display: flex;
+                justify-content: space-between;
+                align-items: flex-start;
+                gap: 8px;
+            }
+            .tc .btn {
+                margin-top: auto;
+            }
+            .tc .meta {
+                margin-bottom: 12px;
+            }
+            .how li {
+                display: flex;
+                gap: 14px;
+                padding: 12px 0;
+            }
+            .how li + li {
+                border-top: 1px solid var(--border);
+            }
+            .hi {
+                display: grid;
+                place-items: center;
+                width: 44px;
+                height: 44px;
+                border-radius: 14px;
+                flex: none;
+                background: linear-gradient(135deg, var(--from), var(--to));
+                color: #fff;
+            }
+            .how b {
+                display: block;
+                font-weight: 650;
+            }
+            .how p {
+                font-size: 14px;
+                line-height: 20px;
+                color: var(--muted);
+            }
+            /* sponsors */
+            .ts {
+                padding: 1.5px;
+                border-radius: 20px;
+                background: linear-gradient(
+                    135deg,
+                    var(--from),
+                    #38bdf8,
+                    var(--to)
+                );
+            }
+            .ts-in {
+                display: flex;
+                flex-direction: column;
+                gap: 14px;
+                background: var(--surface);
+                border-radius: 18.5px;
+                padding: 20px;
+            }
+            .ts-h {
+                display: flex;
+                align-items: center;
+                gap: 14px;
+            }
+            .ts-h h3 {
+                font-size: 22px;
+                line-height: 28px;
+                font-weight: 800;
+                letter-spacing: -0.02em;
+            }
+            .ts-in p {
+                color: var(--muted);
+                font-size: 15px;
+            }
+            .sg {
+                display: grid;
+                gap: 12px;
+                margin-top: 12px;
+            }
+            .g2 {
+                grid-template-columns: 1fr;
+            }
+            .g3 {
+                grid-template-columns: 1fr;
+            }
+            .sc {
+                display: flex;
+                gap: 12px;
+                align-items: center;
+                padding: 14px;
+                border-radius: 18px;
+                background: var(--surface);
+                border: 1px solid var(--border);
+                text-decoration: none;
+                transition:
+                    border-color 0.15s,
+                    transform 0.15s;
+            }
+            .sc:hover {
+                border-color: var(--primary);
+                transform: translateY(-2px);
+            }
+            .sc b {
+                display: block;
+                font-weight: 650;
+                font-size: 15px;
+            }
+            .sc small {
+                display: block;
+                font-size: 13px;
+                line-height: 18px;
+                color: var(--muted);
+            }
+            .plate {
+                display: grid;
+                place-items: center;
+                flex: none;
+                width: 64px;
+                height: 56px;
+                border-radius: 14px;
+                background: var(--plate);
+                border: 1px solid var(--border);
+            }
+            .tier {
+                margin: 20px 0 0;
+                font-size: 12px;
+                font-weight: 700;
+                letter-spacing: 0.06em;
+                text-transform: uppercase;
+                color: var(--muted);
+            }
+            .tier.g {
+                color: var(--accent);
+            }
+            .sg.bz {
+                grid-template-columns: repeat(3, 1fr);
+                gap: 10px;
+            }
+            .bzp {
+                display: grid;
+                place-items: center;
+                gap: 2px;
+                min-height: 76px;
+                border-radius: 14px;
+                background: var(--plate);
+                border: 1px solid var(--border);
+                text-decoration: none;
+                color: #334155;
+                font-size: 11px;
+                font-weight: 600;
+                filter: grayscale(1) opacity(0.8);
+                transition: filter 0.2s;
+            }
+            .bzp:hover,
+            .bzp:focus-visible {
+                filter: none;
+            }
+            .empty {
+                display: flex;
+                flex-direction: column;
+                align-items: center;
+                gap: 10px;
+                text-align: center;
+                padding: 18px 8px;
+                color: var(--muted);
+            }
+            .empty .i {
+                width: 40px;
+                height: 40px;
+                stroke-width: 1.5;
+            }
+            /* standings */
+            .tools {
+                display: flex;
+                flex-wrap: wrap;
+                gap: 10px;
+                margin-bottom: 14px;
+            }
+            .seg {
+                display: inline-flex;
+                max-width: 100%;
+                padding: 3px;
+                border-radius: 14px;
+                background: var(--surface-2);
+                border: 1px solid var(--border);
+            }
+            .seg button {
+                min-height: 44px;
+                padding: 0 14px;
+                border-radius: 11px;
+                border: 0;
+                background: none;
+                font-weight: 600;
+                font-size: 14px;
+                color: var(--muted);
+                transition:
+                    background 0.15s,
+                    color 0.15s;
+            }
+            .seg button[aria-pressed="true"] {
+                background: var(--surface);
+                color: var(--text);
+                box-shadow: 0 1px 6px rgb(0 0 0/0.25);
+            }
+            .search {
+                flex: 1 1 220px;
+                display: flex;
+                align-items: center;
+                gap: 8px;
+                min-height: 44px;
+                padding: 0 12px;
+                border-radius: 12px;
+                background: var(--surface-2);
+                border: 1px solid var(--border);
+                color: var(--muted);
+            }
+            .search input {
+                flex: 1;
+                min-width: 0;
+                background: none;
+                border: 0;
+                outline: 0;
+                color: var(--text);
+                font: inherit;
+                min-height: 42px;
+            }
+            .search:focus-within {
+                outline: 2px solid var(--ring);
+                outline-offset: 2px;
+            }
+            .tblw {
+                overflow-x: auto;
+                border-radius: 18px;
+                border: 1px solid var(--border);
+                background: var(--surface);
+            }
+            table {
+                width: 100%;
+                border-collapse: collapse;
+                font-size: 15px;
+            }
+            th {
+                text-align: left;
+                font-size: 12px;
+                font-weight: 600;
+                letter-spacing: 0.04em;
+                text-transform: uppercase;
+                color: var(--muted);
+                padding: 6px 14px;
+                border-bottom: 1px solid var(--border);
+                white-space: nowrap;
+            }
+            th button {
+                all: unset;
+                cursor: pointer;
+                display: inline-flex;
+                align-items: center;
+                gap: 4px;
+                min-height: 44px;
+                text-transform: inherit;
+                letter-spacing: inherit;
+            }
+            th button:focus-visible {
+                outline: 2px solid var(--ring);
+                border-radius: 6px;
+            }
+            td {
+                padding: 8px 14px;
+                border-bottom: 1px solid var(--border);
+            }
+            tr:last-child td {
+                border-bottom: 0;
+            }
+            tbody tr:hover {
+                background: var(--surface-2);
+            }
+            tr.me {
+                background: color-mix(in srgb, var(--primary) 12%, transparent);
+            }
+            .pl {
+                display: flex;
+                align-items: center;
+                gap: 10px;
+                min-width: 0;
+            }
+            .tr-r {
+                text-align: right;
+            }
+            .d-only {
+                display: none;
+            }
+            /* tournaments */
+            .tabsx {
+                display: flex;
+                gap: 4px;
+                overflow-x: auto;
+                border-bottom: 1px solid var(--border);
+                margin-bottom: 12px;
+            }
+            .tabsx button {
+                position: relative;
+                min-height: 44px;
+                padding: 0 14px;
+                border: 0;
+                background: none;
+                font-weight: 600;
+                font-size: 15px;
+                color: var(--muted);
+                white-space: nowrap;
+            }
+            .tabsx button[aria-selected="true"] {
+                color: var(--text);
+            }
+            .tabsx button[aria-selected="true"]::after {
+                content: "";
+                position: absolute;
+                left: 10px;
+                right: 10px;
+                bottom: -1px;
+                height: 3px;
+                border-radius: 3px 3px 0 0;
+                background: var(--primary);
+            }
+            .chips {
+                display: flex;
+                gap: 8px;
+                flex-wrap: wrap;
+                margin-bottom: 16px;
+            }
+            .chips button {
+                min-height: 44px;
+                padding: 0 16px;
+                border-radius: 99px;
+                border: 1px solid var(--border);
+                background: var(--surface-2);
+                font-weight: 600;
+                font-size: 14px;
+                transition:
+                    background 0.15s,
+                    border-color 0.15s;
+            }
+            .chips button[aria-pressed="true"] {
+                border-color: var(--primary);
+                background: color-mix(
+                    in srgb,
+                    var(--primary) 18%,
+                    var(--surface-2)
+                );
+            }
+            .tgrid {
+                display: grid;
+                gap: 12px;
+                grid-template-columns: minmax(0, 1fr);
+            }
+            .tgrid .tc.wide {
+                grid-column: 1/-1;
+            }
+            .det {
+                margin-top: 14px;
+                padding-top: 14px;
+                border-top: 1px solid var(--border);
+            }
+            .det h4 {
+                font-size: 15px;
+                font-weight: 700;
+                margin: 0 0 8px;
+            }
+            .age {
+                display: flex;
+                align-items: center;
+                gap: 6px;
+                font-size: 13px;
+                color: var(--muted);
+                margin: 10px 0;
+            }
+            .age .dot {
+                width: 6px;
+                height: 6px;
+                background: var(--success);
+                animation: none;
+            }
+            .cond {
+                display: flex;
+                flex-direction: column;
+                gap: 6px;
+                font-size: 14px;
+                color: var(--muted);
+                margin: 12px 0;
+            }
+            .cond li {
+                display: flex;
+                gap: 8px;
+                align-items: center;
+            }
+            .win {
+                display: flex;
+                gap: 6px;
+                align-items: center;
+                font-size: 14px;
+                color: var(--muted);
+                margin-bottom: 12px;
+            }
+            .win .i {
+                color: var(--accent);
+                width: 18px;
+                height: 18px;
+            }
+            .exp {
+                display: flex;
+                align-items: center;
+                gap: 6px;
+                min-height: 44px;
+                background: none;
+                border: 0;
+                color: var(--primary);
+                font-weight: 600;
+                font-size: 14px;
+                padding: 0;
+            }
+            .exp .i {
+                transition: transform 0.2s;
+            }
+            .exp[aria-expanded="true"] .i {
+                transform: rotate(90deg);
+            }
+            /* profile */
+            .pgrid {
+                display: grid;
+                gap: 16px;
+                grid-template-columns: minmax(0, 1fr);
+            }
+            .pcol {
+                display: grid;
+                gap: 16px;
+                align-content: start;
+            }
+            .pid {
+                display: flex;
+                flex-direction: column;
+                align-items: center;
+                gap: 10px;
+                text-align: center;
+            }
+            .pid h1 {
+                font-size: 28px;
+                line-height: 32px;
+                font-weight: 750;
+                letter-spacing: -0.02em;
+            }
+            .rat {
+                display: grid;
+                grid-template-columns: repeat(3, 1fr);
+                gap: 8px;
+                width: 100%;
+            }
+            .rc {
+                padding: 10px 4px;
+                border-radius: 14px;
+                background: var(--surface-2);
+                border: 1px solid var(--border);
+            }
+            .rc span {
+                display: block;
+                font-size: 12px;
+                color: var(--muted);
+                font-weight: 600;
+            }
+            .rc b {
+                font-size: 20px;
+                font-weight: 750;
+            }
+            .rkc {
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: 12px;
+            }
+            .rkc .bg {
+                font-size: 48px;
+                line-height: 52px;
+                font-weight: 800;
+                letter-spacing: -0.03em;
+            }
+            .tl {
+                display: flex;
+                align-items: center;
+                gap: 12px;
+                min-height: 60px;
+                padding: 10px 0;
+            }
+            .tl + .tl {
+                border-top: 1px solid var(--border);
+            }
+            .tl.nc {
+                opacity: 0.7;
+            }
+            .tn {
+                flex: none;
+                width: 44px;
+                text-align: center;
+                font-weight: 700;
+                color: var(--muted);
+                font-size: 13px;
+            }
+            .tb {
+                flex: 1;
+                min-width: 0;
+            }
+            .tb b {
+                display: block;
+                font-weight: 650;
+            }
+            .tb small {
+                color: var(--muted);
+                font-size: 13px;
+            }
+            .tp {
+                display: flex;
+                flex-direction: column;
+                align-items: flex-end;
+                gap: 4px;
+            }
+            .tp b {
+                font-size: 17px;
+            }
+            .shelf {
+                display: flex;
+                justify-content: center;
+                gap: 20px;
+                color: var(--muted);
+            }
+            .shelf svg {
+                width: 48px;
+                height: 56px;
+                fill: none;
+                stroke: currentColor;
+                stroke-width: 1.6;
+                stroke-dasharray: 3 3;
+            }
+            .shelf text {
+                fill: currentColor;
+                stroke: none;
+                font-size: 14px;
+                font-weight: 700;
+                font-family: inherit;
+            }
+            /* footer */
+            footer {
+                border-top: 1px solid var(--border);
+                padding-top: 24px;
+                padding-bottom: calc(100px + env(safe-area-inset-bottom, 0px));
+                color: var(--muted);
+                font-size: 14px;
+            }
+            .fl {
+                display: flex;
+                flex-wrap: wrap;
+                gap: 4px 16px;
+                margin: 12px 0;
+            }
+            .fl a {
+                display: inline-flex;
+                align-items: center;
+                gap: 4px;
+                min-height: 44px;
+                text-decoration: none;
+                font-weight: 600;
+            }
+            .fl a:hover {
+                color: var(--text);
+            }
+            .sw {
+                display: inline-flex;
+                align-items: center;
+                gap: 10px;
+                min-height: 44px;
+                cursor: pointer;
+                position: relative;
+            }
+            .sw input {
+                position: absolute;
+                opacity: 0;
+                width: 44px;
+                height: 44px;
+                left: 0;
+                margin: 0;
+            }
+            .trk {
+                width: 40px;
+                height: 24px;
+                border-radius: 99px;
+                background: var(--surface-2);
+                border: 1px solid var(--border);
+                position: relative;
+                transition: background 0.15s;
+            }
+            .trk::after {
+                content: "";
+                position: absolute;
+                top: 2px;
+                left: 2px;
+                width: 18px;
+                height: 18px;
+                border-radius: 50%;
+                background: var(--muted);
+                transition:
+                    transform 0.15s,
+                    background 0.15s;
+            }
+            .sw input:checked + .trk {
+                background: var(--btn);
+            }
+            .sw input:checked + .trk::after {
+                transform: translateX(16px);
+                background: #fff;
+            }
+            .sw input:focus-visible + .trk {
+                outline: 2px solid var(--ring);
+                outline-offset: 2px;
+            }
+            /* sheet */
+            #sheet {
+                position: fixed;
+                inset: 0;
+                z-index: 60;
+            }
+            .back {
+                position: absolute;
+                inset: 0;
+                background: rgb(0 0 0/0.62);
+                animation: fadeo 0.2s both;
+            }
+            @keyframes fadeo {
+                from {
+                    opacity: 0;
+                }
+            }
+            .panel {
+                position: absolute;
+                left: 0;
+                right: 0;
+                bottom: 0;
+                max-height: 92dvh;
+                display: flex;
+                flex-direction: column;
+                background: var(--surface);
+                border: 1px solid var(--border);
+                border-radius: 28px 28px 0 0;
+                box-shadow: 0 -20px 60px -20px rgb(0 0 0/0.6);
+                animation: up 0.25s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+                outline: 0;
+            }
+            @keyframes up {
+                from {
+                    transform: translateY(100%);
+                }
+            }
+            .ph {
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: 8px;
+                padding: 12px 8px 0 20px;
+            }
+            .ph h2 {
+                font-size: 20px;
+            }
+            .grab {
+                width: 40px;
+                height: 4px;
+                border-radius: 4px;
+                background: var(--border);
+                margin: 8px auto 0;
+            }
+            .stepper {
+                display: flex;
+                gap: 6px;
+                padding: 12px 20px;
+            }
+            .stp {
+                flex: 1;
+                display: flex;
+                flex-direction: column;
+                gap: 6px;
+                font-size: 11px;
+                font-weight: 600;
+                color: var(--muted);
+                min-width: 0;
+            }
+            .stp .sc2 {
+                display: flex;
+                align-items: center;
+                gap: 6px;
+            }
+            .stp .sb {
+                height: 4px;
+                flex: 1;
+                border-radius: 4px;
+                background: var(--surface-2);
+            }
+            .stp.done .sb,
+            .stp.cur .sb {
+                background: var(--primary);
+            }
+            .stp.cur {
+                color: var(--text);
+            }
+            .stp span.sl {
+                white-space: nowrap;
+                overflow: hidden;
+                text-overflow: ellipsis;
+            }
+            .pbody {
+                overflow: auto;
+                padding: 4px 20px 16px;
+                flex: 1;
+            }
+            .pbody h3 {
+                font-size: 18px;
+                margin-bottom: 6px;
+            }
+            .pbody p {
+                color: var(--muted);
+                font-size: 15px;
+            }
+            .note {
+                display: flex;
+                gap: 10px;
+                margin-top: 14px;
+                padding: 12px;
+                border-radius: 14px;
+                background: var(--surface-2);
+                font-size: 14px;
+                line-height: 20px;
+                color: var(--muted);
+            }
+            .ck {
+                display: flex;
+                flex-direction: column;
+                margin-top: 8px;
+            }
+            .ck li {
+                display: flex;
+                align-items: center;
+                gap: 12px;
+                min-height: 56px;
+                border-bottom: 1px solid var(--border);
+            }
+            .ck li:last-child {
+                border: 0;
+            }
+            .bx {
+                display: grid;
+                place-items: center;
+                width: 26px;
+                height: 26px;
+                border-radius: 50%;
+                flex: none;
+                border: 2px solid var(--border);
+                color: #04130c;
+                transition:
+                    background 0.2s,
+                    border-color 0.2s;
+            }
+            .bx .i {
+                width: 16px;
+                height: 16px;
+                stroke-width: 3;
+            }
+            .ck li.ok .bx {
+                background: var(--success);
+                border-color: var(--success);
+            }
+            .spin {
+                width: 16px;
+                height: 16px;
+                border-radius: 50%;
+                border: 2px solid var(--primary);
+                border-top-color: transparent;
+                animation: rot 0.8s linear infinite;
+            }
+            @keyframes rot {
+                to {
+                    transform: rotate(360deg);
+                }
+            }
+            .ck small {
+                display: block;
+                color: var(--muted);
+                font-size: 13px;
+            }
+            .terms {
+                max-height: 180px;
+                overflow: auto;
+                margin-top: 10px;
+                padding: 12px;
+                border-radius: 14px;
+                background: var(--surface-2);
+                border: 1px solid var(--border);
+                font-size: 14px;
+                line-height: 20px;
+                color: var(--muted);
+            }
+            .terms p {
+                margin-bottom: 10px;
+                font-size: 14px;
+            }
+            .pf {
+                padding: 12px 20px calc(12px + env(safe-area-inset-bottom, 0px));
+                border-top: 1px solid var(--border);
+            }
+            .toast {
+                position: fixed;
+                left: 50%;
+                bottom: calc(132px + env(safe-area-inset-bottom, 0px));
+                z-index: 70;
+                max-width: calc(100% - 32px);
+                transform: translateX(-50%);
+                padding: 12px 16px;
+                border-radius: 14px;
+                background: var(--text);
+                color: var(--bg);
+                font-size: 14px;
+                font-weight: 600;
+                border: 0;
+                box-shadow: 0 12px 30px -10px rgb(0 0 0/0.6);
+                animation: toastin 0.22s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+            }
+            .toast.out {
+                animation: toastout 0.18s ease-in both;
+            }
+            @keyframes toastin {
+                from {
+                    opacity: 0;
+                    transform: translate(-50%, 10px);
+                }
+                to {
+                    opacity: 1;
+                    transform: translate(-50%, 0);
+                }
+            }
+            @keyframes toastout {
+                to {
+                    opacity: 0;
+                    transform: translate(-50%, 8px);
+                }
+            }
+            @media (max-width: 399px) {
+                .sp-c {
+                    display: none;
+                }
+            }
+            @media (max-width: 359px) {
+                .bt {
+                    display: none;
+                }
+                .tile .n {
+                    font-size: 26px;
+                }
+            }
+            @media (min-width: 768px) {
+                body {
+                    padding-bottom: 0;
+                }
+                .wrap {
+                    padding-left: max(24px, env(safe-area-inset-left, 0px));
+                    padding-right: max(24px, env(safe-area-inset-right, 0px));
+                }
+                .tabs,
+                .stk,
+                .m-only {
+                    display: none !important;
+                }
+                .dnav {
+                    display: flex;
+                }
+                .d-only {
+                    display: block;
+                }
+                main {
+                    padding-top: 24px;
+                }
+                footer {
+                    padding-bottom: 40px;
+                }
+                .hero {
+                    padding: 40px 36px 32px;
+                    display: grid;
+                    grid-template-columns: minmax(0, 1fr) 300px;
+                    column-gap: 40px;
+                }
+                .hero > * {
+                    grid-column: 1;
+                }
+                .hero > .hero-aside {
+                    grid-column: 2;
+                    grid-row: 1 / span 8;
+                    display: flex;
+                    flex-direction: column;
+                    justify-content: center;
+                    gap: 12px;
+                    padding: 22px;
+                    border-radius: 22px;
+                    background: rgb(255 255 255/0.1);
+                    border: 1px solid rgb(255 255 255/0.22);
+                    backdrop-filter: blur(8px);
+                }
+                .hero-aside h3 {
+                    margin: 0;
+                    font-size: 13px;
+                    letter-spacing: 0.06em;
+                    text-transform: uppercase;
+                    opacity: 0.85;
+                }
+                .hero-aside p {
+                    margin: 0 0 4px;
+                    font-size: 18px;
+                    font-weight: 700;
+                    line-height: 1.3;
+                }
+                .pz {
+                    display: flex;
+                    align-items: center;
+                    gap: 12px;
+                    padding: 12px 14px;
+                    border-radius: 14px;
+                    background: rgb(9 9 11/0.35);
+                    font-weight: 650;
+                }
+                .pz i {
+                    width: 30px;
+                    height: 30px;
+                    border-radius: 50%;
+                    flex: none;
+                }
+                .pz:nth-of-type(1) i {
+                    background: linear-gradient(135deg, #fde68a, #d9a21b);
+                }
+                .pz:nth-of-type(2) i {
+                    background: linear-gradient(135deg, #f1f5f9, #94a3b8);
+                }
+                .pz:nth-of-type(3) i {
+                    background: linear-gradient(135deg, #f0b27a, #b86a2e);
+                }
+                .hero h1 {
+                    margin: 16px 0 24px;
+                }
+                .tiles {
+                    gap: 12px;
+                    max-width: 560px;
+                }
+                .tile {
+                    min-height: 104px;
+                }
+                .tile .n {
+                    font-size: 48px;
+                    line-height: 60px;
+                }
+                .cta .btn {
+                    flex: 0 0 auto;
+                    min-width: 200px;
+                }
+                .prog,
+                .progw {
+                    max-width: 560px;
+                }
+                h2 {
+                    font-size: 28px;
+                    line-height: 34px;
+                }
+                .card {
+                    padding: 20px;
+                }
+                .pod {
+                    gap: 16px;
+                }
+                .p1 .ped {
+                    height: 132px;
+                }
+                .p2 .ped {
+                    height: 96px;
+                }
+                .p3 .ped {
+                    height: 72px;
+                }
+                .snap {
+                    display: grid;
+                    grid-template-columns: repeat(2, 1fr);
+                    overflow: visible;
+                    padding: 0;
+                    margin: 0;
+                }
+                .snap .tc {
+                    flex: none;
+                }
+                .g2 {
+                    grid-template-columns: repeat(2, 1fr);
+                }
+                .g3 {
+                    grid-template-columns: repeat(3, 1fr);
+                }
+                .sg.bz {
+                    grid-template-columns: repeat(6, 1fr);
+                }
+                .ts-in {
+                    flex-direction: row;
+                    align-items: center;
+                    padding: 28px;
+                    gap: 28px;
+                }
+                .ts-in > div:first-child {
+                    flex: 1;
+                }
+                .tgrid {
+                    grid-template-columns: repeat(2, 1fr);
+                }
+                .vh h1 {
+                    font-size: 40px;
+                    line-height: 44px;
+                }
+                .pgrid {
+                    grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+                    gap: 24px;
+                }
+                .panel {
+                    inset: 0;
+                    margin: auto;
+                    height: fit-content;
+                    max-width: 520px;
+                    border-radius: 28px;
+                    animation: fade 0.2s both;
+                }
+                .grab {
+                    display: none;
+                }
+                .toast {
+                    bottom: 32px;
+                }
+            }
+            @media (min-width: 1024px) {
+                .wrap {
+                    padding-left: max(32px, env(safe-area-inset-left, 0px));
+                    padding-right: max(32px, env(safe-area-inset-right, 0px));
+                }
+                .home {
+                    grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
+                    grid-template-areas: "hero hero" "pod next" "stand next" "up how" "spon spon" "champ champ";
+                    gap: 32px 24px;
+                }
+                .a-hero {
+                    grid-area: hero;
+                }
+                .a-pod {
+                    grid-area: pod;
+                }
+                .a-stand {
+                    grid-area: stand;
+                }
+                .a-next {
+                    grid-area: next;
+                    align-self: start;
+                }
+                .a-up {
+                    grid-area: up;
+                }
+                .a-how {
+                    grid-area: how;
+                    align-self: start;
+                }
+                .a-spon {
+                    grid-area: spon;
+                }
+                .a-champ {
+                    grid-area: champ;
+                }
+                .tgrid {
+                    grid-template-columns: repeat(3, 1fr);
+                }
+                .hero h1 {
+                    font-size: 60px;
+                }
+            }
+            .top {
+                view-transition-name: topbar;
+            }
+            .tabs {
+                view-transition-name: tabbar;
+            }
+            .stk {
+                view-transition-name: stk;
+            }
+            ::view-transition-old(root),
+            ::view-transition-new(root) {
+                animation-timing-function: cubic-bezier(0.2, 0.8, 0.2, 1);
+            }
+            html[data-vt="nav"]::view-transition-old(root) {
+                animation: vt-out 0.16s both;
+            }
+            html[data-vt="nav"]::view-transition-new(root) {
+                animation: vt-in 0.3s 0.04s both;
+            }
+            html[data-vt="theme"]::view-transition-group(*) {
+                animation-duration: 0.26s;
+            }
+            @keyframes vt-out {
+                to {
+                    opacity: 0;
+                    transform: translateY(-6px);
+                }
+            }
+            @keyframes vt-in {
+                from {
+                    opacity: 0;
+                    transform: translateY(10px);
+                }
+            }
+            @keyframes down {
+                to {
+                    transform: translateY(100%);
+                }
+            }
+            @keyframes fadeout {
+                to {
+                    opacity: 0;
+                    transform: translateY(8px);
+                }
+            }
+            #sheet.closing .back {
+                animation: fadeo 0.2s reverse both;
+            }
+            #sheet.closing .panel {
+                animation: down 0.22s cubic-bezier(0.4, 0, 1, 1) both;
+            }
+            @media (min-width: 768px) {
+                #sheet.closing .panel {
+                    animation: fadeout 0.16s both;
+                }
+            }
+            @media (prefers-reduced-motion: reduce) {
+                *,
+                *::before,
+                *::after {
+                    animation: none !important;
+                    transition: none !important;
+                    scroll-behavior: auto !important;
+                }
+                .hero h1 em {
+                    background-position: 100% 0;
+                }
+            }
+        </style>
+    </head>
+    <body>
+        <svg class="sprite" aria-hidden="true" focusable="false">
+            <defs>
+                <linearGradient id="s1" x1="0" y1="0" x2="1" y2="1">
+                    <stop offset="0" stop-color="#38bdf8" />
+                    <stop offset="1" stop-color="#4f46e5" />
+                </linearGradient>
+            </defs>
+            <symbol id="logo" viewBox="0 0 64 64">
+                <rect width="64" height="64" rx="15" fill="url(#s1)" />
+                <path
+                    fill="#fff"
+                    d="M30.2 22.5C25 19 18.5 17.6 12 18.1V40.6C18.5 40.1 25 41.9 30.2 45.4Z"
+                />
+                <path
+                    fill="#fff"
+                    d="M33.8 22.5C39 19 45.5 17.6 52 18.1V40.6C45.5 40.1 39 41.9 33.8 45.4Z"
+                />
+                <path
+                    fill="none"
+                    stroke="#fff"
+                    stroke-width="3.6"
+                    stroke-linecap="round"
+                    d="M15 47.5Q32 59 49 47.5"
+                />
+                <path
+                    fill="#fcd34d"
+                    d="M32 5.5Q32.9 10 37.5 11Q32.9 12 32 16.5Q31.1 12 26.5 11Q31.1 10 32 5.5Z"
+                />
+            </symbol>
+            <symbol id="i-trophy" viewBox="0 0 24 24">
+                <path
+                    d="M8 21h8M12 17v4M7 4h10v5a5 5 0 0 1-10 0V4zM7 6H4v1a3 3 0 0 0 3 3M17 6h3v1a3 3 0 0 1-3 3"
+                />
+            </symbol>
+            <symbol id="i-crown" viewBox="0 0 24 24">
+                <path d="M3 8l4.5 4L12 5l4.5 7L21 8l-2 11H5L3 8z" />
+            </symbol>
+            <symbol id="i-swords" viewBox="0 0 24 24">
+                <path
+                    d="M14.5 17.5L3 6V3h3l11.5 11.5M13 19l6-6M16 16l4 4M19 21l2-2M9.5 6.5L21 18v3h-3L6.5 9.5M11 5L5 11M8 8L4 4M5 3L3 5"
+                />
+            </symbol>
+            <symbol id="i-timer" viewBox="0 0 24 24">
+                <circle cx="12" cy="13" r="8" />
+                <path d="M12 9v4l2 2M9 2h6" />
+            </symbol>
+            <symbol id="i-users" viewBox="0 0 24 24">
+                <path
+                    d="M16 19v-1a4 4 0 0 0-4-4H7a4 4 0 0 0-4 4v1M9.5 10a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7zM21 19v-1a4 4 0 0 0-3-3.9M15 3.2a3.5 3.5 0 0 1 0 6.6"
+                />
+            </symbol>
+            <symbol id="i-home" viewBox="0 0 24 24">
+                <path d="M3 11l9-8 9 8M5 10v10h5v-6h4v6h5V10" />
+            </symbol>
+            <symbol id="i-list" viewBox="0 0 24 24">
+                <path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01" />
+            </symbol>
+            <symbol id="i-user" viewBox="0 0 24 24">
+                <path
+                    d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2M12 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z"
+                />
+            </symbol>
+            <symbol id="i-sun" viewBox="0 0 24 24">
+                <circle cx="12" cy="12" r="4" />
+                <path
+                    d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"
+                />
+            </symbol>
+            <symbol id="i-moon" viewBox="0 0 24 24">
+                <path d="M21 13A9 9 0 1 1 11 3a7 7 0 0 0 10 10z" />
+            </symbol>
+            <symbol id="i-check" viewBox="0 0 24 24">
+                <path d="M5 12.5l4.5 4.5L19 7" />
+            </symbol>
+            <symbol id="i-chev" viewBox="0 0 24 24">
+                <path d="M9 6l6 6-6 6" />
+            </symbol>
+            <symbol id="i-ext" viewBox="0 0 24 24">
+                <path
+                    d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"
+                />
+            </symbol>
+            <symbol id="i-info" viewBox="0 0 24 24">
+                <circle cx="12" cy="12" r="9" />
+                <path d="M12 11v5M12 8h.01" />
+            </symbol>
+            <symbol id="i-search" viewBox="0 0 24 24">
+                <circle cx="11" cy="11" r="7" />
+                <path d="M20 20l-4-4" />
+            </symbol>
+            <symbol id="i-x" viewBox="0 0 24 24">
+                <path d="M6 6l12 12M18 6L6 18" />
+            </symbol>
+        </svg>
+        <a class="skip" href="#main" data-i="skip"></a>
+        <header class="top">
+            <div class="wrap bar">
+                <a class="brand" href="#home" data-ia="aHome"
+                    ><svg
+                        class="logo"
+                        width="32"
+                        height="32"
+                        aria-hidden="true"
+                    >
+                        <use href="#logo" /></svg
+                    ><span class="bt" data-i="brand"></span
+                ></a>
+                <nav class="dnav" data-ia="aNav">
+                    <a href="#home" data-nav="home" data-i="nHome"></a
+                    ><a
+                        href="#standings"
+                        data-nav="standings"
+                        data-i="nStand"
+                    ></a
+                    ><a
+                        href="#tournaments"
+                        data-nav="tournaments"
+                        data-i="nTourn"
+                    ></a
+                    ><a href="#profile" data-nav="profile" data-i="nMe"></a>
+                    <button
+                        type="button"
+                        class="rulesBtn"
+                        data-i="rules"
+                    ></button
+                    ><button type="button" id="sponBtn" data-i="nSpon"></button>
+                </nav>
+                <span class="sp"></span>
+                <button type="button" class="ib" id="lang" data-ia="aLang">
+                    <span id="langTxt">EN</span>
+                </button>
+                <button type="button" class="ib" id="theme" data-ia="aTheme">
+                    <svg class="i ic-sun" aria-hidden="true">
+                        <use href="#i-sun" /></svg
+                    ><svg class="i ic-moon" aria-hidden="true">
+                        <use href="#i-moon" />
+                    </svg>
+                </button>
+                <a class="ib" href="#profile" data-ia="nMe"
+                    ><span class="avb" aria-hidden="true">B</span></a
+                >
+            </div>
+        </header>
+        <div id="stale" class="stale" role="status">
+            <div class="wrap">
+                <svg class="i" aria-hidden="true"><use href="#i-info" /></svg
+                ><span data-i="stale"></span
+                ><button type="button" class="ib" id="staleX" data-ia="close">
+                    <svg class="i" aria-hidden="true"><use href="#i-x" /></svg>
+                </button>
+            </div>
+        </div>
+
+        <main id="main" class="wrap">
+            <section class="view" id="v-home" data-v="home">
+                <div class="home">
+                    <section class="hero a-hero" aria-labelledby="h1">
+                        <p class="eye">
+                            <span class="dot"></span
+                            ><span data-i="eyebrow"></span>
+                        </p>
+                        <h1 id="h1">
+                            <span data-i="h1a"></span> <em data-i="h1b"></em>
+                        </h1>
+                        <p class="endl">
+                            <span class="live-b">LIVE</span
+                            ><span data-i="endsIn"></span>
+                        </p>
+                        <div class="tiles" aria-hidden="true">
+                            <div class="tile">
+                                <span class="n">00</span
+                                ><small data-i="ud"></small>
+                            </div>
+                            <div class="tile">
+                                <span class="n">00</span
+                                ><small data-i="uh"></small>
+                            </div>
+                            <div class="tile">
+                                <span class="n">00</span
+                                ><small data-i="um"></small>
+                            </div>
+                            <div class="tile">
+                                <span class="n">00</span
+                                ><small data-i="us"></small>
+                            </div>
+                        </div>
+                        <p class="sr" id="srCd" aria-live="off"></p>
+                        <div class="progw">
+                            <div class="prl">
+                                <span data-i="prog"></span
+                                ><span class="num">42%</span>
+                            </div>
+                            <div
+                                class="prog"
+                                role="progressbar"
+                                aria-valuemin="0"
+                                aria-valuemax="100"
+                                aria-valuenow="42"
+                                data-ia="prog"
+                            >
+                                <i></i>
+                            </div>
+                        </div>
+                        <div class="cta">
+                            <button
+                                type="button"
+                                class="btn btn-w"
+                                id="heroCta"
+                            ></button
+                            ><button
+                                type="button"
+                                class="btn btn-g rulesBtn"
+                                data-i="rules"
+                            ></button>
+                        </div>
+                        <aside class="hero-aside" aria-labelledby="hPz">
+                            <h3 id="hPz" data-i="prizeT"></h3>
+                            <p data-i="prizeS"></p>
+                            <div class="pz">
+                                <i></i><span data-i="p1"></span>
+                            </div>
+                            <div class="pz">
+                                <i></i><span data-i="p2"></span>
+                            </div>
+                            <div class="pz">
+                                <i></i><span data-i="p3"></span>
+                            </div>
+                        </aside>
+                    </section>
+                    <section class="card a-pod" aria-labelledby="hPod">
+                        <div class="sh">
+                            <h2 id="hPod" data-i="podT"></h2>
+                            <span class="tag" data-i="tmp"></span>
+                        </div>
+                        <div class="pod" id="pod"></div>
+                    </section>
+                    <section class="card a-stand" aria-labelledby="hLive">
+                        <div class="sh">
+                            <h2 id="hLive" data-i="liveT"></h2>
+                            <a class="lnk" href="#standings"
+                                ><span data-i="viewAll"></span
+                                ><svg class="i" aria-hidden="true">
+                                    <use href="#i-chev" /></svg
+                            ></a>
+                        </div>
+                        <ol class="list" id="top10"></ol>
+                        <div id="pin"></div>
+                    </section>
+                    <section
+                        class="card next a-next"
+                        id="next"
+                        aria-labelledby="hNext"
+                    ></section>
+                    <section class="a-up" aria-labelledby="hUp">
+                        <div class="sh"><h2 id="hUp" data-i="upT"></h2></div>
+                        <div class="snap" id="upc"></div>
+                    </section>
+                    <section class="card a-how" aria-labelledby="hHow">
+                        <div class="sh"><h2 id="hHow" data-i="howT"></h2></div>
+                        <ol class="how" id="how"></ol>
+                    </section>
+                    <section
+                        class="a-spon"
+                        id="sponsors"
+                        aria-labelledby="hSpon"
+                    >
+                        <div class="sh">
+                            <h2 id="hSpon" data-i="sponT"></h2>
+                            <span class="tag nt" data-i="sponsored"></span>
+                        </div>
+                        <div id="spon"></div>
+                    </section>
+                    <section class="card a-champ" aria-labelledby="hCh">
+                        <div class="sh"><h2 id="hCh" data-i="chT"></h2></div>
+                        <div class="empty">
+                            <svg class="i" aria-hidden="true">
+                                <use href="#i-trophy" />
+                            </svg>
+                            <p data-i="chE"></p>
+                        </div>
+                    </section>
+                </div>
+            </section>
+
+            <section class="view" id="v-standings" data-v="standings" hidden>
+                <div class="vh">
+                    <div>
+                        <h1 data-i="stT"></h1>
+                        <p class="muted">
+                            <span data-i="seasonEnds"></span>
+                            <b class="num" id="cdSum"></b>
+                        </p>
+                    </div>
+                </div>
+                <div class="tools">
+                    <div
+                        class="seg"
+                        role="group"
+                        data-ia="aFilter"
+                        id="seg"
+                    ></div>
+                    <label class="search"
+                        ><svg class="i" aria-hidden="true">
+                            <use href="#i-search" /></svg
+                        ><input
+                            id="q"
+                            type="search"
+                            autocomplete="off"
+                            data-ip="search"
+                            data-ia="search"
+                    /></label>
+                </div>
+                <ol class="list m-only" id="stM"></ol>
+                <div class="tblw d-only"><table id="stD"></table></div>
+            </section>
+
+            <section
+                class="view"
+                id="v-tournaments"
+                data-v="tournaments"
+                hidden
+            >
+                <div class="vh"><h1 data-i="tnT"></h1></div>
+                <div class="tabsx" role="tablist" id="tnTabs"></div>
+                <div
+                    class="chips"
+                    id="tnChips"
+                    role="group"
+                    data-ia="aChips"
+                ></div>
+                <div class="tgrid" id="tnList" role="tabpanel"></div>
+            </section>
+
+            <section class="view" id="v-profile" data-v="profile" hidden>
+                <div id="prof"></div>
+            </section>
+        </main>
+
+        <footer>
+            <div class="wrap">
+                <div class="brand">
+                    <svg class="logo" width="32" height="32" aria-hidden="true">
+                        <use href="#logo" /></svg
+                    ><span data-i="brand"></span>
+                </div>
+                <div class="fl">
+                    <a href="#" class="rulesBtn" data-i="rules"></a
+                    ><a href="#" class="rulesBtn" data-i="privacy"></a
+                    ><a
+                        href="https://www.hocvui.org/"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        ><span data-i="hvLink"></span
+                        ><svg class="i" aria-hidden="true">
+                            <use href="#i-ext" /></svg
+                    ></a>
+                </div>
+                <p data-i="disc"></p>
+                <div class="fl">
+                    <label class="sw"
+                        ><input type="checkbox" id="demo" role="switch" /><span
+                            class="trk"
+                        ></span
+                        ><span data-i="demo"></span
+                    ></label>
+                </div>
+            </div>
+        </footer>
+
+        <nav class="tabs" data-ia="aNav">
+            <a href="#home" data-nav="home"
+                ><svg class="i" aria-hidden="true"><use href="#i-home" /></svg
+                ><span data-i="nHome"></span
+            ></a>
+            <a href="#standings" data-nav="standings"
+                ><svg class="i" aria-hidden="true"><use href="#i-list" /></svg
+                ><span data-i="nStand"></span
+            ></a>
+            <a href="#tournaments" data-nav="tournaments"
+                ><svg class="i" aria-hidden="true"><use href="#i-trophy" /></svg
+                ><span data-i="nTourn"></span
+            ></a>
+            <a href="#profile" data-nav="profile"
+                ><svg class="i" aria-hidden="true"><use href="#i-user" /></svg
+                ><span data-i="nMe"></span
+            ></a>
+        </nav>
+        <div class="stk" id="stk">
+            <button type="button" class="btn btn-p" id="stkBtn"></button>
+        </div>
+        <div
+            id="sheet"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="shT"
+            hidden
+        >
+            <div class="back" id="shBack"></div>
+            <div class="panel" id="shPanel" tabindex="-1"></div>
+        </div>
+        <div id="toastBox" role="status"></div>
+
+        <script>
+            const $ = (s, r = document) => r.querySelector(s),
+                $$ = (s, r = document) => [...r.querySelectorAll(s)];
+            const L = {
+                vi: {
+                    skip: "Bỏ qua đến nội dung",
+                    brand: "Cờ vua Học Vui",
+                    aHome: "Cờ vua Học Vui, trang chủ",
+                    aNav: "Điều hướng chính",
+                    aLang: "Đổi ngôn ngữ sang tiếng Anh",
+                    aTheme: "Đổi giao diện sáng hoặc tối",
+                    close: "Đóng",
+                    nHome: "Trang chủ",
+                    nStand: "Bảng xếp hạng",
+                    nTourn: "Giải đấu",
+                    nMe: "Tôi",
+                    nSpon: "Nhà tài trợ",
+                    rules: "Xem luật thi",
+                    privacy: "Quyền riêng tư",
+                    stale: "Dữ liệu cập nhật 4 phút trước. Đang thử kết nối lại với Lichess.",
+                    eyebrow: "Mùa giải 1 · Đang diễn ra",
+                    h1a: "Giải cờ vua",
+                    h1b: "Học Vui",
+                    endsIn: "Kết thúc sau",
+                    ud: "ngày",
+                    uh: "giờ",
+                    um: "phút",
+                    us: "giây",
+                    prog: "Tiến độ mùa giải",
+                    join: "Tham gia mùa giải",
+                    play: "Chơi trên Lichess",
+                    srCd: (d, h, m) => `Còn ${d} ngày ${h} giờ ${m} phút`,
+                    podT: "Bục vinh quang",
+                    tmp: "Tạm thời",
+                    pts: "điểm",
+                    liveT: "Bảng xếp hạng trực tiếp",
+                    viewAll: "Xem tất cả",
+                    prizeT: "Giải thưởng",
+                    prizeS: "Top 3 nhận cúp vinh danh",
+                    p1: "Quán quân",
+                    p2: "Á quân",
+                    p3: "Hạng ba",
+                    you: "Bạn",
+                    rankW: "Hạng",
+                    nT: (n) => `${n} giải`,
+                    up: (n) => `Tăng ${n} hạng`,
+                    dn: (n) => `Giảm ${n} hạng`,
+                    eq: "Không đổi",
+                    forYou: "Dành cho bạn",
+                    startsIn: "Bắt đầu sau",
+                    endsL: "Còn lại",
+                    players: (n) => `${n} người chơi`,
+                    enterL: "Vào giải trên Lichess",
+                    enter: "Vào giải",
+                    upT: "Giải sắp diễn ra",
+                    howT: "Cách thức tham gia",
+                    h1t: "Đăng nhập Lichess",
+                    h1d: "Liên kết tài khoản bằng OAuth, không cần mật khẩu.",
+                    h2t: "Vào đội và tham gia",
+                    h2d: "Gia nhập đội Lichess của mùa giải và đăng ký.",
+                    h3t: "Thi đấu và leo hạng",
+                    h3d: "8 kết quả tốt nhất của bạn được cộng điểm.",
+                    sponT: "Nhà tài trợ",
+                    sponsored: "Được tài trợ",
+                    mainSp: "Nhà tài trợ chính",
+                    tag: "Đồng hành cùng cờ vua Việt Nam",
+                    hvV: "Chủ sở hữu nền tảng và nhà tài trợ chính của mùa giải.",
+                    hvB: "Khám phá Học Vui",
+                    gold: "Nhà tài trợ vàng",
+                    silver: "Nhà tài trợ bạc",
+                    bronze: "Nhà tài trợ đồng",
+                    sample: (l) => `Nhà tài trợ mẫu ${l}`,
+                    blurb: "Mô tả ngắn về nhà tài trợ (nội dung mẫu).",
+                    chT: "Nhà vô địch các mùa trước",
+                    chE: "Chưa có nhà vô địch. Tên đầu tiên sẽ xuất hiện khi mùa 1 kết thúc.",
+                    hvLink: "Học Vui",
+                    disc: "Không liên kết với Lichess. Lichess thuộc quyền sở hữu của chủ thể tương ứng.",
+                    demo: "Demo: dữ liệu cũ",
+                    stT: "Bảng xếp hạng",
+                    seasonEnds: "Mùa 1 kết thúc sau",
+                    aFilter: "Bộ lọc",
+                    fAll: "Tất cả",
+                    fTit: "Hạng mục",
+                    fMine: "Của tôi",
+                    search: "Tìm người chơi",
+                    colR: "Hạng",
+                    colP: "Người chơi",
+                    colPts: "Điểm",
+                    colN: "Số giải",
+                    colF: "Phong độ",
+                    colD: "Thay đổi",
+                    capS: "Bảng xếp hạng mùa 1",
+                    none: "Không tìm thấy người chơi nào.",
+                    tnT: "Giải đấu",
+                    tUp: "Sắp diễn ra",
+                    tLive: "Đang diễn ra",
+                    tEnd: "Đã kết thúc",
+                    aChips: "Lọc theo thể thức",
+                    cAll: "Tất cả",
+                    liveB: "TRỰC TIẾP",
+                    showRes: "Xem kết quả",
+                    hideRes: "Thu gọn",
+                    resT: "Kết quả trực tiếp",
+                    colSc: "Điểm Lichess",
+                    colEa: "Điểm nhận được",
+                    capT: "Kết quả giải Blitz Arena giữa tuần",
+                    ago: (n) => `cập nhật ${n} giây trước`,
+                    cond: "Điều kiện",
+                    c1: "Chỉ dành cho thành viên đội",
+                    c2: "Tài khoản Lichess từ 30 ngày trở lên",
+                    winner: "Vô địch",
+                    noT: "Chưa có giải nào ở mục này.",
+                    verified: "Đã xác thực Lichess",
+                    lp: "Xem hồ sơ Lichess",
+                    rkT: "Hạng mùa giải",
+                    trend: (n) =>
+                        n > 0
+                            ? `Tăng ${n} hạng so với hôm qua`
+                            : n < 0
+                              ? `Giảm ${-n} hạng so với hôm qua`
+                              : "Không đổi so với hôm qua",
+                    tlT: "Kết quả các giải",
+                    tlR: "Chỉ 8 kết quả tốt nhất được tính điểm.",
+                    tourn: (n) => `Giải số ${n}`,
+                    rankN: (n) => `Hạng ${n}`,
+                    cnt: "Tính điểm",
+                    nc: "Không tính",
+                    trT: "Tủ cúp",
+                    trE: "Chưa có cúp. Hoàn thành mùa giải để nhận huy chương đầu tiên.",
+                    sT: "Tham gia mùa giải",
+                    s1: "Đăng nhập",
+                    s2: "Điều kiện",
+                    s3: "Thể lệ",
+                    s4: "Vào đội",
+                    j0t: "Đăng nhập với Lichess",
+                    j0p: "Bạn sẽ được chuyển sang Lichess để cấp quyền đọc hồ sơ công khai.",
+                    j0n: "Chúng tôi không bao giờ hỏi mật khẩu Lichess của bạn.",
+                    j0b: "Đăng nhập với Lichess",
+                    j1t: "Kiểm tra điều kiện",
+                    j1p: "Đang đối chiếu tài khoản với điều kiện của mùa giải.",
+                    k1: "Tuổi tài khoản từ 30 ngày",
+                    k1d: "Tài khoản 412 ngày tuổi",
+                    k2: "Ít nhất 20 ván xếp hạng",
+                    k2d: "318 ván đã chơi",
+                    k3: "Tình trạng tài khoản",
+                    k3d: "Bình thường, không vi phạm",
+                    chk: "Đang kiểm tra…",
+                    cont: "Tiếp tục",
+                    j2t: "Đồng ý thể lệ",
+                    j2h: "Cuộn đến cuối để đồng ý",
+                    j2ok: "Bạn đã đọc đến cuối.",
+                    agree: "Tôi đồng ý",
+                    termsL: "Thể lệ mùa giải",
+                    terms: [
+                        "Mùa giải kéo dài đến thời điểm hiển thị trên đồng hồ đếm ngược. Kết quả cuối cùng được công bố sau khi thẩm định.",
+                        "Chỉ các giải do ban tổ chức đăng trên Lichess và chơi bằng tài khoản đã xác thực được tính điểm.",
+                        "Điểm mùa giải là tổng 8 kết quả tốt nhất của mỗi người chơi.",
+                        "Mỗi người chơi chỉ được dùng một tài khoản. Hành vi gian lận dẫn đến loại khỏi bảng xếp hạng.",
+                        "Ban tổ chức có thể điều chỉnh điểm khi phát hiện lỗi đồng bộ và sẽ ghi lại lý do.",
+                        "Dữ liệu hồ sơ công khai trên Lichess được dùng để hiển thị bảng xếp hạng.",
+                    ],
+                    j3t: "Vào đội Lichess",
+                    j3p: "Đội: Học Vui Chess (mẫu)",
+                    pend: "Đang chờ duyệt",
+                    done: "Đã tham gia",
+                    finish: "Xong",
+                    waiting: "Đang chờ…",
+                    tJoin: "Bạn đã tham gia mùa giải.",
+                    tRules: "Trang luật thi sẽ có trong bản chính thức.",
+                    d: "ngày",
+                    h: "giờ",
+                },
+                en: {
+                    skip: "Skip to content",
+                    brand: "Học Vui Chess",
+                    aHome: "Học Vui Chess, home",
+                    aNav: "Main navigation",
+                    aLang: "Switch language to Vietnamese",
+                    aTheme: "Toggle light or dark theme",
+                    close: "Close",
+                    nHome: "Home",
+                    nStand: "Standings",
+                    nTourn: "Tournaments",
+                    nMe: "Me",
+                    nSpon: "Sponsors",
+                    rules: "View rules",
+                    privacy: "Privacy",
+                    stale: "Data updated 4 minutes ago. Trying to reconnect to Lichess.",
+                    eyebrow: "Season 1 · Live",
+                    h1a: "Học Vui",
+                    h1b: "Chess League",
+                    endsIn: "Ends in",
+                    ud: "days",
+                    uh: "hours",
+                    um: "min",
+                    us: "sec",
+                    prog: "Season progress",
+                    join: "Join the season",
+                    play: "Play on Lichess",
+                    srCd: (d, h, m) => `${d} days ${h} hours ${m} minutes left`,
+                    podT: "Podium",
+                    tmp: "Provisional",
+                    pts: "pts",
+                    liveT: "Live standings",
+                    viewAll: "See all",
+                    prizeT: "Prizes",
+                    prizeS: "Top 3 receive trophies",
+                    p1: "Champion",
+                    p2: "Runner-up",
+                    p3: "Third place",
+                    you: "You",
+                    rankW: "Rank",
+                    nT: (n) => `${n} events`,
+                    up: (n) => `Up ${n} places`,
+                    dn: (n) => `Down ${n} places`,
+                    eq: "No change",
+                    forYou: "Next for you",
+                    startsIn: "Starts in",
+                    endsL: "Time left",
+                    players: (n) => `${n} players`,
+                    enterL: "Open on Lichess",
+                    enter: "Enter",
+                    upT: "Upcoming tournaments",
+                    howT: "How it works",
+                    h1t: "Sign in with Lichess",
+                    h1d: "Link your account with OAuth. No password needed.",
+                    h2t: "Join the team and register",
+                    h2d: "Join the season team on Lichess and sign up.",
+                    h3t: "Play and climb",
+                    h3d: "Your 8 best results count toward your points.",
+                    sponT: "Sponsors",
+                    sponsored: "Sponsored",
+                    mainSp: "Title sponsor",
+                    tag: "Backing Vietnamese chess",
+                    hvV: "Platform owner and title sponsor of the season.",
+                    hvB: "Explore Học Vui",
+                    gold: "Gold sponsors",
+                    silver: "Silver sponsors",
+                    bronze: "Bronze sponsors",
+                    sample: (l) => `Sample sponsor ${l}`,
+                    blurb: "Short sponsor description (sample content).",
+                    chT: "Previous champions",
+                    chE: "No champions yet. The first name appears when season 1 ends.",
+                    hvLink: "Học Vui",
+                    disc: "Not affiliated with Lichess. Lichess belongs to its respective owners.",
+                    demo: "Demo: stale data",
+                    stT: "Standings",
+                    seasonEnds: "Season 1 ends in",
+                    aFilter: "Filter",
+                    fAll: "All",
+                    fTit: "Titled",
+                    fMine: "Mine",
+                    search: "Search players",
+                    colR: "Rank",
+                    colP: "Player",
+                    colPts: "Points",
+                    colN: "Events",
+                    colF: "Form",
+                    colD: "Change",
+                    capS: "Season 1 standings",
+                    none: "No players found.",
+                    tnT: "Tournaments",
+                    tUp: "Upcoming",
+                    tLive: "Live",
+                    tEnd: "Finished",
+                    aChips: "Filter by format",
+                    cAll: "All",
+                    liveB: "LIVE",
+                    showRes: "View results",
+                    hideRes: "Collapse",
+                    resT: "Live results",
+                    colSc: "Lichess score",
+                    colEa: "Points earned",
+                    capT: "Midweek Blitz Arena results",
+                    ago: (n) => `updated ${n} seconds ago`,
+                    cond: "Requirements",
+                    c1: "Team members only",
+                    c2: "Lichess account at least 30 days old",
+                    winner: "Winner",
+                    noT: "No tournaments in this list.",
+                    verified: "Lichess verified",
+                    lp: "View Lichess profile",
+                    rkT: "Season rank",
+                    trend: (n) =>
+                        n > 0
+                            ? `Up ${n} since yesterday`
+                            : n < 0
+                              ? `Down ${-n} since yesterday`
+                              : "No change since yesterday",
+                    tlT: "Tournament results",
+                    tlR: "Only your 8 best results count.",
+                    tourn: (n) => `Tournament ${n}`,
+                    rankN: (n) => `Rank ${n}`,
+                    cnt: "Counted",
+                    nc: "Not counted",
+                    trT: "Trophy shelf",
+                    trE: "No trophies yet. Finish a season to earn your first medal.",
+                    sT: "Join the season",
+                    s1: "Sign in",
+                    s2: "Checks",
+                    s3: "Rules",
+                    s4: "Team",
+                    j0t: "Sign in with Lichess",
+                    j0p: "You will be sent to Lichess to allow read access to your public profile.",
+                    j0n: "We never ask for your Lichess password.",
+                    j0b: "Sign in with Lichess",
+                    j1t: "Checking requirements",
+                    j1p: "Matching your account against the season requirements.",
+                    k1: "Account older than 30 days",
+                    k1d: "Account is 412 days old",
+                    k2: "At least 20 rated games",
+                    k2d: "318 games played",
+                    k3: "Account standing",
+                    k3d: "Good standing, no violations",
+                    chk: "Checking…",
+                    cont: "Continue",
+                    j2t: "Accept the rules",
+                    j2h: "Scroll to the end to accept",
+                    j2ok: "You reached the end.",
+                    agree: "I agree",
+                    termsL: "Season rules",
+                    terms: [
+                        "The season runs until the time shown on the countdown. Final results are published after review.",
+                        "Only tournaments posted by the organisers on Lichess and played with a verified account earn points.",
+                        "Season points are the sum of each player's 8 best results.",
+                        "Each player may use one account. Cheating leads to removal from the standings.",
+                        "Organisers may adjust points when a sync error is found and will record the reason.",
+                        "Public Lichess profile data is used to display the standings.",
+                    ],
+                    j3t: "Join the Lichess team",
+                    j3p: "Team: Học Vui Chess (sample)",
+                    pend: "Awaiting approval",
+                    done: "Joined",
+                    finish: "Done",
+                    waiting: "Waiting…",
+                    tJoin: "You joined the season.",
+                    tRules: "The rules page ships with the real portal.",
+                    d: "d",
+                    h: "h",
+                },
+            };
+            let lang = "vi";
+            try {
+                lang = localStorage.getItem("ca-lang") === "en" ? "en" : "vi";
+            } catch (e) {}
+            const t = (k, ...a) => {
+                const v = L[lang][k] ?? L.vi[k] ?? k;
+                return typeof v === "function" ? v(...a) : v;
+            };
+            const ic = (n, c = "") =>
+                `<svg class="i ${c}" aria-hidden="true"><use href="#i-${n}"/></svg>`;
+            const pad = (n) => String(n).padStart(2, "0");
+            /* data */
+            const NM = [
+                "minh_anh_chess",
+                "hoangnam88",
+                "tuananh.fm",
+                "linhdan_2k",
+                "baoquoc_cm",
+                "thanhson",
+                "ngocmai",
+                "duykhanh_nm",
+                "phuongthao",
+                "quanghuy",
+                "hieu_rook",
+                "kimngan",
+                "vietphong",
+                "hocsinh_demo",
+                "gia_bao07",
+                "minhchau",
+                "datcao_cm",
+                "anhthu",
+                "khoa_pawn",
+                "hungdung",
+                "thuyvan",
+                "lamphong",
+                "nhatminh",
+                "bichngoc",
+                "tienphat",
+            ];
+            const TT = {
+                0: "FM",
+                1: "CM",
+                2: "NM",
+                4: "CM",
+                7: "NM",
+                9: "CM",
+                15: "NM",
+            };
+            const PT = [
+                1840, 1812, 1795, 1761, 1748, 1702, 1690, 1655, 1630, 1611,
+                1588, 1570, 1552, 1531, 1509, 1488, 1460, 1437, 1412, 1390,
+                1361, 1330, 1298, 1260, 1215,
+            ];
+            const PL = [
+                12, 12, 11, 12, 10, 11, 9, 12, 10, 9, 10, 8, 9, 10, 9, 7, 8, 7,
+                6, 7, 5, 6, 4, 5, 3,
+            ];
+            const DL = [
+                2, 0, -1, 1, 3, -2, 0, 1, -1, 0, 2, 0, -3, 1, 0, 0, 1, -1, 0, 2,
+                0, -1, 0, 1, 0,
+            ];
+            const ME = 13;
+            const P = NM.map((name, i) => ({
+                name,
+                title: TT[i] || "",
+                pts: PT[i],
+                played: PL[i],
+                d: DL[i],
+                you: i === ME,
+                seed: i + 1,
+            }));
+            const TN = [
+                {
+                    id: 1,
+                    k: "up",
+                    n: ["Blitz tối thứ Sáu", "Friday night Blitz"],
+                    tc: "3+2",
+                    cat: "Blitz",
+                    f: "Arena",
+                    p: 128,
+                    s: 8040,
+                },
+                {
+                    id: 2,
+                    k: "up",
+                    n: ["Bullet chớp nhoáng", "Bullet rush"],
+                    tc: "1+0",
+                    cat: "Bullet",
+                    f: "Arena",
+                    p: 86,
+                    s: 30600,
+                },
+                {
+                    id: 3,
+                    k: "up",
+                    n: ["Rapid Chủ nhật", "Sunday Rapid"],
+                    tc: "10+5",
+                    cat: "Rapid",
+                    f: "Swiss",
+                    p: 64,
+                    s: 118800,
+                },
+                {
+                    id: 4,
+                    k: "up",
+                    n: ["Blitz đêm khuya", "Late-night Blitz"],
+                    tc: "5+0",
+                    cat: "Blitz",
+                    f: "Arena",
+                    p: 97,
+                    s: 190000,
+                },
+                {
+                    id: 5,
+                    k: "up",
+                    n: ["Rapid buổi sáng", "Morning Rapid"],
+                    tc: "15+10",
+                    cat: "Rapid",
+                    f: "Swiss",
+                    p: 48,
+                    s: 260000,
+                },
+                {
+                    id: 6,
+                    k: "live",
+                    n: ["Blitz Arena giữa tuần", "Midweek Blitz Arena"],
+                    tc: "3+2",
+                    cat: "Blitz",
+                    f: "Arena",
+                    p: 214,
+                    s: 2280,
+                },
+                {
+                    id: 7,
+                    k: "end",
+                    n: ["Rapid cuối tuần", "Weekend Rapid"],
+                    tc: "10+0",
+                    cat: "Rapid",
+                    f: "Swiss",
+                    p: 72,
+                    w: "minh_anh_chess",
+                    a: ["hôm qua", "yesterday"],
+                },
+                {
+                    id: 8,
+                    k: "end",
+                    n: ["Blitz thứ Tư", "Wednesday Blitz"],
+                    tc: "3+0",
+                    cat: "Blitz",
+                    f: "Arena",
+                    p: 151,
+                    w: "hoangnam88",
+                    a: ["3 ngày trước", "3 days ago"],
+                },
+                {
+                    id: 9,
+                    k: "end",
+                    n: ["Bullet khởi động", "Bullet warm-up"],
+                    tc: "1+0",
+                    cat: "Bullet",
+                    f: "Arena",
+                    p: 93,
+                    w: "tuananh.fm",
+                    a: ["5 ngày trước", "5 days ago"],
+                },
+                {
+                    id: 10,
+                    k: "end",
+                    n: ["Rapid khai mạc", "Opening Rapid"],
+                    tc: "15+10",
+                    cat: "Rapid",
+                    f: "Swiss",
+                    p: 58,
+                    w: "linhdan_2k",
+                    a: ["1 tuần trước", "1 week ago"],
+                },
+            ];
+            const RES = [
+                [12, "3+2", 2, 240],
+                [11, "5+0", 5, 190],
+                [10, "10+5", 1, 260],
+                [9, "3+2", 14, 70],
+                [8, "1+0", 8, 86],
+                [7, "3+2", 3, 215],
+                [6, "5+0", 6, 175],
+                [5, "10+0", 4, 205],
+                [4, "3+2", 22, 52],
+                [3, "3+2", 7, 160],
+            ];
+            const tn = (x) => x.n[lang === "vi" ? 0 : 1];
+            /* helpers */
+            const hue = (s) => {
+                let h = 0;
+                for (const c of s) h = (h * 31 + c.charCodeAt(0)) % 360;
+                return h;
+            };
+            const av = (name, s) => {
+                const h = hue(name);
+                return `<span class="av" style="--s:${s}px;background:linear-gradient(135deg,hsl(${h} 62% 42%),hsl(${(h + 40) % 360} 62% 30%))" aria-hidden="true">${name[0].toUpperCase()}</span>`;
+            };
+            const dn = (p) => (p.you ? t("you") : p.name);
+            const chipT = (p) =>
+                p.title ? `<span class="tt ${p.title}">${p.title}</span>` : "";
+            const medal = (r) =>
+                r <= 3
+                    ? `<span class="md m${r}" role="img" aria-label="${t("rankW")} ${r}">${r}</span>`
+                    : `<span class="rn">${r}</span>`;
+            const delta = (d) =>
+                d > 0
+                    ? `<span class="dl up"><i aria-hidden="true">▲</i>${d}<span class="sr">${t("up", d)}</span></span>`
+                    : d < 0
+                      ? `<span class="dl dn"><i aria-hidden="true">▼</i>${-d}<span class="sr">${t("dn", -d)}</span></span>`
+                      : `<span class="dl eq"><i aria-hidden="true">–</i><span class="sr">${t("eq")}</span></span>`;
+            const spark = (v, w = 64, h = 24, inv) => {
+                const mn = Math.min(...v),
+                    mx = Math.max(...v),
+                    r = mx - mn || 1;
+                const pts = v.map((x, i) => {
+                    let y = (x - mn) / r;
+                    if (!inv) y = 1 - y;
+                    return [
+                        ((i * (w - 6)) / (v.length - 1) + 3).toFixed(1),
+                        (y * (h - 8) + 4).toFixed(1),
+                    ];
+                });
+                const l = pts[pts.length - 1];
+                return `<svg class="spk" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" aria-hidden="true"><polyline fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" points="${pts.map((p) => p.join(",")).join(" ")}"/><circle cx="${l[0]}" cy="${l[1]}" r="2.6" fill="currentColor"/></svg>`;
+            };
+            const form = (p) =>
+                spark(
+                    Array.from(
+                        { length: 8 },
+                        (_, i) =>
+                            50 + 30 * Math.sin(p.seed * 2.3 + i * 1.1) + i * 3,
+                    ),
+                );
+            let moved = new Set();
+            const row = (p, i, sp) =>
+                `<li class="row${sp ? " sp5" : ""}${p.you ? " me" : ""}${moved.has(p.name) ? " moved" : ""}"><span class="rk">${medal(i + 1)}</span>${av(p.name, 40)}<span class="nm"><b><span class="t">${dn(p)}</span>${chipT(p)}</b><small>${p.you ? "@" + p.name + " · " : ""}${t("nT", p.played)}</small></span>${sp ? `<span class="sp-c">${form(p)}</span>` : ""}<span class="pt"><b>${p.pts}</b>${delta(p.d)}</span></li>`;
+            /* renders */
+            function rPod() {
+                const o = [
+                    [1, "p2"],
+                    [0, "p1"],
+                    [2, "p3"],
+                ];
+                $("#pod").innerHTML = o
+                    .map(([i, c]) => {
+                        const p = P[i];
+                        return `<div class="pc ${c}">${i === 0 ? `<span class="tr">${ic("trophy")}</span>` : ""}${av(p.name, i === 0 ? 68 : 52)}<b>${p.name}</b><span class="pp num">${p.pts}</span><small>${t("pts")}</small><div class="ped" aria-label="${t("rankW")} ${i + 1}">${i + 1}</div></div>`;
+                    })
+                    .join("");
+            }
+            function rTop() {
+                $("#top10").innerHTML = P.slice(0, 10)
+                    .map((p, i) => row(p, i))
+                    .join("");
+                $("#pin").innerHTML =
+                    `<div class="dots" aria-hidden="true">···</div><ol class="list">${row(P[ME], ME)}</ol>`;
+            }
+            function tcard(x) {
+                const lv = x.k === "live";
+                return `<article class="card tc${lv ? " wide" : ""}"><div class="tc-h"><h3>${tn(x)}</h3>${lv ? `<span class="live-b"><i class="dot"></i>${t("liveB")}</span>` : ""}</div><div class="chips-r"><span class="chip">${x.tc}</span><span class="chip">${x.cat}</span><span class="chip">${x.f}</span></div>${x.k === "end" ? `<p class="win">${ic("crown")}<span>${t("winner")}: <b>${x.w}</b> · ${x.a[lang === "vi" ? 0 : 1]}</span></p>` : ""}<div class="meta"><span>${ic("users")}${t("players", x.p)}</span>${x.k === "end" ? "" : `<span>${ic("timer")}${t(lv ? "endsL" : "startsIn")} <b class="num" data-cd="${x.s}"></b></span>`}</div>${x.k === "end" ? "" : `<a class="btn btn-p" href="https://lichess.org/tournament" target="_blank" rel="noopener noreferrer">${t(lv ? "enterL" : "enter")}${ic("ext")}</a>`}${lv ? detail() : ""}</article>`;
+            }
+            let open6 = true;
+            function detail() {
+                const rows = P.slice(0, 8)
+                    .map(
+                        (p, i) =>
+                            `<tr${p.you ? ' class="me"' : ""}><td class="num">${i + 1}</td><td><div class="pl">${av(p.name, 32)}<span>${p.name}</span></div></td><td class="num tr-r">${52 - i * 3}</td><td class="num tr-r">+${[40, 32, 26, 22, 18, 15, 12, 10][i]}</td></tr>`,
+                    )
+                    .join("");
+                return `<button type="button" class="exp" id="exp" aria-expanded="${open6}" aria-controls="det">${ic("chev")}${t(open6 ? "hideRes" : "showRes")}</button><div class="det" id="det"${open6 ? "" : " hidden"}><h4>${t("resT")}</h4><div class="tblw"><table><caption class="sr">${t("capT")}</caption><thead><tr><th scope="col">${t("colR")}</th><th scope="col">${t("colP")}</th><th scope="col" class="tr-r">${t("colSc")}</th><th scope="col" class="tr-r">${t("colEa")}</th></tr></thead><tbody>${rows}</tbody></table></div><p class="age"><i class="dot"></i><span data-age></span></p><h4>${t("cond")}</h4><ul class="cond"><li>${ic("check")}${t("c1")}</li><li>${ic("check")}${t("c2")}</li></ul><a class="btn btn-p full" href="https://lichess.org/tournament" target="_blank" rel="noopener noreferrer">${t("play")}${ic("ext")}</a></div>`;
+            }
+            function rNext() {
+                const x = TN[0];
+                $("#next").innerHTML =
+                    `<p class="eyl">${t("forYou")}</p><h2 id="hNext" style="margin-top:4px">${tn(x)}</h2><div class="chips-r"><span class="chip">${x.tc}</span><span class="chip">${x.cat}</span><span class="chip">${x.f}</span></div><p class="eyl" style="margin-top:14px">${t("startsIn")}</p><div class="big">${ic("timer")}<span class="num" data-cd="${x.s}"></span></div><div class="meta"><span>${ic("users")}${t("players", x.p)}</span></div><a class="btn btn-p full" href="https://lichess.org/tournament" target="_blank" rel="noopener noreferrer">${t("enterL")}${ic("ext")}</a>`;
+            }
+            function rUp() {
+                $("#upc").innerHTML = TN.filter((x) => x.k === "up" && x.id > 1)
+                    .map((x) => tcard(x))
+                    .join("");
+            }
+            function rHow() {
+                $("#how").innerHTML = [
+                    ["user", 1],
+                    ["users", 2],
+                    ["swords", 3],
+                ]
+                    .map(
+                        ([i, n]) =>
+                            `<li><span class="hi">${ic(i)}</span><div><b>${n}. ${t("h" + n + "t")}</b><p>${t("h" + n + "d")}</p></div></li>`,
+                    )
+                    .join("");
+            }
+            const mono = (l, h, sh) => {
+                const f = `hsl(${h} 55% 38%)`,
+                    s =
+                        sh % 3 === 0
+                            ? `<rect width="40" height="40" rx="10" fill="${f}"/>`
+                            : sh % 3 === 1
+                              ? `<circle cx="20" cy="20" r="20" fill="${f}"/>`
+                              : `<path d="M20 0l18 10v20L20 40 2 30V10z" fill="${f}"/>`;
+                return `<svg width="40" height="40" viewBox="0 0 40 40" aria-hidden="true">${s}<text x="20" y="27" text-anchor="middle" font-size="20" font-weight="800" fill="#fff" font-family="Inter,system-ui,sans-serif">${l}</text></svg>`;
+            };
+            function rSpon() {
+                const lk =
+                    'href="https://example.com" target="_blank" rel="sponsored noopener noreferrer"';
+                const sc = (l, i, h) =>
+                    `<a class="sc" ${lk}><span class="plate">${mono(l, h, i)}</span><span><b>${t("sample", l)}</b><small>${t("blurb")}</small></span></a>`;
+                $("#spon").innerHTML =
+                    `<div class="ts"><div class="ts-in"><div><div class="ts-h"><svg class="logo" width="72" height="72" role="img" aria-label="Học Vui"><use href="#logo"/></svg><div><span class="tag" style="color:var(--accent);border-color:var(--gold)">${ic("crown")}&nbsp;${t("mainSp")}</span><h3>Học Vui</h3></div></div><p style="margin-top:12px"><b style="color:var(--text)">${t("tag")}.</b> ${t("hvV")}</p></div><a class="btn btn-p" href="https://www.hocvui.org/" target="_blank" rel="sponsored noopener noreferrer">${t("hvB")}${ic("ext")}</a></div></div>
+<p class="tier g">${t("gold")}</p><div class="sg g2">${sc("A", 0, 210) + sc("B", 1, 30)}</div>
+<p class="tier">${t("silver")}</p><div class="sg g3">${sc("C", 2, 160) + sc("D", 0, 280) + sc("E", 1, 340)}</div>
+<p class="tier">${t("bronze")}</p><div class="sg bz">${["F", "G", "H", "I", "J", "K"].map((l, i) => `<a class="bzp" ${lk}>${mono(l, [10, 190, 260, 45, 320, 130][i], i)}<span>${t("sample", l)}</span></a>`).join("")}</div>`;
+            }
+            /* standings */
+            let seg = "all",
+                q = "",
+                sort = { k: "pts", dir: -1 };
+            function rStand() {
+                $("#seg").innerHTML = [
+                    ["all", "fAll"],
+                    ["titled", "fTit"],
+                    ["mine", "fMine"],
+                ]
+                    .map(
+                        ([k, l]) =>
+                            `<button type="button" aria-pressed="${seg === k}" data-seg="${k}">${t(l)}</button>`,
+                    )
+                    .join("");
+                let list = P.map((p, i) => ({ p, r: i + 1 }));
+                if (seg === "titled") list = list.filter((x) => x.p.title);
+                if (seg === "mine")
+                    list = list.filter((x) => Math.abs(x.r - 1 - ME) <= 2);
+                if (q)
+                    list = list.filter(
+                        (x) =>
+                            x.p.name.includes(q) ||
+                            (x.p.you && t("you").toLowerCase().includes(q)),
+                    );
+                $("#stM").innerHTML =
+                    list.map((x) => row(x.p, x.r - 1, 1)).join("") ||
+                    `<li class="empty">${t("none")}</li>`;
+                const k = sort.k;
+                list = [...list].sort((a, b) =>
+                    k === "name"
+                        ? a.p.name.localeCompare(b.p.name) * sort.dir
+                        : k === "rank"
+                          ? (a.r - b.r) * sort.dir
+                          : (a.p[k] - b.p[k]) * sort.dir || a.r - b.r,
+                );
+                const th = (key, l, cls = "") =>
+                    `<th scope="col" class="${cls}"${sort.k === key ? ` aria-sort="${sort.dir > 0 ? "ascending" : "descending"}"` : ""}><button type="button" data-sort="${key}">${t(l)}${sort.k === key ? (sort.dir > 0 ? " ▲" : " ▼") : ""}</button></th>`;
+                $("#stD").innerHTML =
+                    `<caption class="sr">${t("capS")}</caption><thead><tr>${th("rank", "colR")}${th("name", "colP")}${th("pts", "colPts", "tr-r")}${th("played", "colN", "tr-r")}<th scope="col">${t("colF")}</th><th scope="col">${t("colD")}</th></tr></thead><tbody>${list.map(({ p, r }) => `<tr class="${p.you ? "me" : ""}${moved.has(p.name) ? " moved" : ""}"><td class="rk" style="display:table-cell;text-align:center">${medal(r)}</td><td><div class="pl">${av(p.name, 36)}<span class="nm"><b><span class="t">${dn(p)}</span>${chipT(p)}</b></span></div></td><td class="num tr-r"><b>${p.pts}</b></td><td class="num tr-r">${p.played}</td><td>${form(p)}</td><td>${delta(p.d)}</td></tr>`).join("") || `<tr><td colspan="6" class="empty">${t("none")}</td></tr>`}</tbody>`;
+            }
+            /* tournaments */
+            let tab = "up",
+                cat = "all";
+            function rTn() {
+                $("#tnTabs").innerHTML = [
+                    ["up", "tUp"],
+                    ["live", "tLive"],
+                    ["end", "tEnd"],
+                ]
+                    .map(
+                        ([k, l]) =>
+                            `<button type="button" role="tab" id="tab-${k}" aria-selected="${tab === k}" data-tab="${k}">${t(l)}</button>`,
+                    )
+                    .join("");
+                $("#tnChips").innerHTML = ["all", "Bullet", "Blitz", "Rapid"]
+                    .map(
+                        (c) =>
+                            `<button type="button" aria-pressed="${cat === c}" data-cat="${c}">${c === "all" ? t("cAll") : c}</button>`,
+                    )
+                    .join("");
+                $("#tnList").setAttribute("aria-labelledby", "tab-" + tab);
+                const l = TN.filter(
+                    (x) => x.k === tab && (cat === "all" || x.cat === cat),
+                );
+                $("#tnList").innerHTML =
+                    l.map((x) => tcard(x)).join("") ||
+                    `<div class="empty card wide">${t("noT")}</div>`;
+            }
+            /* profile */
+            function rProf() {
+                const me = P[ME],
+                    sorted = RES.map((r) => r[3]).sort((a, b) => b - a),
+                    th = sorted[7];
+                $("#prof").innerHTML =
+                    `<div class="pgrid"><div class="pcol"><section class="card pid">${av(me.name, 88)}<h1>${t("you")}</h1><p class="muted">@${me.name}</p><span class="chip ok">${ic("check")}${t("verified")}</span><div class="rat">${[
+                        ["Bullet", 1720],
+                        ["Blitz", 1865],
+                        ["Rapid", 1802],
+                    ]
+                        .map(
+                            ([k, v]) =>
+                                `<div class="rc"><span>${k}</span><b class="num">${v}</b></div>`,
+                        )
+                        .join(
+                            "",
+                        )}</div><a class="btn btn-s" href="https://lichess.org/" target="_blank" rel="noopener noreferrer">${t("lp")}${ic("ext")}</a></section>
+<section class="card"><p class="eyl">${t("rkT")}</p><div class="rkc"><div><div class="bg num">#${ME + 1}</div><b class="num">${me.pts}</b> <span class="muted">${t("pts")}</span></div><div>${spark([19, 18, 18, 17, 16, 15, ME + 1], 96, 40, true)}</div></div><p style="margin-top:8px">${delta(me.d)} <span class="muted">${t("trend", me.d)}</span></p></section></div>
+<div class="pcol"><section class="card"><div class="sh"><h2>${t("tlT")}</h2></div><p class="muted" style="font-size:14px;margin-top:-8px">${t("tlR")}</p><ol>${RES.map(
+                        ([n, tc, r, p]) => {
+                            const c = p >= th;
+                            return `<li class="tl ${c ? "" : "nc"}"><span class="tn">#${n}</span><span class="tb"><b>${t("tourn", n)}</b><small>${tc} · ${t("rankN", r)}</small></span><span class="tp"><b class="num">+${p}</b><span class="chip${c ? " ok" : ""}">${c ? ic("check") : ""}${t(c ? "cnt" : "nc")}</span></span></li>`;
+                        },
+                    ).join("")}</ol></section>
+<section class="card"><div class="sh"><h2>${t("trT")}</h2></div><div class="shelf" aria-hidden="true">${[1, 2, 3].map((n) => `<svg viewBox="0 0 48 56"><path d="M14 2l6 16M34 2l-6 16"/><circle cx="24" cy="36" r="16"/><text x="24" y="41" text-anchor="middle">${n}</text></svg>`).join("")}</div><p class="muted" style="text-align:center;margin-top:12px">${t("trE")}</p></section></div></div>`;
+            }
+            /* hero cta */
+            let joined = false;
+            function rCta() {
+                const s = t(joined ? "play" : "join");
+                $("#heroCta").innerHTML = s + (joined ? ic("ext") : "");
+                $("#stkBtn").innerHTML = s + (joined ? ic("ext") : "");
+            }
+            function cta() {
+                if (joined)
+                    window.open(
+                        "https://lichess.org/",
+                        "_blank",
+                        "noopener,noreferrer",
+                    );
+                else openSheet(document.activeElement);
+            }
+            /* i18n */
+            function applyI18n() {
+                document.documentElement.lang = lang;
+                $$("[data-i]").forEach((e) => (e.textContent = t(e.dataset.i)));
+                $$("[data-ia]").forEach((e) =>
+                    e.setAttribute("aria-label", t(e.dataset.ia)),
+                );
+                $$("[data-ip]").forEach(
+                    (e) => (e.placeholder = t(e.dataset.ip)),
+                );
+                $("#langTxt").textContent = lang === "vi" ? "EN" : "VI";
+            }
+            function renderAll() {
+                applyI18n();
+                rPod();
+                rTop();
+                rNext();
+                rUp();
+                rHow();
+                rSpon();
+                rStand();
+                rTn();
+                rProf();
+                rCta();
+                if (!$("#sheet").hidden) rs();
+                tick(true);
+            }
+            /* time */
+            const T0 = performance.now(),
+                END = 83 * 86400 + 6 * 3600 + 27 * 60 + 14,
+                el = () => (performance.now() - T0) / 1000;
+            let lastMin = -1;
+            const fmt = (r) => {
+                const d = Math.floor(r / 86400),
+                    h = Math.floor((r % 86400) / 3600),
+                    m = Math.floor((r % 3600) / 60);
+                return d > 0
+                    ? `${d} ${t("d")} ${h} ${t("h")}`
+                    : `${pad(h)}:${pad(m)}:${pad(r % 60)}`;
+            };
+            function tick(force) {
+                const e = el(),
+                    r = Math.max(0, Math.floor(END - e)),
+                    v = [
+                        Math.floor(r / 86400),
+                        Math.floor((r % 86400) / 3600),
+                        Math.floor((r % 3600) / 60),
+                        r % 60,
+                    ];
+                $$(".tile .n").forEach((n, i) => {
+                    const s = pad(v[i]);
+                    if (n.textContent !== s) {
+                        n.textContent = s;
+                        n.classList.remove("flip");
+                        void n.offsetWidth;
+                        n.classList.add("flip");
+                    }
+                });
+                const mk = v[0] * 1440 + v[1] * 60 + v[2];
+                if (force || mk !== lastMin) {
+                    lastMin = mk;
+                    $("#srCd").textContent = t("srCd", v[0], v[1], v[2]);
+                }
+                $("#cdSum").textContent =
+                    `${v[0]} ${t("d")} ${pad(v[1])} ${t("h")}`;
+                $$("[data-cd]").forEach((n) => {
+                    n.textContent = fmt(
+                        Math.max(0, Math.floor(+n.dataset.cd - e)),
+                    );
+                });
+                $$("[data-age]").forEach((n) => {
+                    n.textContent = t("ago", 12 + (Math.floor(e) % 48));
+                });
+            }
+            /* routing */
+            const VIEWS = ["home", "standings", "tournaments", "profile"];
+            let view = "home",
+                heroVis = true;
+            const reduce = matchMedia("(prefers-reduced-motion:reduce)");
+            function vt(fn, kind) {
+                if (!document.startViewTransition || reduce.matches) {
+                    fn();
+                    return;
+                }
+                const d = document.documentElement;
+                d.dataset.vt = kind;
+                const tr = document.startViewTransition(fn);
+                tr.finished.finally(() => {
+                    delete d.dataset.vt;
+                });
+            }
+            if (document.startViewTransition)
+                document.documentElement.setAttribute("data-vt-ok", "");
+            let routed = false;
+            function route() {
+                const h = location.hash.slice(1),
+                    nv = VIEWS.includes(h) ? h : "home";
+                const swap = () => {
+                    view = nv;
+                    $$(".view").forEach(
+                        (e) => (e.hidden = e.dataset.v !== view),
+                    );
+                    $$("[data-nav]").forEach((a) => {
+                        if (a.dataset.nav === view)
+                            a.setAttribute("aria-current", "page");
+                        else a.removeAttribute("aria-current");
+                    });
+                    window.scrollTo({ top: 0, behavior: "instant" });
+                    stk();
+                };
+                if (routed && nv !== view) vt(swap, "nav");
+                else swap();
+                routed = true;
+            }
+            const stk = () =>
+                $("#stk").classList.toggle("show", view === "home" && !heroVis);
+            /* toast */
+            let tt;
+            function hideToast() {
+                const e = $(".toast");
+                if (!e) return;
+                e.classList.add("out");
+                setTimeout(() => {
+                    if (e.parentNode) e.parentNode.removeChild(e);
+                }, 180);
+            }
+            function toast(m) {
+                clearTimeout(tt);
+                $("#toastBox").innerHTML =
+                    `<button type="button" class="toast">${m}</button>`;
+                $(".toast").onclick = hideToast;
+                tt = setTimeout(hideToast, 4000);
+            }
+            /* join sheet */
+            let S,
+                timers = [],
+                lastF;
+            const later = (f, ms) => timers.push(setTimeout(f, ms));
+            function openSheet(from) {
+                lastF = from;
+                S = { st: 0, ck: 0, acc: false, team: "idle" };
+                $("#sheet").classList.remove("closing");
+                $("#sheet").hidden = false;
+                document.body.style.overflow = "hidden";
+                rs();
+                $("#shPanel").focus();
+            }
+            function closeSheet() {
+                timers.forEach(clearTimeout);
+                timers = [];
+                const sh = $("#sheet");
+                document.body.style.overflow = "";
+                if (lastF && lastF.focus) lastF.focus();
+                if (reduce.matches) {
+                    sh.hidden = true;
+                    return;
+                }
+                sh.classList.add("closing");
+                setTimeout(() => {
+                    sh.hidden = true;
+                    sh.classList.remove("closing");
+                }, 220);
+            }
+            function rs() {
+                const stp = [1, 2, 3, 4]
+                    .map(
+                        (n) =>
+                            `<li class="stp ${n - 1 < S.st ? "done" : n - 1 === S.st ? "cur" : ""}"${n - 1 === S.st ? ' aria-current="step"' : ""}><span class="sc2"><span class="sb"></span></span><span class="sl">${n}. ${t("s" + n)}</span></li>`,
+                    )
+                    .join("");
+                let body = "",
+                    btn = "";
+                if (S.st === 0) {
+                    body = `<h3>${t("j0t")}</h3><p>${t("j0p")}</p><div class="note">${ic("info")}<span>${t("j0n")}</span></div>`;
+                    btn = `<button type="button" class="btn btn-p full" id="shGo">${t("j0b")}${ic("ext")}</button>`;
+                }
+                if (S.st === 1) {
+                    const it = [
+                        ["k1", "k1d"],
+                        ["k2", "k2d"],
+                        ["k3", "k3d"],
+                    ];
+                    body = `<h3>${t("j1t")}</h3><p>${t("j1p")}</p><ul class="ck">${it.map(([a, b], i) => `<li class="${i < S.ck ? "ok" : ""}"><span class="bx">${i < S.ck ? ic("check") : i === S.ck ? '<span class="spin"></span>' : ""}</span><span><b>${t(a)}</b>${i < S.ck ? `<small>${t(b)}</small>` : ""}</span></li>`).join("")}</ul>`;
+                    btn = `<button type="button" class="btn btn-p full" id="shGo"${S.ck < 3 ? " disabled" : ""}>${S.ck < 3 ? t("chk") : t("cont")}</button>`;
+                }
+                if (S.st === 2) {
+                    body = `<h3>${t("j2t")}</h3><div class="terms" id="terms" tabindex="0" role="region" aria-label="${t("termsL")}">${t(
+                        "terms",
+                    )
+                        .map((x) => `<p>${x}</p>`)
+                        .join("")}${t("terms")
+                        .map((x) => `<p>${x}</p>`)
+                        .join(
+                            "",
+                        )}</div><p id="hint" style="margin-top:8px;font-size:13px">${t(S.acc ? "j2ok" : "j2h")}</p>`;
+                    btn = `<button type="button" class="btn btn-p full" id="shGo"${S.acc ? "" : " disabled"}>${t("agree")}</button>`;
+                }
+                if (S.st === 3) {
+                    const d = S.team === "done";
+                    body = `<h3>${t("j3t")}</h3><p>${t("j3p")}</p><ul class="ck"><li class="${d ? "ok" : ""}"><span class="bx">${d ? ic("check") : '<span class="spin"></span>'}</span><b role="status">${t(d ? "done" : "pend")}</b></li></ul>`;
+                    btn = `<button type="button" class="btn btn-p full" id="shGo"${d ? "" : " disabled"}>${d ? t("finish") : t("waiting")}</button>`;
+                }
+                $("#shPanel").innerHTML =
+                    `<div class="grab"></div><div class="ph"><h2 id="shT">${t("sT")}</h2><button type="button" class="ib" id="shX" aria-label="${t("close")}">${ic("x")}</button></div><ol class="stepper">${stp}</ol><div class="pbody">${body}</div><div class="pf">${btn}</div>`;
+                $("#shX").onclick = closeSheet;
+                $("#shGo").onclick = go;
+                const tm = $("#terms");
+                if (tm) {
+                    const chk = () => {
+                        if (
+                            !S.acc &&
+                            tm.scrollTop + tm.clientHeight >=
+                                tm.scrollHeight - 4
+                        ) {
+                            S.acc = true;
+                            $("#shGo").disabled = false;
+                            $("#hint").textContent = t("j2ok");
+                        }
+                    };
+                    tm.addEventListener("scroll", chk);
+                }
+            }
+            function go() {
+                if (S.st === 0) {
+                    S.st = 1;
+                    rs();
+                    $("#shPanel").focus();
+                    [0, 1, 2].forEach((i) =>
+                        later(
+                            () => {
+                                S.ck = i + 1;
+                                rs();
+                            },
+                            900 * (i + 1),
+                        ),
+                    );
+                } else if (S.st === 1) {
+                    S.st = 2;
+                    rs();
+                    $("#shPanel").focus();
+                } else if (S.st === 2) {
+                    S.st = 3;
+                    S.team = "pending";
+                    rs();
+                    $("#shPanel").focus();
+                    later(() => {
+                        S.team = "done";
+                        rs();
+                    }, 1800);
+                } else {
+                    closeSheet();
+                    joined = true;
+                    rCta();
+                    toast(t("tJoin"));
+                }
+            }
+            document.addEventListener("keydown", (e) => {
+                if ($("#sheet").hidden) return;
+                if (e.key === "Escape") closeSheet();
+                if (e.key === "Tab") {
+                    const f = $$(
+                        'button:not(:disabled),[href],[tabindex="0"]',
+                        $("#shPanel"),
+                    );
+                    if (!f.length) return;
+                    const a = f[0],
+                        z = f[f.length - 1];
+                    if (
+                        e.shiftKey &&
+                        (document.activeElement === a ||
+                            document.activeElement === $("#shPanel"))
+                    ) {
+                        e.preventDefault();
+                        z.focus();
+                    } else if (!e.shiftKey && document.activeElement === z) {
+                        e.preventDefault();
+                        a.focus();
+                    }
+                }
+            });
+            $("#shBack").onclick = closeSheet;
+            /* events */
+            document.addEventListener("click", (e) => {
+                const b = e.target.closest("button,a");
+                if (!b) return;
+                if (b.classList.contains("rulesBtn")) {
+                    e.preventDefault();
+                    toast(t("tRules"));
+                } else if (b.dataset.seg) {
+                    seg = b.dataset.seg;
+                    rStand();
+                } else if (b.dataset.sort) {
+                    const k = b.dataset.sort;
+                    sort =
+                        sort.k === k
+                            ? { k, dir: -sort.dir }
+                            : { k, dir: k === "name" || k === "rank" ? 1 : -1 };
+                    rStand();
+                } else if (b.dataset.tab) {
+                    tab = b.dataset.tab;
+                    rTn();
+                    tick(true);
+                } else if (b.dataset.cat) {
+                    cat = b.dataset.cat;
+                    rTn();
+                    tick(true);
+                } else if (b.id === "exp") {
+                    open6 = !open6;
+                    b.setAttribute("aria-expanded", open6);
+                    b.lastChild.textContent = t(open6 ? "hideRes" : "showRes");
+                    $("#det").hidden = !open6;
+                }
+            });
+            $("#q").addEventListener("input", (e) => {
+                q = e.target.value.trim().toLowerCase();
+                rStand();
+            });
+            $("#heroCta").onclick = cta;
+            $("#stkBtn").onclick = cta;
+            $("#lang").onclick = () => {
+                lang = lang === "vi" ? "en" : "vi";
+                try {
+                    localStorage.setItem("ca-lang", lang);
+                } catch (e) {}
+                vt(renderAll, "theme");
+            };
+            $("#theme").onclick = () => {
+                const d = document.documentElement,
+                    n = d.dataset.theme === "dark" ? "light" : "dark";
+                vt(() => {
+                    d.dataset.theme = n;
+                }, "theme");
+                $("meta[name=theme-color]").content =
+                    n === "dark" ? "#09090b" : "#f6f7fb";
+                try {
+                    localStorage.setItem("ca-theme", n);
+                } catch (e) {}
+            };
+            $("#sponBtn").onclick = () => {
+                if (view !== "home") location.hash = "#home";
+                setTimeout(
+                    () => $("#sponsors").scrollIntoView({ behavior: "smooth" }),
+                    60,
+                );
+            };
+            $("#demo").onchange = (e) => {
+                $("#stale").classList.toggle("open", e.target.checked);
+            };
+            $("#staleX").onclick = () => {
+                $("#stale").classList.remove("open");
+                $("#demo").checked = false;
+            };
+            window.addEventListener("hashchange", route);
+            new IntersectionObserver(([e]) => {
+                heroVis = e.isIntersecting;
+                stk();
+            }).observe($("#heroCta"));
+            /* demo rank change */
+            setInterval(() => {
+                if (document.hidden) return;
+                const a = 3,
+                    b = 4;
+                [P[a], P[b]] = [P[b], P[a]];
+                const x = P[a].pts;
+                P[a].pts = P[b].pts;
+                P[b].pts = x;
+                P[a].d = 1;
+                P[b].d = -1;
+                moved = new Set([P[a].name, P[b].name]);
+                rPod();
+                rTop();
+                rStand();
+            }, 15000);
+            renderAll();
+            route();
+            setInterval(() => tick(false), 1000);
+        </script>
+    </body>
+</html>

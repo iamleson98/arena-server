@@ -1,0 +1,28 @@
+{
+	"extends": "$app/tsconfig",
+	"compilerOptions": {
+		"rewriteRelativeImportExtensions": true,
+		"sourceMap": true,
+		"strict": true,
+		"types": ["$app/types", "node"],
+		"paths": {
+			"svelte": ["./node_modules/svelte/types/index.d.ts"],
+			"svelte/elements": ["./node_modules/svelte/elements.d.ts"],
+			"svelte/*": ["./node_modules/svelte/types/index.d.ts"]
+		},
+		"typeRoots": ["./node_modules/@types", "./node_modules"]
+	},
+	"include": [
+		"src",
+		"scripts",
+		"vite.config.ts",
+		"vitest.config.ts",
+		"playwright.config.ts",
+		"playwright.arena.config.ts",
+		"drizzle.config.ts",
+		"tests",
+		"e2e",
+		"e2e-arena"
+	],
+	"exclude": ["node_modules", "vendor"]
+}

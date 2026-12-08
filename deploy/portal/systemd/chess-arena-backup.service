@@ -1,0 +1,38 @@
+# One hourly snapshot (VACUUM INTO, integrity-checked), the sponsor-logo mirror and retention.
+# Triggered by chess-arena-backup.timer; run by hand with `systemctl start chess-arena-backup`.
+# Reads the same env file as the portal for DATABASE_PATH, MEDIA_DIR, BACKUP_* and RCLONE_*;
+# ORGANIZER_TOKEN_KEY and ADMIN_SECRET_KEY are in that file but this script never reads them, and
+# nothing here copies the file next to a snapshot.
+[Unit]
+Description=Chess Arena database backup
+ConditionPathExists=/srv/chess-arena/current/scripts/ops/backup.ts
+After=chess-arena.service
+
+[Service]
+Type=oneshot
+User=chess-arena
+Group=chess-arena
+WorkingDirectory=/srv/chess-arena/current
+EnvironmentFile=/etc/chess-arena/env
+ExecStart=/usr/bin/node scripts/ops/backup.ts
+TimeoutStartSec=20min
+UMask=0077
+Nice=10
+IOSchedulingClass=idle
+
+NoNewPrivileges=true
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+# The database directory (SQLite needs to write the -shm file even for a read) and the backup directory.
+ReadWritePaths=/var/lib/chess-arena /var/backups/chess-arena
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native

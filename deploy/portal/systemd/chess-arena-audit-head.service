@@ -1,0 +1,33 @@
+# Daily export of the audit hash-chain head (after verifying the chain). The file is written under
+# BACKUP_DIR/audit-head and, when RCLONE_REMOTE is set, copied off the box: that off-box copy is
+# the anchor `arena audit verify --anchor <seq>:<hash>` compares against.
+[Unit]
+Description=Chess Arena audit chain head export
+ConditionPathExists=/srv/chess-arena/current/scripts/ops/audit-head.ts
+
+[Service]
+Type=oneshot
+User=chess-arena
+Group=chess-arena
+WorkingDirectory=/srv/chess-arena/current
+EnvironmentFile=/etc/chess-arena/env
+ExecStart=/usr/bin/node scripts/ops/audit-head.ts
+TimeoutStartSec=15min
+UMask=0077
+Nice=10
+
+NoNewPrivileges=true
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ReadWritePaths=/var/lib/chess-arena /var/backups/chess-arena
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
