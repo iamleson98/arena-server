@@ -47,7 +47,7 @@ and `audit-head.ts` on 3 audit rows, `gc.ts` 5 logos kept.
 - Cache hit ratio at the edge; origin requests per second at a cache miss storm after a purge.
 - Process memory (RSS) at idle, under load and after 24 hours; the `MemoryHigh=768M` / `MemoryMax=1G`
   in `chess-arena.service` are starting values, not derived from a measurement.
-- Event-loop lag of the live process with sync running against real Lichess.
+- Event-loop lag of the live process with sync running against the real arena-server.
 - Database and WAL size per season; `backup.ts` duration at that size; disk growth per week.
 - The behaviour of a restart (`restart` during a running arena): time to healthy, requests dropped.
 

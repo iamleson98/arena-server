@@ -1,106 +1,120 @@
-# Official Rules (DRAFT v0.1, for owner and legal review before publishing)
+# Official Rules (DRAFT v0.2, own platform; NOT FOR PUBLICATION before lawyer review)
 
-> This draft implements the defaults in `docs/FEATURES.md` and `docs/DECISIONS.md`. Bracketed
-> items `[...]` are owner decisions or facts to fill in. It is not legal advice: have a lawyer
-> review the prize, age, identity-verification, tax and promotion-law sections (Vietnam: check
-> trade-promotion rules when sponsors fund prizes) before the season opens. Publish it in
-> Vietnamese and English; the Vietnamese text is authoritative unless stated otherwise.
+> DRAFT. This text implements the defaults of `docs/PLATFORM-PLAN.md` and `docs/DECISIONS.md`
+> D-35 to D-56. Bracketed items `[...]` are owner decisions or facts to fill in. It is not legal
+> advice: a Vietnamese lawyer must review it before launch (D-52: online-game licensing, Decree
+> 147/2024; promotion registration, Commercial Law and Decree 81/2018; personal income tax;
+> minors; personal data, Decree 13/2023). Publish in Vietnamese and English; the Vietnamese text
+> prevails. The Lichess-based v0.1 is archived in
+> `docs/archive/lichess-portal/OFFICIAL-RULES-DRAFT.md`.
 
 ## 1. Organizer and platform
 
-1.1 The competition "[COMPETITION NAME]" (the "Season") is organized by [ORGANIZER NAME, ADDRESS,
-CONTACT]. Sponsors are listed on the website. 1.2 All games are played on **Lichess.org**
-(the "Platform") in tournaments created by the organizer's Lichess account `[ORGANIZER LICHESS
-ACCOUNT]` for the Lichess team `[TEAM]`. This is an independent event, **not affiliated with or
-endorsed by Lichess**. 1.3 Lichess's own rules, fair-play decisions (including closing or marking
-an account) and tournament results are binding on this Season. The organizer is not liable for
-Lichess outages, delays or changes.
+1.1 The contest "[CONTEST NAME]" (the "Contest") is organized by [ORGANIZER NAME, ADDRESS,
+CONTACT]. Sponsors are listed on the website. 1.2 All games are played on the organizer's own
+platform at [chess.<domain>] (the "Platform"). The organizer runs the game server, decides
+results according to these Rules and is responsible for fair-play decisions. 1.3 Times are in
+Indochina Time (ICT, UTC+7).
 
 ## 2. Eligibility and registration
 
-2.1 Entry is **free**. 2.2 A participant must: be [18+ / have a guardian's consent if under 18];
-hold one Lichess account in good standing (not closed, not marked for terms violations); have an
-account at least [14] days old with at least [20] rated games; accept these Rules. 2.3 Registration:
-sign in with Lichess on the website, accept the current Rules, join the Lichess team (approval is
-automatic for registered participants), registration mode `[open / approval / invite-only]`.
-2.4 **One participant, one account.** Playing through several accounts, sharing an account or
-letting another person play for you leads to disqualification of all linked accounts. 2.5 Only
-registered participants may enter Season tournaments; the organizer enforces this through team
-membership and allow-lists on Lichess.
+2.1 Entry is **free**; no purchase or payment is required to take part or to win. 2.2 A
+participant must be at least **16** years old; a participant under 18 needs the consent of a
+parent or legal guardian, given on the website before the Contest starts. 2.3 Registration:
+create an account (Google sign-in or email and password, with a verified email), choose a
+display name, join the Contest and accept these Rules. 2.4 **One person, one account.** Several
+accounts, a shared account or another person playing for you lead to disqualification of every
+linked account. 2.5 Display names must not impersonate others or be offensive; the organizer may
+require a change. 2.6 [EXCLUDED PERSONS: organizer staff, sponsors' staff, their households].
 
 ## 3. Format and schedule
 
-3.1 The Season runs from [START, ICT] to [END, ICT]. All times are stated in **Indochina Time
-(ICT, UTC+7)** and shown in your local time on the website. 3.2 Counted events are tournaments created
-by the organizer's account and published on the official schedule at least [7] days ahead: weekly
-Arena events on [Wednesday and Saturday 20:30 ICT, 90 minutes, 5+0 blitz, rated, berserk off, streaks
-off] and a final Swiss on [DATE]. 3.3 Other tournaments (including other team events) never count.
-3.4 A counted event must finish within [3] hours after the Season end; an event that Lichess cancels,
-terminates, or delays beyond that scores no points. 3.5 If Lichess is unavailable during an event, the
-organizer may void or reschedule it; the decision is announced on the website.
+3.1 Schedule: [2] weeks of open beta (games do not count), a [10]-week **qualifier**, one review
+week, the **final** on [DATES], then [7] days of review before payout. 3.2 **Sessions:** only
+games started inside a published session count: Tuesday and Thursday 20:00-22:00, Saturday
+20:00-22:30, Sunday 15:00-17:00 (ICT), unless the schedule on the website states otherwise
+before the Contest starts. 3.3 **Time controls:** qualifier 5 minutes + 3 seconds per move;
+final 10 minutes + 5 seconds per move.
 
-## 4. Scoring
+## 4. Qualifier
 
-4.1 **Rank points.** In each counted event, players who played at least one game are ranked in Lichess's
-order. Points by rank: 1st 25, 2nd 18, 3rd 15, 4th 12, 5th 10, 6th 8, 7th 6, 8th 4, 9th 2, 10th 1; any
-other player who played earns 1. 4.2 **Field size.** Points are multiplied by min(1, field / 30), where field is
-the number of participants who played in that event; an event with fewer than [8] such players awards no
-points. 4.3 **Swiss weight.** Swiss events are multiplied by [1.5]. 4.4 **Best results.** A player's Season
-points are the sum of their best [8] results, with at most [3] counted events in any week (Monday 00:00 ICT
-to Sunday 24:00 ICT). 4.5 Disqualified, flagged or removed participants are excluded from every event and
-everyone's ranks close up before points are calculated. 4.6 Live standings are provisional until an event is
-finished and verified; only finished, verified events count in the official standings.
-4.7 **Tie-breaks**: more points; then more first places; then more podium finishes; then better average
-rank. 4.8 If two or more players are tied for a **prize place** after 4.7 is not needed (points are equal),
-the tie is decided by head-to-head results in counted events; if still tied, by a playoff announced by the
-organizer; if the playoff cannot be held, the places and prizes are shared as described in 6.4.
+4.1 The qualifier is a rating ladder: every participant starts at 1500 and the season rating is
+computed by the Glicko-2 method over counted games, in the order they finished. 4.2 A game
+**counts** when it is rated, played at 5+3, paired by the Platform's quick pairing (not a friend
+challenge or a rematch), started inside a session, has at least [N] moves, and the two players
+have not already played 2 counted games against each other that ICT day. 4.3 The Platform does
+not pair two players from the same network in rated games. 4.4 **Ranking:** season rating, then
+more counted games, then the head-to-head result. 4.5 **Final eligibility:** at least 60 counted
+games against at least 20 different opponents, a rating deviation of at most 80, at least one
+counted game in each of the last 3 weeks of the qualifier, these Rules accepted, no open
+fair-play case, and identity verification (section 8) passed. 4.6 The 8 best-ranked eligible
+participants are invited to the final; ranks 9 and 10 are reserves in that order.
 
-## 5. Rating bands
+## 5. Final
 
-5.1 Each participant is placed in a band when joining, by their highest Lichess rating in the Season's time
-control over the previous 90 days: [Under 1200 / 1200-1599 / 1600-1999 / 2000+]. 5.2 Band boards rank the
-participants of a band using the same official points. 5.3 A "most improved" award, if offered, is based on
-the increase of the participant's Lichess rating since joining, among those with at least [4] counted events.
+5.1 The final is a single round robin of 8 players at 10+5, Berger colour tables; seeds 1-4
+receive the extra white game. 5.2 Players play on camera with screen sharing, recorded by the
+organizer, under the proctoring instructions sent with the invitation. 5.3 **Ranking:** points
+(win 1, draw ½, loss 0), then head-to-head between the tied players, then Sonneborn-Berger, then
+number of wins. 5.4 A tie for **first place** after these is decided by a two-game playoff at
+3+2 and, if still tied, one armageddon game [colour choice rule]. Any other tie shares the places
+and the prizes of those places are split equally. 5.5 A player who cannot be reached at the start
+of a round forfeits that game after [15] minutes; a player who withdraws is replaced by a reserve
+only before the first round.
 
-## 6. Podium, prizes and review
+## 6. Incidents
 
-6.1 After the Season ends and all counted games are finished, the standings freeze and a **provisional
-podium** is published, subject to fair-play review. 6.2 A participant is eligible for a podium place if they
-have at least [4] counted events, at least one counted event in the final month, accepted these Rules and are
-not excluded or flagged. 6.3 The organizer then reviews the finalists for [7] days (engine-assistance checks,
-opponent patterns, multiple accounts) and may request evidence, e.g. a short interview or an over-the-board /
-video-supervised confirmation game. 6.4 If places cannot be decided fairly, they may be shared and prizes
-split. 6.5 **Prizes:** 1st [PRIZE], 2nd [PRIZE], 3rd [PRIZE], [BAND PRIZES]. Prizes are not transferable;
-no cash substitute unless stated; [substitution by equal value]. 6.6 **Winners must** verify their identity and
-age, provide delivery details, and [complete tax formalities]; one prize per natural person. A winner who
-does not respond within [14] days, closes their Lichess account or cannot be verified **forfeits**, and the
-organizer re-awards the place by an explicit announced decision. 6.7 For [180] days after the final, prizes
-may be withheld or reclaimed if a winner is found to have violated these Rules or Lichess's fair-play rules.
+6.1 Aborted games and games in which a player never moved do not count. 6.2 A player's own
+disconnection, device or connection problem is that player's risk: the clock keeps running. 6.3
+A failure of the Platform is handled by a **void window** published on the website with its
+reason: games in that window do not count. 6.4 A final game interrupted by a failure of the
+Platform is replayed from the first move with the same colours. 6.5 The organizer records every
+void window and replay in an audit log.
 
 ## 7. Fair play, disqualification and appeals
 
-7.1 Use of engines, outside assistance, account sharing, collusion (including deliberate losing),
-rating manipulation or any attempt to disrupt the Season is prohibited. 7.2 Lichess-marked or closed accounts are
-excluded automatically; the organizer may also disqualify a participant for a stated reason recorded in an audit
-log. 7.3 **Appeals:** an excluded or affected participant may submit one appeal on the website during the review
-period (deadline shown on the site); the organizer answers in writing. The organizer's decision is final.
-7.4 Standings are recomputed after any disqualification; no rating or points are adjusted by hand.
+7.1 Prohibited: engine or any outside assistance, account sharing, multiple accounts, collusion
+(including arranged or deliberate losses), manipulation of pairings or ratings, and any attempt to
+disrupt the Platform. 7.2 The organizer reviews games with statistical and engine analysis,
+reports from players and network and device signals; no automatic signal alone disqualifies.
+7.3 Measures: warning, temporary suspension or disqualification, each with a recorded reason. A
+disqualified participant's games are removed and the ladder is recomputed without them; nobody's
+rating or result is edited by hand. 7.4 Every finalist is reviewed before invitations. 7.5
+**Appeals:** one appeal per participant, submitted on the website during the review period; the
+organizer answers in writing before payout. The answer to the appeal is final [subject to law].
 
-## 8. Changes to these Rules
+## 8. Prizes, identity verification and payment
 
-8.1 Rules change only prospectively and with a published changelog; participants re-accept after a material
-change. 8.2 The organizer may cancel or modify the Season for reasons beyond its control, announcing it promptly.
+8.1 **Prizes:** 1st [AMOUNT] VND, 2nd [AMOUNT] VND, 3rd [AMOUNT] VND in cash; places 4-8
+[NON-CASH PRIZES]. Amounts are **gross of tax**: personal income tax (currently 10 % on the part
+above 10,000,000 VND) is withheld as the law requires. 8.2 Results are **provisional, subject to
+fair-play review**, until the review period ends. 8.3 **Identity verification (KYC)** applies to
+prize winners only: an identity document and a bank account in the same name; one prize per
+natural person. For a winner under 18 the prize is paid to the parent or guardian. 8.4 Prizes are
+paid by bank transfer to the verified name within [30] days of the end of review; they are not
+transferable. 8.5 A winner who does not complete verification within [14] days, or cannot be
+verified, forfeits the prize; the organizer re-awards the place by an explicit published
+decision. 8.6 For [180] days after payout a prize may be withheld or reclaimed if a violation of
+these Rules is established.
 
-## 9. Data and privacy
+## 9. Changes to these Rules
 
-9.1 We use your Lichess username, public profile data, ratings, tournament results and games to run the Season,
-show standings and detect unfair play. We store no Lichess password or long-lived token of yours. 9.2 We may keep
-hashed technical data (network prefix hashes) for fair-play checks until the appeal period ends, then delete it.
-9.3 Winners' usernames are published. 9.4 Contact: [PRIVACY CONTACT]. You may request deletion; results already
-published may be kept in anonymised form.
+9.1 The Rules are frozen when the qualifier starts. Before that, changes are published with a
+changelog and participants accept the new version. 9.2 The organizer may cancel or postpone the
+Contest for reasons beyond its control, announcing it promptly.
 
-## 10. Sponsors and liability
+## 10. Data and privacy
 
-10.1 Sponsors are shown for information; links may be tracked in aggregate (no personal data is sold or shared).
-10.2 To the extent permitted by law, the organizer is not liable for indirect losses. 10.3 Governing law and
-courts: [VIETNAM / city]. 10.4 Questions: [CONTACT].
+10.1 We process your account data (display name, email, sign-in identities), games, results and
+technical signals (hashed network prefixes, device ids) to run the Contest and detect unfair play,
+as described in the privacy notice [LINK]. 10.2 Passwords are stored only as salted hashes.
+10.3 Identity documents of winners are encrypted and deleted after [RETENTION PERIOD]. 10.4 Display
+names, games and results are public; user ids are not shown. 10.5 [CROSS-BORDER NOTE if hosted
+outside Vietnam.] 10.6 Contact: [PRIVACY CONTACT]; you may request deletion, after which results
+already published are kept in anonymised form.
+
+## 11. Sponsors and liability
+
+11.1 Sponsors are shown for information; link clicks are counted in aggregate; no personal data is
+sold or shared with sponsors. 11.2 To the extent permitted by law, the organizer is not liable for
+indirect losses. 11.3 Governing law and courts: [VIETNAM / city]. 11.4 Questions: [CONTACT].

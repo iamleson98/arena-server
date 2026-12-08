@@ -1,24 +1,33 @@
 # AGENTS.md
 
 Instructions for coding agents working in this repository. Humans start at `README.md`.
-Requirements: `docs/FEATURES.md`. Design: `docs/ARCHITECTURE.md`. Lichess API facts:
-`docs/LICHESS.md`. Decisions: `docs/DECISIONS.md`. The earlier own-platform design is
-archived in `docs/archive/own-platform/` (do not build from it).
+Plan: `docs/PLATFORM-PLAN.md`. Requirements: `docs/FEATURES.md`. Design:
+`docs/ARCHITECTURE.md`. Decisions: `docs/DECISIONS.md` (D-35 onwards for the pivot). Wire
+contract: arena-server `docs/PROTOCOL.md` (§5 sockets and tickets, §6 admin REST, §8 public
+HTTP). Archived designs, do not build from them: `docs/archive/lichess-portal/` (the
+Lichess-based portal) and `docs/archive/own-platform/` (an older own-platform design).
 
 ## What this is
 
-A season-long chess competition portal. Players play tournaments on **Lichess** (run by our
-Lichess team); the portal mirrors results through the Lichess API and shows the countdown,
-schedule, standings, profiles, sponsors and, at the end, the top-3 trophies. One SvelteKit 5
-full-stack app (TypeScript, `adapter-node`), SQLite (Drizzle), UI from the `sui` library.
+A season-long chess contest with cash prizes, in **two repositories**:
+
+- **chess-arena** (this repo, public): the portal. Accounts (Google and email + password),
+  play tickets, the board and game pages, contest config, standings, final-stage scoring,
+  fair play, bans, KYC, prizes, sponsors, admin. One SvelteKit 5 full-stack app (TypeScript,
+  `adapter-node`), SQLite (Drizzle), UI from the `sui` library.
+- **arena-server** (`github.com/iamleson98/arena-server`, Rust): plays the games, keeps clocks
+  and ratings, folds the season ladder, serves `/ws`, `/watch`, `/pub/v1` publicly and
+  `/api/v1` to the portal on loopback.
 
 | Path | What it is | Agent notes |
 |---|---|---|
-| `web/` | the whole app (SvelteKit) | read `web/AGENTS.md` once it exists, and the matching skill |
-| `web/src/lib/server/lichess/` | typed Lichess client, response schemas, fixtures | skill `lichess-sync`; never call Lichess from a route or load function |
-| `web/src/lib/server/sync/` | scheduler, jobs, rate-limit lane, health | skill `lichess-sync` |
-| `web/src/lib/server/season/` | pure scoring, lifecycle, eligibility, finalist stats | skill `season-scoring`; no I/O |
-| `web/src/lib/server/auth/` | OAuth PKCE, sessions, roles, admin step-up | security-sensitive: Opus reviews the diff |
+| `web/` | the whole portal (SvelteKit) | read `web/AGENTS.md` and the matching skill |
+| `web/src/lib/server/arena/` | typed arena REST client, zod schemas, one request lane | skill `arena-sync`; never called from a route or load |
+| `web/src/lib/server/sync/` | scheduler, outbox, feed mirror, standings mirror, ban reconciler, health | skill `arena-sync` |
+| `web/src/lib/server/season/` | pure lifecycle, final eligibility filter, round robin, tie-breaks, podium, finalist stats | skill `season-scoring`; no I/O |
+| `web/src/lib/server/auth/` | OIDC PKCE, passwords, email tokens, sessions, roles, admin step-up | security-sensitive: Opus reviews the diff |
+| `web/src/lib/server/ticket/` | PASETO v4.public ticket signer, `/api/play/ticket` | security-sensitive: Opus reviews the diff |
+| `web/src/lib/features/board/` | board, socket client, game logic | no `$app` imports (embeddable); socket state machine reviewed by Opus |
 | `web/vendor/sui` | git submodule, component library | never edit; changes land upstream, then a submodule bump |
 | `deploy/` | systemd, cloudflared, backup, release script | owner runs releases by hand |
 
@@ -26,26 +35,35 @@ full-stack app (TypeScript, `adapter-node`), SQLite (Drizzle), UI from the `sui`
 
 - Quality over speed. Complete, tested, consistent. No TODO stubs, no dead or
   commented-out code.
-- Pages never call Lichess: they read the SQLite mirror. Only `server/sync` and the
-  organizer actions call `server/lichess`, through its single request lane. The one sanctioned
-  exception is the sign-in exchange in `server/auth` (token, `/api/account`, token revoke):
-  it needs the player's own code, not the organizer token, so it cannot go through the lane;
-  it is capped (2 in flight), refused while the lane is paused and reports a 429 into that pause.
-- Every derived number (standings, podium) is recomputed from the mirror by pure
-  functions in `server/season`; never edited by hand and never computed in a route.
-- Every Lichess response is parsed with zod at the boundary; unknown fields are ignored,
-  missing required fields fail that item and are counted, never crash a job.
-- Every sync job is idempotent, resumable and safe to run twice; every state transition is a
-  compare-and-set inside one transaction.
-- Security: no secret, token, session id, OAuth code or raw IP in logs, URLs or the client
-  bundle; player tokens are never stored; admin mutations are audited in the same transaction;
-  `{@html}` is banned; sponsor input is validated as described in ARCHITECTURE §7.
+- **Arena boundary:** pages and loads never call arena REST; they read the SQLite mirror. The
+  browser talks to arena only over `/ws`, `/watch` and `/pub/v1`. Only `server/sync` and admin
+  actions use `/api/v1`, through `server/arena` and its single request lane; the API key is read
+  from a file and never reaches a log or the client bundle.
+- **One source for each number:** the ladder rating comes from arena-core's season fold (arena
+  D-56); the portal mirrors it, stores a snapshot hash at freeze, and computes only the final
+  stage's scores, tie-breaks and podium, by pure functions in `server/season`. Never edited by
+  hand and never computed in a route.
+- Every arena response is parsed with zod at the boundary; unknown fields are ignored, a bad
+  item fails that item and is counted, never crashes a job.
+- Every sync job is idempotent (the feed by `seq`), resumable and safe to run twice; every
+  state transition is a compare-and-set inside one transaction.
+- **Tickets** are issued only by `POST /api/play/ticket` (session + CSRF, rate limited, refused
+  for banned users and users without accepted rules), live 30 s, and travel in the first WS
+  frame: never in a URL or a log.
+- **Passwords** are hashed with `node:crypto` scrypt and never logged; **email tokens** (verify,
+  reset) are single use, short lived and stored hashed.
+- Security: no secret, token, ticket, password, session id, OAuth code or raw IP in logs, URLs
+  or the client bundle; third-party tokens are never stored; admin mutations (bans included)
+  are audited in the same transaction; `{@html}` is banned; sponsor input is validated as
+  described in ARCHITECTURE §7.
 - Use sui components (`#lib/sui/*`, `#lib/components/ui/*`) before writing custom markup;
   never edit `vendor/`. Forms: zod schema + `createSuiForm` + `SuiForm` + `suiEnhance`.
-- Every user-facing string exists in both languages (`src/lib/i18n/locales/vi.ts` and `en.ts`).
+- Every user-facing string exists in both languages (`src/lib/i18n/locales/vi.ts` and `en.ts`);
+  Vietnamese at the root, English under `/en`.
 - Every query renders loading (skeleton), error (with retry), empty and data states.
-- Time: store UTC ms; countdowns use the server offset and the monotonic clock; never trust
-  the device clock for a deadline.
+- Time: store UTC ms; countdowns and game clocks use the server offset and the monotonic clock;
+  never trust the device clock for a deadline.
+- Licences: the repo is public; no GPL code in the portal (no chessground); `chess.js` pinned.
 - Lean infrastructure: no new service (Redis, queue, search) without the owner's agreement.
 - Pin dependencies to exact versions; verify an upgrade by running it.
 - Performance and capacity claims need a measurement; record it in `docs/`.
@@ -56,7 +74,7 @@ Per-area gates: `.claude/skills/verifying-changes/SKILL.md`. Summary (from `web/
 
 ```bash
 bun run format:check && bun run lint && bun run check && bun run test && bun run build
-bun run test:e2e        # playwright against the mock Lichess server
+bun run test:e2e        # playwright against the arena binary (--dev-memory-journal)
 ```
 
 ## Git
@@ -71,7 +89,7 @@ bun run test:e2e        # playwright against the mock Lichess server
 
 | Skill | Use when |
 |---|---|
-| `lichess-sync` | touching the Lichess client, sync jobs, the mock server, fixtures |
+| `arena-sync` | touching the arena client, sync jobs (feed, standings, bans), fixtures |
 | `season-scoring` | touching scoring, lifecycle, eligibility, finalist stats |
 | `building-web-features` | adding pages, components, forms, loads, i18n |
 | `verifying-changes` | before every commit: which gates to run |

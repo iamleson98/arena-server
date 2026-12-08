@@ -1,5 +1,9 @@
 # Design system and UX
 
+**Pivot note (2026-12-08):** section 4 (screens, join flow) describes the Lichess portal; the
+player UI of the new system (play, game, watch; `docs/PLATFORM-PLAN.md` §B) is designed in slice
+1c and this file is revised then. Tokens, principles, states and motion still apply.
+
 Mobile first (375 px is the design baseline), then 768 and 1280. The portal belongs to the
 same family as [hocvui.org](https://www.hocvui.org/) (the owner's platform and title
 sponsor): Inter, a blue→indigo gradient hero, a warm gold accent, dark-first with a full

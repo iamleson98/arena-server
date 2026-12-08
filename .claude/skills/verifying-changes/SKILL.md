@@ -11,7 +11,8 @@ Run the gates for every area you touched (from `web/`); read the output; report 
 |---|---|---|
 | any web code | `bun run check` and `bun run test -- <file>` | `bun run format:check && bun run lint && bun run check && bun run test && bun run build` |
 | `server/season` | `bun run test -- season` (includes fast-check properties) | same |
-| `server/lichess`, `server/sync` | `bun run test -- sync lichess` (mock server, fake timers) | same + `bun run test:e2e` sync scenario |
+| `server/arena`, `server/sync` | `bun run test -- sync arena` (fixtures, fake timers) | same + `bun run test:e2e` sync scenario + Opus diff review |
+| board, play socket | `bun run test -- board` | same + e2e against the arena binary (`--dev-memory-journal`) |
 | `server/auth`, admin | `bun run test -- auth` | same + e2e login/step-up + Opus diff review |
 | UI pages | `bun run check` + component test | + Playwright flow + screenshots in the in-app browser at 375 px and 1280 px |
 
