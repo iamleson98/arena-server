@@ -1,9 +1,23 @@
 name: ci
 
+# The website has its own workflows (web.yml, web-security.yml): a change that only touches the
+# website or its docs does not run the Rust jobs. Schedule and manual runs are not filtered.
 on:
   push:
     branches: [main, "feat/**", "fix/**"]
+    paths-ignore:
+      - "web/**"
+      - "docs/portal/**"
+      - "deploy/portal/**"
+      - ".github/workflows/web*.yml"
+      - ".gitmodules"
   pull_request:
+    paths-ignore:
+      - "web/**"
+      - "docs/portal/**"
+      - "deploy/portal/**"
+      - ".github/workflows/web*.yml"
+      - ".gitmodules"
   workflow_dispatch:
     inputs:
       games:

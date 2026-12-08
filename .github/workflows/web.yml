@@ -1,11 +1,20 @@
-# CI: every pull request and every push to main runs the gates of AGENTS.md "Verifying changes".
+# Website CI: every pull request and every push to main that touches the website runs the gates
+# of AGENTS.md "Verifying changes" (website part). The Rust server has its own ci.yml.
 # Nothing here deploys, nothing here needs a secret: the workflow token is read-only.
-name: ci
+name: web
 
 on:
   pull_request:
+    paths:
+      - "web/**"
+      - ".github/workflows/web*.yml"
+      - ".gitmodules"
   push:
     branches: [main]
+    paths:
+      - "web/**"
+      - ".github/workflows/web*.yml"
+      - ".gitmodules"
 
 permissions:
   contents: read
@@ -15,8 +24,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # Keep BUN_VERSION equal to BUN_VERSION in deploy/scripts/install-server.sh and the local
-  # toolchain; NODE_VERSION equal to NODE_MAJOR there (package.json engines: node >= 22.17).
+  # Keep BUN_VERSION equal to BUN_VERSION in deploy/portal/scripts/install-server.sh and the
+  # local toolchain; NODE_VERSION equal to NODE_MAJOR there (package.json engines: node >= 22.17).
   BUN_VERSION: "1.4.3"
   NODE_VERSION: "26"
 
@@ -135,7 +144,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     # Timing numbers on a shared runner are noise: this job reports, it never blocks a merge.
-    # A number worth keeping is measured on the staging server and written to docs/CAPACITY.md.
+    # A number worth keeping is measured on the staging server and written to
+    # docs/portal/CAPACITY.md.
     continue-on-error: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

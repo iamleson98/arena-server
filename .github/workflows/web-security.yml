@@ -1,4 +1,5 @@
-# Secret scanning (blocking) and dependency audit (report only). Read-only token, no secrets.
+# Secret scanning of the whole repository (blocking) and the website dependency audit (report
+# only). Not path-filtered: a secret can land in any file, Rust or web. Read-only token, no secrets.
 name: security
 
 on:
