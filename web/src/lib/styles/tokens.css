@@ -1,0 +1,130 @@
+/*
+ * Design tokens (docs/DESIGN.md section 2): the single source of colour, type, radius and
+ * space. Dark is the default; `html[data-theme='light']` switches to light (theme-init.js and
+ * ThemeToggle set `data-theme` and the `.dark` class sui keys its variants on). The block at
+ * the end maps sui's semantic variables onto these tokens instead of restyling components.
+ */
+
+:root,
+:root[data-theme='dark'] {
+	color-scheme: dark;
+	--bg: #09090b;
+	--surface: #111116;
+	--surface-2: #18181f;
+	--border: rgb(255 255 255 / 0.1);
+	--text: #fafafa;
+	--text-muted: #a1a1b0;
+	--primary: #60a5fa;
+	--primary-contrast: #0b1b3a;
+	--brand-from: #2563eb;
+	--brand-to: #4338ca;
+	--accent: #fcd34d;
+	--accent-text: #fcd34d;
+	--gold: #f5c451;
+	--gold-hi: #fde9a6;
+	--silver: #cbd5e1;
+	--silver-hi: #f1f5f9;
+	--bronze: #d58a4a;
+	--bronze-hi: #efc08f;
+	--success: #34d399;
+	--warn: #fbbf24;
+	--danger: #fb7185;
+	--live: #ef4444;
+	--ring: #3b82f6;
+	--shadow-card: 0 8px 30px -12px rgb(0 0 0 / 0.5);
+	--glass: rgb(9 9 11 / 0.7);
+}
+
+:root[data-theme='light'] {
+	color-scheme: light;
+	--bg: #f6f7fb;
+	--surface: #ffffff;
+	--surface-2: #f1f3f9;
+	--border: rgb(15 23 42 / 0.1);
+	--text: #0f172a;
+	--text-muted: #5b6478;
+	--primary: #2563eb;
+	--primary-contrast: #ffffff;
+	--accent-text: #b45309;
+	--success: #059669;
+	--warn: #b45309;
+	--danger: #e11d48;
+	--shadow-card: 0 8px 30px -12px rgb(15 23 42 / 0.18);
+	--glass: rgb(246 247 251 / 0.7);
+}
+
+:root {
+	--font-sans: 'Inter Variable', ui-sans-serif, system-ui, sans-serif;
+
+	/* Type scale: mobile values; the desktop step is applied in app.css at >= 768px. */
+	--text-display: 2.375rem;
+	--text-display-lh: 2.625rem;
+	--text-h1: 1.75rem;
+	--text-h1-lh: 2rem;
+	--text-h2: 1.375rem;
+	--text-h2-lh: 1.75rem;
+	--text-body: 1rem;
+	--text-body-lh: 1.5rem;
+	--text-small: 0.875rem;
+	--text-small-lh: 1.25rem;
+	--text-caption: 0.75rem;
+	--text-caption-lh: 1rem;
+
+	--radius-control: 10px;
+	--radius-card: 18px;
+	--radius-hero: 28px;
+
+	--gutter: 1rem;
+	--content-max: 70rem;
+	--topbar-h: 3.5rem;
+	--tabbar-h: 4rem;
+
+	--ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+	--duration: 200ms;
+}
+
+@media (min-width: 48rem) {
+	:root {
+		--text-display: 3.75rem;
+		--text-display-lh: 3.875rem;
+		--text-h1: 2.5rem;
+		--text-h1-lh: 2.75rem;
+		--text-h2: 1.75rem;
+		--text-h2-lh: 2.125rem;
+		--gutter: 1.5rem;
+	}
+}
+
+@media (min-width: 80rem) {
+	:root {
+		--gutter: 2rem;
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	:root {
+		--duration: 0ms;
+	}
+}
+
+/* sui semantic variables <- our tokens (both themes follow automatically). */
+:root,
+:root[data-theme='dark'],
+:root[data-theme='light'] {
+	--background: var(--bg);
+	--foreground: var(--text);
+	--card: var(--surface);
+	--card-foreground: var(--text);
+	--popover: var(--surface-2);
+	--popover-foreground: var(--text);
+	--primary-foreground: var(--primary-contrast);
+	--secondary: var(--surface-2);
+	--secondary-foreground: var(--text);
+	--muted: var(--surface-2);
+	--muted-foreground: var(--text-muted);
+	--accent: var(--surface-2);
+	--accent-foreground: var(--text);
+	--destructive: var(--danger);
+	--input: var(--border);
+	--radius: var(--radius-control);
+}

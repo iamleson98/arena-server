@@ -1,0 +1,77 @@
+# The portal: one Node process (SvelteKit adapter-node), behind cloudflared only.
+#
+# Install: deploy/scripts/install-server.sh copies this file to /etc/systemd/system/.
+# Layout:  /srv/chess-arena/current -> releases/<timestamp>   (code, read-only for the service)
+#          /var/lib/chess-arena                               (SQLite + media, the only writable path)
+#          /etc/chess-arena/env                               (secrets, 0640 root:chess-arena)
+#
+# The hardening below is a starting point written without access to the real host: run
+# `systemd-analyze security chess-arena` and read `journalctl -u chess-arena` on staging after
+# every change to it, and loosen a line only for a failure you can name.
+[Unit]
+Description=Chess Arena portal (SvelteKit on Node)
+After=network-online.target time-sync.target
+Wants=network-online.target time-sync.target
+ConditionPathExists=/srv/chess-arena/current/build/index.js
+# A start refused by the production checks (assertStartup) is a configuration error: stop
+# retrying after 10 attempts in 5 minutes instead of looping forever.
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=simple
+User=chess-arena
+Group=chess-arena
+WorkingDirectory=/srv/chess-arena/current
+EnvironmentFile=/etc/chess-arena/env
+# NODE_ENV=production switches on the startup refusals (loopback HOST, CF-Connecting-IP, admin
+# keys, Cloudflare Access settings). It is set here so the env file cannot forget it.
+Environment=NODE_ENV=production
+ExecStart=/usr/bin/node build
+Restart=always
+RestartSec=3
+# SIGTERM -> adapter-node stops accepting, waits up to SHUTDOWN_TIMEOUT (30 s in the env
+# template) for in-flight requests, the sync runtime aborts at the last committed line and closes
+# the database. TimeoutStopSec = SHUTDOWN_TIMEOUT + 10 s of margin; raise both together.
+KillSignal=SIGTERM
+TimeoutStopSec=40
+LimitNOFILE=65536
+# Starting values, not measured (docs/CAPACITY.md has no memory number yet): MemoryHigh makes the
+# kernel reclaim first, MemoryMax kills the process; Restart=always brings it back.
+MemoryHigh=768M
+MemoryMax=1G
+# New files (database, WAL, media, lock) are private to the service user.
+UMask=0077
+
+# --- sandbox ---
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ReadWritePaths=/var/lib/chess-arena
+StateDirectory=chess-arena
+StateDirectoryMode=0700
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RemoveIPC=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+# V8 needs writable+executable memory: do not add MemoryDenyWriteExecute=true.
+
+[Install]
+WantedBy=multi-user.target

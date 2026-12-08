@@ -1,0 +1,29 @@
+# cloudflared tunnel config (locally-managed tunnel). Copy to /etc/cloudflared/config.yml.
+# The tunnel dials OUT to Cloudflare; the server opens no public port (DECISIONS D-21) and the
+# portal listens on 127.0.0.1 only. docs/RUNBOOK.md "Cloudflare" has the dashboard side.
+#
+#   cloudflared tunnel login                       # once, as an admin, in a browser
+#   cloudflared tunnel create chess-arena          # prints the tunnel id, writes the credentials file
+#   cloudflared tunnel route dns chess-arena arena.example.org
+#
+# The credentials file is a secret: keep it 0600 root:root, never in git or in a backup.
+tunnel: REPLACE-WITH-TUNNEL-ID
+credentials-file: /etc/cloudflared/REPLACE-WITH-TUNNEL-ID.json
+
+# Loopback only; the metrics endpoint is not exposed.
+metrics: 127.0.0.1:20241
+no-autoupdate: true
+
+ingress:
+  # One public hostname. PORT must equal PORT in /etc/chess-arena/env. Cloudflare sends
+  # CF-Connecting-IP, which the portal trusts (ADDRESS_HEADER) because only this tunnel reaches it.
+  - hostname: arena.example.org
+    service: http://127.0.0.1:3000
+    originRequest:
+      # The portal answers on the Host it is given; keep the public name end to end.
+      httpHostHeader: arena.example.org
+      connectTimeout: 10s
+      keepAliveTimeout: 60s
+  # The catch-all rule is mandatory: anything else (another hostname pointed at the tunnel by
+  # mistake) gets a 404 and never reaches the portal.
+  - service: http_status:404

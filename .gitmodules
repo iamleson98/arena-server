@@ -1,0 +1,3 @@
+[submodule "web/vendor/sui"]
+	path = web/vendor/sui
+	url = https://github.com/iamleson98/sui.git

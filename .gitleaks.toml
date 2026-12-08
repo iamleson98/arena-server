@@ -1,0 +1,30 @@
+# gitleaks - secret scanning (.github/workflows/security.yml).
+#
+# Extends the upstream rule set. The allowlists cover only values that are public by design: test
+# fixtures and the demo keys of the e2e and demo databases. A real secret never belongs here:
+# rotate it, then remove it from the tree.
+title = "chess-arena gitleaks"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Test fixtures, mock Lichess recordings and the generated migrations"
+paths = [
+  '''web/tests/''',
+  '''web/e2e/''',
+  '''web/drizzle/''',
+  '''(^|/)[^/]*\.test\.ts$''',
+]
+
+[[allowlists]]
+description = "Env templates hold placeholders only"
+paths = [
+  '''web/\.env\.example''',
+  '''deploy/env\.production\.example''',
+]
+
+[[allowlists]]
+description = "Demo and e2e keys of the throwaway databases (base64 of a readable sentence, never a production key)"
+regexTarget = "line"
+regexes = ['''ZGVtby1hZG1pbi1zZWNyZXQta2V5LTMyLWJ5dGVzISE=''']

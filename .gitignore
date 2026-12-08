@@ -1,0 +1,16 @@
+/web/node_modules
+/web/build
+/web/.svelte-kit
+/web/test-results
+/web/playwright-report
+/data
+*.db
+*.db-shm
+*.db-wal
+*.log
+.env
+.env.*
+!.env.example
+.DS_Store
+/.claude/worktrees
+/.claude/settings.local.json

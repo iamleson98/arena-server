@@ -1,0 +1,13 @@
+/data/
+/build/
+/.svelte-kit/
+/node_modules/
+/test-results/
+/playwright-report/
+.env
+.env.*
+!.env.example
+/tests/e2e/screenshots-public/
+/tests/e2e/screenshots-account/
+/tests/e2e/screenshots-admin/
+/tests/e2e/screenshots-admin-season/

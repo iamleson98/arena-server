@@ -1,0 +1,81 @@
+@import 'tailwindcss';
+@import 'tw-animate-css';
+@import 'shadcn-svelte/tailwind.css';
+/* sui's theme first, then our tokens, which override its variables. */
+@import '../vendor/sui/src/lib/sui/theme.css';
+@import './lib/styles/fonts.css';
+@import './lib/styles/tokens.css';
+@import './lib/styles/site.css';
+
+/* sui is consumed as SOURCE: make sure Tailwind scans its components. */
+@source '../vendor/sui/src';
+
+@theme inline {
+	--font-sans: var(--font-sans);
+	--color-surface: var(--surface);
+	--color-surface-2: var(--surface-2);
+	--color-text: var(--text);
+	--color-text-muted: var(--text-muted);
+	--color-brand-from: var(--brand-from);
+	--color-brand-to: var(--brand-to);
+	--color-gold: var(--gold);
+	--color-silver: var(--silver);
+	--color-bronze: var(--bronze);
+	--color-success: var(--success);
+	--color-warn: var(--warn);
+	--color-danger: var(--danger);
+	--color-live: var(--live);
+	--radius-card: var(--radius-card);
+	--radius-hero: var(--radius-hero);
+}
+
+@layer base {
+	* {
+		@apply border-border outline-ring/50;
+	}
+	html {
+		@apply font-sans;
+		background: var(--bg);
+	}
+	body {
+		@apply bg-background text-foreground;
+		min-height: 100dvh;
+		font-size: var(--text-body);
+		line-height: var(--text-body-lh);
+		font-variant-numeric: tabular-nums;
+		-webkit-font-smoothing: antialiased;
+	}
+	h1 {
+		font-size: var(--text-h1);
+		line-height: var(--text-h1-lh);
+		font-weight: 750;
+		letter-spacing: -0.02em;
+	}
+	h2 {
+		font-size: var(--text-h2);
+		line-height: var(--text-h2-lh);
+		font-weight: 700;
+	}
+	:focus-visible {
+		outline: 2px solid var(--ring);
+		outline-offset: 2px;
+	}
+	button:not(:disabled),
+	[role='button']:not([aria-disabled='true']),
+	[role='tab'],
+	summary,
+	label[for] {
+		cursor: pointer;
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	*,
+	*::before,
+	*::after {
+		animation-duration: 0.001ms !important;
+		animation-iteration-count: 1 !important;
+		transition-duration: 0.001ms !important;
+		scroll-behavior: auto !important;
+	}
+}
