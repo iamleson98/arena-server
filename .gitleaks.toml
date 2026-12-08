@@ -28,3 +28,11 @@ paths = [
 description = "Demo and e2e keys of the throwaway databases (base64 of a readable sentence, never a production key)"
 regexTarget = "line"
 regexes = ['''ZGVtby1hZG1pbi1zZWNyZXQta2V5LTMyLWJ5dGVzISE=''']
+
+[[allowlists]]
+description = "Game server test fixtures: the RFC 6455 sample WebSocket key and a fixed challenge token"
+regexTarget = "line"
+regexes = [
+  '''dGhlIHNhbXBsZSBub25jZQ==''',
+  '''00112233445566778899(aabbccddeeff|AABBCCDDEEFF)''',
+]
