@@ -1,7 +1,7 @@
 # Design system and UX
 
 **Pivot note (2026-12-08):** section 4 (screens, join flow) describes the Lichess portal; the
-player UI of the new system (play, game, watch; `docs/PLATFORM-PLAN.md` §B) is designed in slice
+player UI of the new system (play, game, watch; `docs/portal/PLATFORM-PLAN.md` §B) is designed in slice
 1c and this file is revised then. Tokens, principles, states and motion still apply.
 
 Mobile first (375 px is the design baseline), then 768 and 1280. The portal belongs to the
@@ -9,7 +9,7 @@ same family as [hocvui.org](https://www.hocvui.org/) (the owner's platform and t
 sponsor): Inter, a blue→indigo gradient hero, a warm gold accent, dark-first with a full
 light theme, generous radius. Chess identity comes from restraint: a faint board texture,
 gold/silver/bronze medals and tabular numerals, never clip-art pieces.
-Working mockup: `docs/design/mockup/index.html` (open it in a browser; it is the visual
+Working mockup: `docs/portal/design/mockup/index.html` (open it in a browser; it is the visual
 source of truth until the Svelte pages replace it).
 
 ## 1. Principles
@@ -126,7 +126,7 @@ ngay" button.
 Section "Nhà tài trợ" with a small "Được tài trợ" disclosure.
 
 - **Title sponsor (Học Vui)**: full-width card, gradient border, the Học Vui logo
-  (`docs/design/hocvui-logo.svg`), tagline, 1-line value text, button "Khám phá Học Vui" →
+  (`docs/portal/design/hocvui-logo.svg`), tagline, 1-line value text, button "Khám phá Học Vui" →
   `/r/{id}`. Always first, larger than anyone else.
 - **Gold**: 2-up cards with logo, name, blurb. **Silver**: 3-up compact. **Bronze**: logo grid
   (greyscale at rest, colour on hover/focus). Logos sit on a neutral plate (white in dark mode)

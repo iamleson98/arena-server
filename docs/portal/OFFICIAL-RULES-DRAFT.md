@@ -1,12 +1,12 @@
 # Official Rules (DRAFT v0.2, own platform; NOT FOR PUBLICATION before lawyer review)
 
-> DRAFT. This text implements the defaults of `docs/PLATFORM-PLAN.md` and `docs/DECISIONS.md`
+> DRAFT. This text implements the defaults of `docs/portal/PLATFORM-PLAN.md` and `docs/portal/DECISIONS.md`
 > D-35 to D-56. Bracketed items `[...]` are owner decisions or facts to fill in. It is not legal
 > advice: a Vietnamese lawyer must review it before launch (D-52: online-game licensing, Decree
 > 147/2024; promotion registration, Commercial Law and Decree 81/2018; personal income tax;
 > minors; personal data, Decree 13/2023). Publish in Vietnamese and English; the Vietnamese text
 > prevails. The Lichess-based v0.1 is archived in
-> `docs/archive/lichess-portal/OFFICIAL-RULES-DRAFT.md`.
+> `docs/portal/archive/lichess-portal/OFFICIAL-RULES-DRAFT.md`.
 
 ## 1. Organizer and platform
 

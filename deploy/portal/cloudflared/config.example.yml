@@ -1,6 +1,6 @@
 # cloudflared tunnel config (locally-managed tunnel). Copy to /etc/cloudflared/config.yml.
 # The tunnel dials OUT to Cloudflare; the server opens no public port (DECISIONS D-21) and the
-# portal listens on 127.0.0.1 only. docs/RUNBOOK.md "Cloudflare" has the dashboard side.
+# portal listens on 127.0.0.1 only. docs/portal/RUNBOOK.md "Cloudflare" has the dashboard side.
 #
 #   cloudflared tunnel login                       # once, as an admin, in a browser
 #   cloudflared tunnel create chess-arena          # prints the tunnel id, writes the credentials file

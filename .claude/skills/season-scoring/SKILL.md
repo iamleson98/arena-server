@@ -5,7 +5,7 @@ description: Rules for season scoring, lifecycle state machine, eligibility and 
 
 # Season scoring
 
-Read `docs/FEATURES.md` F4 and `docs/ARCHITECTURE.md` §5 first (the ladder itself is arena's, D-54).
+Read `docs/portal/FEATURES.md` F4 and `docs/portal/ARCHITECTURE.md` §5 first (the ladder itself is arena's, D-54).
 
 1. **Pure functions only** in `server/season/*`: no DB, no clock, no randomness, no I/O. Inputs
    are plain objects (results, participants, config, exclusions, `now`), outputs are plain

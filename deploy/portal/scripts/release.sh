@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # release.sh - release the portal to the server. Run by the owner, by hand, from the repository.
 #
-#   DEPLOY_HOST=admin@arena.example.org ./deploy/scripts/release.sh --dry-run   # the checks only
-#   DEPLOY_HOST=admin@arena.example.org ./deploy/scripts/release.sh              # asks before it ships
+#   DEPLOY_HOST=admin@arena.example.org ./deploy/portal/scripts/release.sh --dry-run   # the checks only
+#   DEPLOY_HOST=admin@arena.example.org ./deploy/portal/scripts/release.sh              # asks before it ships
 #
 # CHANGES PRODUCTION. What it does, in order:
 #   1. refuses a dirty tree, a submodule off its pinned commit, and any ref that is not the tip of

@@ -1,10 +1,10 @@
-# Runbook: Lichess sections (archived from docs/RUNBOOK.md, 2026-12-08)
+# Runbook: Lichess sections (archived from docs/portal/RUNBOOK.md, 2026-12-08)
 
 ## 3. Lichess side (owner, once)
 
-1. **Read the terms and send the event email first** (`docs/LICHESS.md` open items 1 and 6): do not build on a reply you do not have.
+1. **Read the terms and send the event email first** (`docs/portal/archive/lichess-portal/LICHESS.md` open items 1 and 6): do not build on a reply you do not have.
 2. **Dedicated organizer account** (D-22): a new Lichess account used for nothing else (not your personal account), with its own e-mail and 2FA. It must be a normal (non-bot) account that is allowed to create a team. Record its username (lowercase) in your password manager.
-3. **Team**: create the season team with that account as leader. Join policy **by request** (so only approved players enter: `docs/DECISIONS.md` D-29), a description pointing at the site and the Official Rules. Copy the team id from the URL into `LICHESS_TEAM_ID`.
+3. **Team**: create the season team with that account as leader. Join policy **by request** (so only approved players enter: `docs/portal/DECISIONS.md` D-29), a description pointing at the site and the Official Rules. Copy the team id from the URL into `LICHESS_TEAM_ID`.
 4. **A second team-leader account** kept ready (D-16 rung b): add a trusted person as an additional leader of the team.
 5. **OAuth client id** for player sign-in: Lichess has no app registration for public PKCE clients. Choose any unique string (for example `chess-arena-<your-domain>`) and put it in `LICHESS_CLIENT_ID`. The redirect URI is `ORIGIN` + `/auth/callback`. Players ask for **no scopes**.
 6. **Organizer token**: logged in as the organizer account, create a personal API token with these scopes ticked: `tournament:write`, `team:lead` (both required), and `team:read` (reads the join requests). `msg:write` is accepted because announcements use pm-all; tick it only if you use announcements. **Tick nothing else** (not `email:read`, not `team:write`): `set-token` refuses a token without the two required scopes and warns about any other. Prefilled form: `https://lichess.org/account/oauth/token/create?scopes[]=tournament:write&scopes[]=team:lead&scopes[]=team:read&description=Chess+Arena+organizer`. Lichess tokens last about a year and cannot be refreshed: write the expiry date in the calendar (`set-token` prints it). The token goes into the database **sealed with `ORGANIZER_TOKEN_KEY`**; it never goes into the env file, git or a chat.

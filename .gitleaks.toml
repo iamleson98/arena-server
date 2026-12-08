@@ -21,7 +21,7 @@ paths = [
 description = "Env templates hold placeholders only"
 paths = [
   '''web/\.env\.example''',
-  '''deploy/env\.production\.example''',
+  '''deploy/(portal/)?env\.production\.example''',
 ]
 
 [[allowlists]]

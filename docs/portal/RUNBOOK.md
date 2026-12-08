@@ -4,11 +4,11 @@ How to install, run, release, back up and recover the Chess Arena portal in prod
 
 **Pivot note (2026-12-08):** this runbook still describes the deployed Lichess-based portal.
 Sections that name Lichess (env vars, admin enrolment by Lichess id, incidents) are rewritten in
-slice 8 (`docs/PLATFORM-PLAN.md` §H) for the portal plus `arena-server`.
+slice 8 (`docs/portal/PLATFORM-PLAN.md` §H) for the portal plus `arena-server`.
 
-Design background: `docs/ARCHITECTURE.md` §7-§8; decisions `docs/DECISIONS.md` (D-02, D-13,
+Design background: `docs/portal/ARCHITECTURE.md` §7-§8; decisions `docs/portal/DECISIONS.md` (D-02, D-13,
 D-16, D-21, D-22, D-24, D-30..D-33). Before the season goes live walk through
-`docs/LAUNCH-CHECKLIST.md`.
+`docs/portal/LAUNCH-CHECKLIST.md`.
 
 Everything that changes production is run **by the owner, by hand**. Nothing in this repository
 deploys by itself, and no file in it holds a secret: templates carry `REPLACE-...` placeholders.
@@ -27,8 +27,8 @@ deploys by itself, and no file in it holds a secret: templates carry `REPLACE-..
 | Operator command | `arena` (`/usr/local/bin/arena`): runs as the service user with the env file loaded; `arena` alone prints its commands                        |
 | Timers           | `chess-arena-backup.timer` (hourly), `chess-arena-gc.timer` (03:30 UTC), `chess-arena-audit-head.timer` (04:00 UTC)                           |
 
-Files in this repository: `deploy/systemd/*`, `deploy/cloudflared/config.example.yml`,
-`deploy/env.production.example`, `deploy/scripts/{install-server,release,restore,arena}.sh`,
+Files in this repository: `deploy/portal/systemd/*`, `deploy/portal/cloudflared/config.example.yml`,
+`deploy/portal/env.production.example`, `deploy/portal/scripts/{install-server,release,restore,arena}.sh`,
 `web/scripts/ops/*.ts`.
 
 The ordering rule for the keys: `ORGANIZER_TOKEN_KEY` and `ADMIN_SECRET_KEY` are **not backed up with
@@ -46,8 +46,8 @@ install chromium`, needed by the release's e2e gate).
 1. **Server base.** From your workstation:
     ```bash
     scp -r deploy admin@SERVER:
-    ssh admin@SERVER sudo ./deploy/scripts/install-server.sh            # packages, node, bun, cloudflared, user, units, chrony, fail2ban
-    ssh admin@SERVER sudo ./deploy/scripts/install-server.sh --check    # read-only report
+    ssh admin@SERVER sudo ./deploy/portal/scripts/install-server.sh            # packages, node, bun, cloudflared, user, units, chrony, fail2ban
+    ssh admin@SERVER sudo ./deploy/portal/scripts/install-server.sh --check    # read-only report
     ```
     Add `--enable-firewall` once you are sure of the SSH port (it prints the port and asks), `--with-rclone` for
     off-box backups, `--with-build-tools` only if a release's `bun install` has to compile `better-sqlite3`
@@ -62,12 +62,12 @@ install chromium`, needed by the release's e2e gate).
     openssl rand -base64 32        # ORGANIZER_TOKEN_KEY
     openssl rand -base64 32        # ADMIN_SECRET_KEY (a different value)
     ```
-    Every variable is explained in `deploy/env.production.example`. The process **refuses to start** unless
+    Every variable is explained in `deploy/portal/env.production.example`. The process **refuses to start** unless
     `HOST` is loopback, `ADDRESS_HEADER=CF-Connecting-IP`, `XFF_DEPTH` is unset, `ORIGIN` is the bare
     origin, `LICHESS_CLIENT_ID`/`ADMIN_LICHESS_IDS` are valid, `ADMIN_SECRET_KEY` is a 32-byte key,
     `ADMIN_STEPUP_MINUTES` is 1-5 and `ACCESS_AUD`/`ACCESS_TEAM_DOMAIN` are set. Leave
     `SYNC_ENABLED=false` for the first start.
-5. **Tunnel config**: copy `deploy/cloudflared/config.example.yml` to `/etc/cloudflared/config.yml`, fill
+5. **Tunnel config**: copy `deploy/portal/cloudflared/config.example.yml` to `/etc/cloudflared/config.yml`, fill
    the tunnel id and hostname, `sudo cloudflared service install`, `systemctl enable --now cloudflared`.
 6. **First release** from the workstation (section 6). It creates the database, runs the migrations,
    starts the service and checks it.
@@ -81,7 +81,7 @@ Do these in the dashboard (or with your own tooling); tick each one and write th
 **DNS and tunnel**
 
 - [ ] The zone is on Cloudflare; the site hostname (for example `arena.example.org`) is a proxied (orange cloud) CNAME to `<tunnel-id>.cfargotunnel.com`, created with `cloudflared tunnel route dns chess-arena arena.example.org`.
-- [ ] The tunnel's ingress has exactly one hostname plus the `http_status:404` catch-all (`deploy/cloudflared/config.example.yml`). No other hostname points at the tunnel.
+- [ ] The tunnel's ingress has exactly one hostname plus the `http_status:404` catch-all (`deploy/portal/cloudflared/config.example.yml`). No other hostname points at the tunnel.
 - [ ] The server has **no** inbound rule except SSH (`ufw status`, and OVH's edge firewall if used). Test from outside: the server's IP answers nothing on 80/443/3000.
 
 **TLS**
@@ -94,7 +94,7 @@ Do these in the dashboard (or with your own tooling); tick each one and write th
 
 - [ ] Zero Trust > Access > Applications: a self-hosted application on the site hostname with path `admin*` (this also covers `/admin/...`), policy Allow = the named admins' emails only, session duration 8 hours or less, identity provider of your choice (one-time PIN is enough).
 - [ ] Copy the application's **AUD tag** to `ACCESS_AUD` and the team domain (`team.cloudflareaccess.com`) to `ACCESS_TEAM_DOMAIN`. Optionally pin each admin: `ADMIN_ACCESS_EMAILS=lichessid=email`.
-- Why path coverage is not the only barrier: the portal itself refuses every `/admin/**` request that does not carry a valid `Cf-Access-Jwt-Assertion` (hook in `hooks.server.ts`, production cannot switch this off), and SvelteKit matches the decoded path. A path spelling that Access misses reaches the app and is refused there. **Verify** with the matrix in `docs/LAUNCH-CHECKLIST.md` ("Admin gate"): `/admin`, `/admin/`, `/ADMIN`, `/%61dmin`, `/admin%2F`, `//admin`, `/admin/../admin`, each must give an Access login redirect or a 403/404 from the app, never an admin page.
+- Why path coverage is not the only barrier: the portal itself refuses every `/admin/**` request that does not carry a valid `Cf-Access-Jwt-Assertion` (hook in `hooks.server.ts`, production cannot switch this off), and SvelteKit matches the decoded path. A path spelling that Access misses reaches the app and is refused there. **Verify** with the matrix in `docs/portal/LAUNCH-CHECKLIST.md` ("Admin gate"): `/admin`, `/admin/`, `/ADMIN`, `/%61dmin`, `/admin%2F`, `//admin`, `/admin/../admin`, each must give an Access login redirect or a 403/404 from the app, never an admin page.
 
 **Cache rules** (Caching > Cache Rules; later rules override earlier ones, so keep this order)
 
@@ -112,7 +112,7 @@ Do these in the dashboard (or with your own tooling); tick each one and write th
 - [ ] WAF: Cloudflare Managed Ruleset on (deploy mode, default actions); OWASP core ruleset on at the default paranoia level.
 - [ ] Rate limiting rule: `starts_with(http.request.uri.path, "/auth/")`, 20 requests per 10 seconds per IP, block for 10 minutes. (The portal rate-limits sign-in as well; this is the outer layer.)
 - [ ] Bot Fight Mode on is fine; do not challenge `/api/*` or `/healthz` (the countdown and the live board poll them).
-- [ ] No Turnstile in v1 (`docs/DECISIONS.md` D-34): the brakes are the rate rule above, the eligibility and accepted-rules checks and the per-user rate limit on join. Confirm the join limit in the staging dry run.
+- [ ] No Turnstile in v1 (`docs/portal/DECISIONS.md` D-34): the brakes are the rate rule above, the eligibility and accepted-rules checks and the per-user rate limit on join. Confirm the join limit in the staging dry run.
 
 **Purge token** (for the cache purge after a season transition and `release.sh --purge-edge`)
 
@@ -120,7 +120,7 @@ Do these in the dashboard (or with your own tooling); tick each one and write th
 
 ## 3. Lichess side (archived)
 
-Superseded by the arena-server pivot (`docs/PLATFORM-PLAN.md`); the old text is in `docs/archive/lichess-portal/RUNBOOK-lichess.md`.
+Superseded by the arena-server pivot (`docs/portal/PLATFORM-PLAN.md`); the old text is in `docs/portal/archive/lichess-portal/RUNBOOK-lichess.md`.
 
 ## 4. Admin: enrol and first season
 
@@ -161,8 +161,8 @@ External: an uptime monitor on `https://<site>/healthz` (503 means the database 
 **Release** (workstation, from a clean checkout of the tip of `main` or a `v*` tag, submodules at their pinned commit):
 
 ```bash
-DEPLOY_HOST=admin@SERVER ./deploy/scripts/release.sh --dry-run   # refusals and the server's current release only
-DEPLOY_HOST=admin@SERVER ./deploy/scripts/release.sh             # asks for the word RELEASE
+DEPLOY_HOST=admin@SERVER ./deploy/portal/scripts/release.sh --dry-run   # refusals and the server's current release only
+DEPLOY_HOST=admin@SERVER ./deploy/portal/scripts/release.sh             # asks for the word RELEASE
 ```
 
 It builds in a clean clone with the full gates (`format:check`, `lint`, `check`, `test`, `build`, `test:e2e`; `--skip-e2e` only when CI is green for that commit), ships a checksummed archive, installs the locked production dependencies on the server as the service user, **snapshots the database, migrates, then switches** the `current` symlink atomically, restarts, waits `HEALTH_TIMEOUT` (60 s) for `/healthz` and `/api/season/status`, and **rolls the symlink back automatically** if either fails. It keeps the 5 newest releases. `--purge-edge` purges the whole edge cache afterwards (needs `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ZONE_ID` in your shell).
@@ -252,4 +252,4 @@ For each: **what you see, what to do, what to tell people**. Write down times; t
 
 ## 10. Manual mode (archived)
 
-Superseded by the arena-server pivot; the old text is in `docs/archive/lichess-portal/RUNBOOK-lichess.md`.
+Superseded by the arena-server pivot; the old text is in `docs/portal/archive/lichess-portal/RUNBOOK-lichess.md`.

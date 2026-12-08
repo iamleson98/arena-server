@@ -204,7 +204,7 @@ Playing chess on our own site, our own ratings or clocks, chat, mobile apps, pay
 All games are played on Lichess; the portal shows the ranking **live** as results change there.
 
 - **Live board per running tournament**: Lichess's top standing and player count refreshed every
-  15 s, the full results every 60 s (`docs/LICHESS.md`; running results can be briefly inconsistent,
+  15 s, the full results every 60 s (`docs/portal/archive/lichess-portal/LICHESS.md`; running results can be briefly inconsistent,
   so everything live is labelled "tạm thời / live" and replaced by the authoritative standings once the
   tournament is finished and re-synced).
 - **Live season standings**: the official standings (finished tournaments only) plus a clearly

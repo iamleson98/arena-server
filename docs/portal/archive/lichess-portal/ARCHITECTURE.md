@@ -2,8 +2,8 @@
 
 One **SvelteKit 5 full-stack app** (TypeScript, `adapter-node`) on the OVH VPS, SQLite for
 state, the `sui` component library for UI, Cloudflare in front. Chess itself (clocks,
-rules, pairing, anti-cheat) stays on Lichess. Requirements: `docs/FEATURES.md`; API facts:
-`docs/LICHESS.md`. The earlier own-platform design is archived in `docs/archive/own-platform/`.
+rules, pairing, anti-cheat) stays on Lichess. Requirements: `docs/portal/FEATURES.md`; API facts:
+`docs/portal/archive/lichess-portal/LICHESS.md`. The earlier own-platform design is archived in `docs/portal/archive/own-platform/`.
 
 ## 1. Shape
 

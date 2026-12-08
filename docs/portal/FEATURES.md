@@ -2,9 +2,9 @@
 
 A season-long chess contest with cash prizes. Players sign in on the portal and play on our
 own game server, `arena-server`; a 10-week qualifier ladder leads to a proctored 8-player final.
-Plan and decisions: `docs/PLATFORM-PLAN.md`, `docs/DECISIONS.md` D-35 onwards. Design:
-`docs/ARCHITECTURE.md`. The Lichess-based requirements are archived in
-`docs/archive/lichess-portal/FEATURES.md`.
+Plan and decisions: `docs/portal/PLATFORM-PLAN.md`, `docs/portal/DECISIONS.md` D-35 onwards. Design:
+`docs/portal/ARCHITECTURE.md`. The Lichess-based requirements are archived in
+`docs/portal/archive/lichess-portal/FEATURES.md`.
 
 **Status** of each item: **built** (kept from the Lichess baseline, may need adapting),
 **planned (slice N)** as in PLATFORM-PLAN §H. Every user-facing string exists in Vietnamese
@@ -104,7 +104,7 @@ audited in the same transaction and needs step-up.
 
 ## F8. Rules, appeals, communications (built in part)
 
-- Rules page in vi and en (`docs/OFFICIAL-RULES-DRAFT.md`, pending lawyer review, D-52);
+- Rules page in vi and en (`docs/portal/OFFICIAL-RULES-DRAFT.md`, pending lawyer review, D-52);
   versioned, prospective changes only, re-acceptance on material change.
 - One appeal per player during review, answered in writing.
 - Announcement banner; deadlines shown in local time plus ICT.

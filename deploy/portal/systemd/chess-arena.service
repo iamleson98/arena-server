@@ -1,6 +1,6 @@
 # The portal: one Node process (SvelteKit adapter-node), behind cloudflared only.
 #
-# Install: deploy/scripts/install-server.sh copies this file to /etc/systemd/system/.
+# Install: deploy/portal/scripts/install-server.sh copies this file to /etc/systemd/system/.
 # Layout:  /srv/chess-arena/current -> releases/<timestamp>   (code, read-only for the service)
 #          /var/lib/chess-arena                               (SQLite + media, the only writable path)
 #          /etc/chess-arena/env                               (secrets, 0640 root:chess-arena)
@@ -36,7 +36,7 @@ RestartSec=3
 KillSignal=SIGTERM
 TimeoutStopSec=40
 LimitNOFILE=65536
-# Starting values, not measured (docs/CAPACITY.md has no memory number yet): MemoryHigh makes the
+# Starting values, not measured (docs/portal/CAPACITY.md has no memory number yet): MemoryHigh makes the
 # kernel reclaim first, MemoryMax kills the process; Restart=always brings it back.
 MemoryHigh=768M
 MemoryMax=1G

@@ -9,9 +9,9 @@ arena tournaments with a rolling pairing pool, one-socket-per-page clients with
 reconnect and resync by event number.
 
 The three owner-mandated features (login, ranking, competition finding) are specified
-in `docs/FEATURES.md` and block release.
+in `docs/portal/FEATURES.md` and block release.
 
-## 1. Targets (to be proved by `arena-bench`, see `docs/CAPACITY.md`)
+## 1. Targets (to be proved by `arena-bench`, see `docs/portal/CAPACITY.md`)
 
 | Metric                                          | Target   | Hard ceiling (RAM-bound) |
 | ----------------------------------------------- | -------- | ------------------------ |
@@ -62,7 +62,7 @@ Advertised capacity = 60 % of the last load-test step where p99 held.
 ### 3.1 Sockets
 
 - One WebSocket per browser tab. Topics are subscribed on it: `me`, `lobby`,
-  `game:<id>`, `tour:<id>` (see `docs/PROTOCOL.md`).
+  `game:<id>`, `tour:<id>` (see `docs/portal/archive/own-platform/PROTOCOL.md`).
 - One task per socket (`select!` on socket read, outbound queue, shutdown).
   Outbound queue is a **bounded** `mpsc` of `Bytes` (cap 64); a full queue
   means a slow consumer and the socket is closed, never buffered without limit.
@@ -224,7 +224,7 @@ dark and light, keyboard-first, mobile-first, i18n (en + vi) from day one.
   CSS transforms, no layout thrash, one SVG layer). Piece art from a
   permissively licensed set. _Open owner decision:_ using GPL-3 chessground
   would make this project GPL-3; default is the own board (see
-  `docs/DECISIONS.md` D-04).
+  `docs/portal/DECISIONS.md` D-04).
 - Types are generated from Rust (`utoipa` → OpenAPI → `openapi-typescript`;
   WS messages via `ts-rs`). Never hand-edit generated code.
 - Pages: home (season countdown + live top 10 + podium of past champions + sponsors by tier + play now + next tournaments), lobby (create seek, quick pairing, live games), game (board,
@@ -249,7 +249,7 @@ dark and light, keyboard-first, mobile-first, i18n (en + vi) from day one.
   pairing wait, GC-free RSS. JSON logs via `tracing`. Grafana dashboard JSON
   in `observability/`.
 - Backups: `sqlite3 .backup` hourly to local + rclone to R2, restore drill in
-  `docs/RUNBOOK.md`.
+  `docs/portal/RUNBOOK.md`.
 - Deploy: static to Cloudflare Pages (`wrangler pages deploy`), server binary
   by `scripts/release.sh` (build in Docker, scp, atomic symlink swap,
   `systemctl restart`).
@@ -281,7 +281,7 @@ docs/                     ARCHITECTURE, PROTOCOL, DECISIONS, CAPACITY, RUNBOOK
 | 4   | `web`                                                 | `web/`                            | medium (low for styling) | orchestrator + browser check |
 | 5   | `arena-bench` + capacity run                          | `crates/arena-bench`              | medium                   | orchestrator                 |
 | 3b  | Season engine, sponsors, admin (server + db)          | `crates/arena-server`, `arena-db` | high                     | Opus review                  |
-| 6   | Deploy and runbook                                    | `deploy/`, `docs/RUNBOOK.md`      | medium                   | Opus review                  |
+| 6   | Deploy and runbook                                    | `deploy/`, `docs/portal/RUNBOOK.md`      | medium                   | Opus review                  |
 
 1 and 2 run in parallel (disjoint crates); 3 follows once 1 and 2 expose their
 public API; 4 starts as soon as `PROTOCOL.md` is frozen and runs beside 3 against a mock server.

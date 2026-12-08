@@ -5,7 +5,7 @@ description: Adding pages, components, forms, loads, i18n and the countdown in t
 
 # Building web features
 
-Read `docs/ARCHITECTURE.md` §6 and the F-section you implement.
+Read `docs/portal/ARCHITECTURE.md` §6 and the F-section you implement.
 
 1. **Svelte 5 runes** only (`$state`, `$derived`, `$effect`, snippets); TypeScript strict; no `any`.
    Routes are thin: `+page.svelte` wires data to components; logic lives in
@@ -31,7 +31,7 @@ Read `docs/ARCHITECTURE.md` §6 and the F-section you implement.
 9. **Budgets:** home ≤ 120 KB gzip JS, LCP < 1.5 s on 4G, Lighthouse accessibility 100.
 10. **Tests:** Vitest for logic, Playwright for flows against the real arena binary
     (`--dev-memory-journal`).
-11. **Motion:** follow `docs/DESIGN.md` section 9: View Transitions in `onNavigate` (named persistent bars),
+11. **Motion:** follow `docs/portal/DESIGN.md` section 9: View Transitions in `onNavigate` (named persistent bars),
     transform/opacity only, exit animations for sheets, toasts and banners, keyed list updates, no smooth
     scroll during swaps, `prefers-reduced-motion` respected; verify with a Playwright check that no console
     errors occur and that a navigation produces running animations.

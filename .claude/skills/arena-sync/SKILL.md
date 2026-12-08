@@ -5,8 +5,8 @@ description: Rules for the arena-server REST client (server/arena), the request 
 
 # Arena client and sync engine
 
-Read `docs/ARCHITECTURE.md` §4 and arena-server `docs/PROTOCOL.md` §6 (REST) and §8 (public
-HTTP) first (`/Users/leminh/Documents/arena-server/docs/PROTOCOL.md`; only those sections).
+Read `docs/portal/ARCHITECTURE.md` §4 and the arena wire contract `docs/PROTOCOL.md` §6 (REST) and
+§8 (public HTTP) first (only those sections).
 
 1. **Who calls what.** Only `server/sync` jobs and audited admin actions call `/api/v1`, through
    `server/arena`. Pages and loads never call arena; they read the SQLite mirror. The browser

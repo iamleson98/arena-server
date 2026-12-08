@@ -2,7 +2,7 @@
 
 The owner's actions, in order. Each item says **who** does it, **what** exactly, and **how to
 verify** it. Do not skip ahead: later items depend on earlier replies and on staging results.
-Operations detail is in `docs/RUNBOOK.md`; open Lichess questions are in `docs/LICHESS.md`.
+Operations detail is in `docs/portal/RUNBOOK.md`; open Lichess questions are in `docs/portal/archive/lichess-portal/LICHESS.md`.
 Tick an item only when its verification is written down (date, what you saw).
 
 ## A. Required code before launch (found while writing the deploy)
@@ -50,7 +50,7 @@ These are gaps in the code, not in the procedure. They block launch until built 
     openssl rand -base64 32     # ORGANIZER_TOKEN_KEY
     openssl rand -base64 32     # ADMIN_SECRET_KEY (different)
     ```
-    Fill `/etc/chess-arena/env` from `deploy/env.production.example`; mode `0640 root:chess-arena`.
+    Fill `/etc/chess-arena/env` from `deploy/portal/env.production.example`; mode `0640 root:chess-arena`.
 - **Verify**: `ls -l /etc/chess-arena/env` shows `-rw-r----- root chess-arena`; `systemctl start chess-arena` after the first release does not print `refusing to start`; no secret appears in `git status`, the shell history (`HISTCONTROL=ignorespace` or edit with `sudo -e`) or the journal; the two keys exist **only** in the password manager and the env file, not in any snapshot (`grep -r "<first 8 chars of key>" /var/backups/chess-arena` finds nothing).
 
 ### 5. Required code (section A) merged and released (owner decides, implementors build)
@@ -59,7 +59,7 @@ These are gaps in the code, not in the procedure. They block launch until built 
 
 ### 6. Official Rules (owner and a lawyer)
 
-- **What**: `docs/OFFICIAL-RULES-DRAFT.md`, all ten sections, reviewed by a lawyer (prizes, age, identity verification, taxes, promotion law in Vietnam, alt accounts, appeals, privacy). Publish **version v1** in Vietnamese and English through `/admin/rules`; the Vietnamese text is authoritative.
+- **What**: `docs/portal/OFFICIAL-RULES-DRAFT.md`, all ten sections, reviewed by a lawyer (prizes, age, identity verification, taxes, promotion law in Vietnam, alt accounts, appeals, privacy). Publish **version v1** in Vietnamese and English through `/admin/rules`; the Vietnamese text is authoritative.
 - **Verify**: `/rules` and `/en/rules` show v1; every `[bracketed]` placeholder of the draft is gone; the lawyer's sign-off is saved; the sign-in page asks for acceptance of v1 and the accepted version is stored.
 
 ### 7. Sponsors (owner)
@@ -81,7 +81,7 @@ Use a **staging** server of the same shape (own domain or sub-domain, own Access
 3. Verify the **sync mirror**: tournament appears within a minute of creation; `/tournaments/<id>` shows the live ranking within about 30 s; after it finishes the results are `final`, the standings recompute, a re-sync at +10 min changes nothing.
 4. Verify **live standings**: `/api/live/standings` moves while the arena runs and is `provisional`.
 5. **Finalise** a throwaway season with the test arena: review screen, the 7-day hold shortened for the test, a fresh TOTP code, trophies written; a second finalise returns 409 `already_final`.
-6. Record the answers to the assumptions that `docs/LICHESS.md` lists as **unverified**; write each into LICHESS.md with the date:
+6. Record the answers to the assumptions that `docs/portal/archive/lichess-portal/LICHESS.md` lists as **unverified**; write each into LICHESS.md with the date:
     - [ ] **rating-history** shape (one point per day; the peak snapshot works with real data; swiss caps come from the portal's creation intent);
     - [ ] **sheet** and results fields the sync depends on exist as parsed (zod failures counted on `/admin/sync` must be 0);
     - [ ] **allow-list size limit** (item 4): create an arena with `conditions.allowList` of 50, 200, 1 000 names and see where Lichess refuses;
@@ -91,12 +91,12 @@ Use a **staging** server of the same shape (own domain or sub-domain, own Access
     - [ ] whether the organizer token with only the three scopes can accept join requests and create swiss events.
 7. Revoke the test account's token and confirm the degraded-mode behaviour of `RUNBOOK.md` section 10 (what keeps syncing, what stops).
 
-- **Verify**: the dated answers are in `docs/LICHESS.md`; any difference from the assumptions is a code or rules change **before** go-live.
+- **Verify**: the dated answers are in `docs/portal/archive/lichess-portal/LICHESS.md`; any difference from the assumptions is a code or rules change **before** go-live.
 
 ### 10. Load and soak (owner and an implementor)
 
-- **What**: `docs/CAPACITY.md` holds only what was **measured**. It currently has the unit-level numbers of `bun run test:perf` and says what has not been measured. Before launch, on the staging server: a real HTTP load test (home page and `/api/live/standings` through the tunnel, cache warm and cold, to the 1 000-visitor target of ARCHITECTURE §1), a 24-hour soak with sync enabled against the test team (memory of the process, event-loop lag, database and WAL size, backup duration at the real database size), and the effect of a restart during a running arena.
-- **Verify**: the numbers, the date, the machine and the command are written in `docs/CAPACITY.md`; `MemoryHigh`/`MemoryMax` in `chess-arena.service` are re-set from the measured memory.
+- **What**: `docs/portal/CAPACITY.md` holds only what was **measured**. It currently has the unit-level numbers of `bun run test:perf` and says what has not been measured. Before launch, on the staging server: a real HTTP load test (home page and `/api/live/standings` through the tunnel, cache warm and cold, to the 1 000-visitor target of ARCHITECTURE §1), a 24-hour soak with sync enabled against the test team (memory of the process, event-loop lag, database and WAL size, backup duration at the real database size), and the effect of a restart during a running arena.
+- **Verify**: the numbers, the date, the machine and the command are written in `docs/portal/CAPACITY.md`; `MemoryHigh`/`MemoryMax` in `chess-arena.service` are re-set from the measured memory.
 
 ### 11. Legal, privacy, accessibility (owner)
 

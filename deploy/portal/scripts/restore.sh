@@ -13,7 +13,7 @@
 #      over the live path (one atomic rename). Nothing is deleted: the old files stay for you.
 # It does not start the service. Afterwards: `arena migrate` (the snapshot may predate the current
 # schema), `arena audit verify --anchor <seq>:<hash>` against the last off-box head, then
-# `systemctl start chess-arena`. Sponsor logos: see docs/RUNBOOK.md "Restore drill".
+# `systemctl start chess-arena`. Sponsor logos: see docs/portal/RUNBOOK.md "Restore drill".
 #
 # --dry-run   do steps 1-3 on the snapshot only; change nothing
 # --yes       do not ask for the typed confirmation

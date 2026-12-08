@@ -1,16 +1,16 @@
 # Launch checklist (own platform)
 
-The definition of deploy-ready from `docs/PLATFORM-PLAN.md`, plus the owner's legal and
+The definition of deploy-ready from `docs/portal/PLATFORM-PLAN.md`, plus the owner's legal and
 operational items (§E). The Lichess checklist is archived in
-`docs/archive/lichess-portal/LAUNCH-CHECKLIST.md`. Everything that changes production is run by
-the owner, by hand (`docs/RUNBOOK.md`).
+`docs/portal/archive/lichess-portal/LAUNCH-CHECKLIST.md`. Everything that changes production is run by
+the owner, by hand (`docs/portal/RUNBOOK.md`).
 
 ## A. Deploy-ready (go / no-go gates)
 
 - [ ] All gates green in both repos (portal: `verifying-changes` full gate and e2e; arena: its
   own gates).
 - [ ] Load ladder at **twice the expected peak** with the abuse limits on, from Vietnam against
-  the real box; numbers recorded in `docs/CAPACITY.md`.
+  the real box; numbers recorded in `docs/portal/CAPACITY.md`.
 - [ ] Restore drill for **both** databases (portal SQLite and arena store) from the off-box copy.
 - [ ] A graceful deploy during live games loses nothing (arena drain and resume).
 - [ ] A ban survives a restart of arena (reconciler re-pushes within 30 s; tickets refused).
@@ -25,7 +25,7 @@ the owner, by hand (`docs/RUNBOOK.md`).
 
 1. [ ] **Lawyer review (D-52), blocks launch:** online-game licensing (Decree 147/2024);
    promotion registration (Commercial Law, Decree 81/2018); the rules text adapted from
-   `docs/OFFICIAL-RULES-DRAFT.md`.
+   `docs/portal/OFFICIAL-RULES-DRAFT.md`.
 2. [ ] Free entry confirmed in every channel (no paid perk changes eligibility).
 3. [ ] Prize tax: 10 % personal income tax withheld on prizes above 10 million VND; prizes stated
    gross of tax.

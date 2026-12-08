@@ -40,7 +40,7 @@ The demo database is about 0.5 MB, so these only show the scripts run, not how l
 production size: `backup.ts` snapshot 9 .. 48 ms (`VACUUM INTO` + `integrity_check`), `audit-verify.ts`
 and `audit-head.ts` on 3 audit rows, `gc.ts` 5 logos kept.
 
-## Not measured (do before launch; `docs/LAUNCH-CHECKLIST.md` item 10)
+## Not measured (do before launch; `docs/portal/LAUNCH-CHECKLIST.md` item 10)
 
 - HTTP throughput and latency of the origin and through Cloudflare; the "1 000 concurrent visitors,
   p95 < 300 ms origin" in ARCHITECTURE §1 is a **design target**, not a result.

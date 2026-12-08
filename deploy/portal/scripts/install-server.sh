@@ -2,11 +2,11 @@
 # install-server.sh - first install (and every re-run) on a fresh OVH Debian 12 / Ubuntu 24.04 VPS.
 #
 #   scp -r deploy <admin>@<server>:        # the whole deploy/ directory
-#   ssh <admin>@<server> sudo ./deploy/scripts/install-server.sh [options]
+#   ssh <admin>@<server> sudo ./deploy/portal/scripts/install-server.sh [options]
 #
 # It is idempotent: a second run changes nothing that is already right. It does NOT start the
-# portal (there is no release yet: deploy/scripts/release.sh does that), does NOT write secrets,
-# and does NOT touch sshd. The tunnel credentials are yours to create (docs/RUNBOOK.md).
+# portal (there is no release yet: deploy/portal/scripts/release.sh does that), does NOT write secrets,
+# and does NOT touch sshd. The tunnel credentials are yours to create (docs/portal/RUNBOOK.md).
 #
 # Options:
 #   --enable-firewall    turn ufw on: deny inbound except SSH (outbound open: cloudflared dials out).
@@ -160,15 +160,15 @@ install -d -m 0755 -o root -g root "$APP_ROOT" "$APP_ROOT/releases"
 install -d -m 0700 -o "$SERVICE_USER" -g "$SERVICE_USER" "$DATA_DIR" "$BACKUP_DIR"
 install -d -m 0750 -o root -g "$SERVICE_USER" "$CONF_DIR"
 if [ ! -e "$CONF_DIR/env" ]; then
-  install -m 0640 -o root -g "$SERVICE_USER" "$deploy/env.production.example" "$CONF_DIR/env"
-  echo "   wrote the TEMPLATE $CONF_DIR/env: edit it before the first release (docs/RUNBOOK.md)"
+  install -m 0640 -o root -g "$SERVICE_USER" "$deploy/portal/env.production.example" "$CONF_DIR/env"
+  echo "   wrote the TEMPLATE $CONF_DIR/env: edit it before the first release (docs/portal/RUNBOOK.md)"
 fi
 chmod 0640 "$CONF_DIR/env"
 
 say "systemd units and the arena command"
 for unit in chess-arena.service chess-arena-backup.service chess-arena-backup.timer \
   chess-arena-gc.service chess-arena-gc.timer chess-arena-audit-head.service chess-arena-audit-head.timer; do
-  install -m 0644 "$deploy/systemd/$unit" "/etc/systemd/system/$unit"
+  install -m 0644 "$deploy/portal/systemd/$unit" "/etc/systemd/system/$unit"
 done
 install -m 0755 "$here/arena.sh" /usr/local/bin/arena
 install -m 0755 "$here/restore.sh" /usr/local/sbin/chess-arena-restore
@@ -234,7 +234,7 @@ admin account with sudo. Put the settings in /etc/ssh/sshd_config.d/10-chess-are
 then `sshd -t && systemctl reload ssh`, from a second open session. OVH also has an edge firewall
 in its control panel: allow SSH from your own address there too, if you use it.
 
-Next: docs/RUNBOOK.md "First install" (env file, cloudflared tunnel, first release).
+Next: docs/portal/RUNBOOK.md "First install" (env file, cloudflared tunnel, first release).
 NOTES
 
 check || true

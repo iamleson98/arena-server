@@ -1,10 +1,10 @@
 # Own-platform plan (2026-12-08)
 
 The portal stops mirroring Lichess and becomes the front end of our own game server,
-`arena-server` (Rust, `github.com/iamleson98/arena-server`). Contests run a few months and end
+`arena-server` (Rust, the crates at the root of this repository). Contests run a few months and end
 with cash prizes, so fairness and auditability come first. Design by the Fable advisor; owner
 answers recorded below. The Lichess-based design stays in git history (tag `lichess-baseline`)
-and in `docs/archive/`.
+and in `docs/portal/archive/`.
 
 ## Decisions
 
@@ -12,7 +12,7 @@ and in `docs/archive/`.
 |---|---|---|
 | 1 | The portal is this app (chess-arena), pivoted from Lichess to arena-server | owner: yes |
 | 2 | Sign-in: Google (OIDC + PKCE) **and** own email + password accounts (needs an email service for verification and password reset) | owner: chosen |
-| 3 | Repository: public `github.com/iamleson98/chess-arena` | owner: chosen |
+| 3 | Repository: public; since 2026-12-09 one repository with arena-server (`github.com/iamleson98/arena-server`, the portal in `web/`, D-57) | owner: chosen |
 | 4 | Board: our own Svelte component with sui; `chess.js` (BSD-2-Clause, pinned) for client legality and SAN; no chessground (GPL-3.0) | default |
 | 5 | Hosting: one 6 vCPU VPS in Vietnam or Singapore; arena-server direct on :443 at `play.<domain>`; portal on loopback behind cloudflared at `chess.<domain>`, Cloudflare Access on `/admin` | default |
 | 6 | Format: 10-week qualifier ladder played only in published sessions, then a video-proctored 8-player round-robin final that alone decides the cash | default |
@@ -37,7 +37,7 @@ and in `docs/archive/`.
   `server/seasons`, `season/lifecycle.ts`, `season/finalist.ts` scaffolding, tables
   `rules_version`, `appeal`, `announcement`, `trophy`, `podium_watch`, `flag_report`,
   `evidence_snapshot`, `session_net_hash`, i18n, the `/admin` shell, `/api/time`, the countdown,
-  `deploy/`.
+  `deploy/portal/`.
 - **Change:** `user` keyed by an integer id (never reused; it is the ticket `sub`, PROTOCOL §5.2,
   `1..=2^53-1`) with an `identity(provider, subject)` table (`google`, `password`); `auth/oauth.ts`
   becomes generic OIDC with PKCE; `server/lichess` becomes `server/arena` (typed REST client, zod
@@ -47,7 +47,7 @@ and in `docs/archive/`.
   clocks.
 - **Delete (docs archived):** `server/organizer`, `organizer_token`, `team_member`,
   `rating_history_snapshot`, `season/bands.ts`, the points-table half of `season/scoring.ts`,
-  FEATURES F2a, F3, F6 manual mode, `docs/LICHESS.md`, LAUNCH-CHECKLIST B1, B2, B9, the mock
+  FEATURES F2a, F3, F6 manual mode, `docs/portal/archive/lichess-portal/LICHESS.md`, LAUNCH-CHECKLIST B1, B2, B9, the mock
   Lichess e2e (e2e runs the real arena binary with `--dev-memory-journal`), skill `lichess-sync`
   (becomes `arena-sync`).
 - **Rules that change in AGENTS.md:** pages and loads never call arena REST; the browser talks
@@ -76,7 +76,7 @@ announcement banner, session countdown, optional browser Notification API).
 Board: `web/src/lib/features/board/`, pointer events (drag and tap-tap), legal destinations, one
 premove, promotion picker, last-move and check highlights, own or CC0 sounds, the original
 `pieces.svg` from arena-server's viewer, socket and game logic ported from
-`arena-server/crates/arena-server/viewer/assets/`. Clocks from the `hello.ts`/`n.ts` offset on
+`crates/arena-server/viewer/assets/`. Clocks from the `hello.ts`/`n.ts` offset on
 `performance.now()`. PROTOCOL §5.5-5.6 exactly: backoff with jitter, resume token, `full` on
 reconnect, no automatic reconnect on 4409 or 4403, `end` with `arch` is final. No `$app` imports
 in the board and client so hocvui.org can embed them later.
@@ -158,7 +158,7 @@ watches as a guest, the `rating` frame shows, a reload mid-game resumes and `kil
 resumes the game.
 
 Deploy-ready: all gates green in both repos; load ladder at twice the expected peak with limits
-on, recorded in `docs/CAPACITY.md`; restore drill for both databases; a graceful deploy during
+on, recorded in `docs/portal/CAPACITY.md`; restore drill for both databases; a graceful deploy during
 live games loses nothing; a ban survives a restart; season standings equal an independent replay
 from a backup; a dry-run season finalised including a disqualification and an appeal; rules and
 privacy notice in vi and en; legal flags answered; alerting fires in a test; rollback rehearsed.

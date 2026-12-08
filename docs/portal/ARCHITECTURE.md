@@ -1,11 +1,11 @@
 # Architecture (portal + arena-server)
 
-The portal (this repo, SvelteKit 5, `adapter-node`, SQLite via Drizzle, UI from `sui`) is the
-front end and the contest office; `arena-server` (Rust, `github.com/iamleson98/arena-server`)
+The portal (`web/` in this repository, SvelteKit 5, `adapter-node`, SQLite via Drizzle, UI from `sui`) is the
+front end and the contest office; `arena-server` (Rust, `crates/` in the same repository)
 plays the games, keeps clocks and ratings, and folds the season ladder. Plan:
-`docs/PLATFORM-PLAN.md`; decisions D-35 onwards. The wire contract is arena's
+`docs/portal/PLATFORM-PLAN.md`; decisions D-35 onwards. The wire contract is arena's
 `docs/PROTOCOL.md` (§5 sockets and tickets, §6 admin REST, §8 public HTTP). The Lichess design
-is archived in `docs/archive/lichess-portal/ARCHITECTURE.md`.
+is archived in `docs/portal/archive/lichess-portal/ARCHITECTURE.md`.
 
 Status markers: **built** (kept from the baseline), **slice N** (planned, PLATFORM-PLAN §H).
 
@@ -151,7 +151,7 @@ of `season/scoring.ts`, the mock Lichess e2e.
   (arena drain and resume).
 - Observability: structured logs, `/healthz`, Prometheus text on localhost; alerting through a
   chat webhook and an external uptime ping (D-51).
-- Capacity claims are measured and recorded in `docs/CAPACITY.md`.
+- Capacity claims are measured and recorded in `docs/portal/CAPACITY.md`.
 
 ## 9. Slices
 

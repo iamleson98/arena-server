@@ -1,6 +1,6 @@
 # Official Rules (DRAFT v0.1, for owner and legal review before publishing)
 
-> This draft implements the defaults in `docs/FEATURES.md` and `docs/DECISIONS.md`. Bracketed
+> This draft implements the defaults in `docs/portal/FEATURES.md` and `docs/portal/DECISIONS.md`. Bracketed
 > items `[...]` are owner decisions or facts to fill in. It is not legal advice: have a lawyer
 > review the prize, age, identity-verification, tax and promotion-law sections (Vietnam: check
 > trade-promotion rules when sponsors fund prizes) before the season opens. Publish it in
