@@ -1,7 +1,8 @@
 // Runs a local arena-server for the play UI (development and the arena e2e). It writes a dev
 // configuration next to its keys in `data/arena-dev/` (an Ed25519 ticket key whose public half is
 // in the arena keyring, a self-signed certificate, a resume key), allows the portal origins and
-// starts the `arena` binary of the arena-server repository in the foreground.
+// starts the `arena` binary, built from the Rust workspace at the repository root, in the
+// foreground.
 //
 //   node scripts/arena-dev.ts [--build] [--fresh] [--memory] [--port 4190]
 //                             [--origin http://localhost:3003] [--dir data/arena-dev]
@@ -20,9 +21,7 @@ import path from 'node:path';
 import { parseArgs } from 'node:util';
 
 const WEB = path.resolve(import.meta.dirname, '..');
-const ARENA_REPO = path.resolve(
-	process.env.ARENA_SERVER_DIR ?? path.join(WEB, '../../arena-server')
-);
+const ARENA_REPO = path.resolve(process.env.ARENA_SERVER_DIR ?? path.join(WEB, '..'));
 const ARENA_BINARY = path.join(ARENA_REPO, 'target/release/arena');
 const KID = 'portal-dev';
 

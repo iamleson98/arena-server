@@ -6,7 +6,7 @@ import { OUTBOX_UNHANDLED_KEY } from './outbox.ts';
 import { getJson } from './state.ts';
 import { syncRuntimeStatus, type SyncRuntimeStatus } from './status.ts';
 
-/** The banner turns stale at three times the job's cadence (docs/ARCHITECTURE.md §4). */
+/** The banner turns stale at three times the job's cadence (docs/portal/ARCHITECTURE.md §4). */
 export const STALE_FACTOR = 3;
 
 export const lastSuccessKey = (job: string) => `last_success:${job}`;

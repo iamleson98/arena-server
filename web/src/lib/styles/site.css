@@ -1,6 +1,6 @@
 /*
  * Public-site styles that Tailwind utilities do not express: the hero texture, keyframes, view
- * transitions (docs/DESIGN.md section 9). Colours come from tokens.css; only transform and
+ * transitions (docs/portal/DESIGN.md section 9). Colours come from tokens.css; only transform and
  * opacity are animated (plus grid rows for disclosures).
  */
 

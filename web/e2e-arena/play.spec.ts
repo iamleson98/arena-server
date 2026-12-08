@@ -4,7 +4,7 @@ import { ARENA_BINARY } from '../playwright.arena.config.ts';
 
 test.skip(
 	!existsSync(ARENA_BINARY),
-	`arena binary not built (${ARENA_BINARY}): run \`cargo build --release -p arena-server\` in the arena-server repository, or set ARENA_SERVER_DIR`
+	`arena binary not built (${ARENA_BINARY}): run \`cargo build --release -p arena-server\` at the repository root, or set ARENA_SERVER_DIR`
 );
 
 const GAME_URL = /\/game\/([0-9A-Za-z]{8})$/;

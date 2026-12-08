@@ -9,7 +9,7 @@ const PORT = 4183;
 const ARENA_PORT = 4190;
 const ARENA_DIR = 'data/arena-e2e';
 export const ARENA_BINARY = path.resolve(
-	process.env.ARENA_SERVER_DIR ?? path.join(import.meta.dirname, '../../arena-server'),
+	process.env.ARENA_SERVER_DIR ?? path.join(import.meta.dirname, '..'),
 	'target/release/arena'
 );
 const built = existsSync(ARENA_BINARY);

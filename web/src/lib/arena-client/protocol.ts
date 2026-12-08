@@ -1,4 +1,4 @@
-// Wire protocol v1 of arena-server (docs/PROTOCOL.md in the arena-server repository): the frames
+// Wire protocol v1 of arena-server (docs/PROTOCOL.md at the repository root): the frames
 // a browser receives, parsed with zod at the boundary. Unknown fields are ignored; a frame whose
 // required fields are missing or mistyped is dropped (and counted by the socket), never thrown.
 import { z } from 'zod';

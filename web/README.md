@@ -1,6 +1,6 @@
 # Chess Arena web
 
-SvelteKit app of the season portal. Design: `../docs/ARCHITECTURE.md`, `../docs/DESIGN.md`.
+SvelteKit app of the season portal. Design: `../docs/portal/ARCHITECTURE.md`, `../docs/portal/DESIGN.md`.
 
 ```bash
 git submodule update --init            # from the repo root: web/vendor/sui
@@ -51,13 +51,13 @@ public pages (375, 768, 1280 wide, both themes) to the gitignored `tests/e2e/scr
 ## Playing locally against a real arena-server
 
 The play pages (`/play`, `/c`, `/game/<id>`, `/watch`) talk to arena-server directly from the
-browser. `scripts/arena-dev.ts` runs one from the arena-server repository (default
-`../../arena-server`, or `ARENA_SERVER_DIR`) with a dev configuration in `data/arena-dev/`: a
+browser. `scripts/arena-dev.ts` runs one built from the Rust workspace at the repository root
+(`..` from `web/`, or `ARENA_SERVER_DIR` for another checkout) with a dev configuration in `data/arena-dev/`: a
 self-signed certificate, a resume key and an Ed25519 ticket key whose public half is in the
 arena keyring; the portal origins are on its Origin allow list.
 
 ```bash
-bun run arena:dev -- --build          # cargo build --release -p arena-server, then start it
+bun run arena:dev -- --build          # cargo build --release -p arena-server (at ..), then start it
 # (--fresh wipes its database, --memory uses --dev-memory-journal, --port 4190 by default)
 
 PUBLIC_ARENA_URL=/__arena ARENA_DEV_PROXY=https://127.0.0.1:4190 ARENA_DEV_TICKETS=true \

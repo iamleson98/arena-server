@@ -1,5 +1,5 @@
 /*
- * Design tokens (docs/DESIGN.md section 2): the single source of colour, type, radius and
+ * Design tokens (docs/portal/DESIGN.md section 2): the single source of colour, type, radius and
  * space. Dark is the default; `html[data-theme='light']` switches to light (theme-init.js and
  * ThemeToggle set `data-theme` and the `.dark` class sui keys its variants on). The block at
  * the end maps sui's semantic variables onto these tokens instead of restyling components.

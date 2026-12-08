@@ -347,7 +347,7 @@ const wordmark = (text: string, color: string): Buffer =>
 	Buffer.from(
 		`<svg xmlns="http://www.w3.org/2000/svg" width="480" height="240"><rect width="480" height="240" fill="${color}"/><text x="240" y="138" font-family="sans-serif" font-size="56" font-weight="800" fill="#ffffff" text-anchor="middle">${text}</text></svg>`
 	);
-const hocvui = await logoOf(path.resolve('../docs/design/hocvui-logo.svg'));
+const hocvui = await logoOf(path.resolve('../docs/portal/design/hocvui-logo.svg'));
 const specs = [
 	{
 		name: 'Học Vui',

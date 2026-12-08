@@ -11,7 +11,7 @@ import { backupDir, databasePath, log, rcloneUpload, rcloneUploadDir } from './c
  *   BACKUP_DIR            default ./data/backups (created 0700)
  *   BACKUP_KEEP_HOURLY    newest snapshots kept as they are (default 48)
  *   BACKUP_KEEP_DAILY     older snapshots: the newest of each UTC day, for this many days (default 30)
- *   RCLONE_REMOTE         optional off-box target, never required (see docs/RUNBOOK.md)
+ *   RCLONE_REMOTE         optional off-box target, never required (see docs/portal/RUNBOOK.md)
  *
  * The database holds sealed secrets only (admin TOTP) and password hashes; ADMIN_SECRET_KEY is
  * not read here and must never be put next to a snapshot.
