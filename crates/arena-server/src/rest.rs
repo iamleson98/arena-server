@@ -717,27 +717,47 @@ async fn rating(
 }
 
 #[derive(Serialize)]
-struct FeedJson {
-    games: Vec<SummaryJson>,
+struct FeedJson<T> {
+    /// [`SummaryJson`], or [`GameJson`] with `moves=1`.
+    games: Vec<T>,
     /// Pass as `after_seq` to continue (the last `seq` of this page, or the one asked for when
     /// the page is empty).
     next_seq: u64,
 }
 
-/// `GET /api/v1/feed?after_seq=&limit=`: games archived after `after_seq`, in commit order.
-/// A game whose result was quarantined (it can never be stored, D-31) is not in the feed.
+/// `GET /api/v1/feed?after_seq=&limit=&moves=`: games archived after `after_seq`, in commit
+/// order. With `moves=1` each item also carries its moves and clocks (the `games/{id}` shape),
+/// read in the same query. A game whose result was quarantined (it can never be stored, D-31)
+/// is not in the feed.
 async fn feed(
     State(api): State<Arc<Api>>,
     headers: HeaderMap,
     RawQuery(raw): RawQuery,
 ) -> ApiResult {
     let _permit = api.read(&headers).await?;
-    let pairs = query(raw.as_deref(), &["after_seq", "limit"])?;
+    let pairs = query(raw.as_deref(), &["after_seq", "limit", "moves"])?;
     let limit = limit(&pairs)?;
     let after = match find(&pairs, "after_seq") {
         None => 0,
         Some(text) => number(text).ok_or(ApiError::bad("bad-cursor", "after_seq is a number"))?,
     };
+    let with_moves = match find(&pairs, "moves") {
+        None => false,
+        Some("1") => true,
+        Some(_) => return Err(ApiError::bad("bad-query", "moves is 1 or absent")),
+    };
+    if with_moves {
+        let games = api
+            .reader
+            .feed_games(after, limit)
+            .await
+            .map_err(|e| ApiError::store(&e))?;
+        let next_seq = games.last().map_or(after, |g| g.summary.feed_seq);
+        return json(&FeedJson {
+            games: games.iter().map(game_json).collect(),
+            next_seq,
+        });
+    }
     let games = api
         .reader
         .feed(after, limit)

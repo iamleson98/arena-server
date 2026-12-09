@@ -61,6 +61,13 @@ const SELECT_FEED: &str = concat!(
     " FROM game g WHERE g.feed_seq > ? ORDER BY g.feed_seq LIMIT ?"
 );
 
+/// [`SELECT_FEED`] with the archive column, in [`SELECT_GAME`] order.
+const SELECT_FEED_GAMES: &str = concat!(
+    "SELECT ",
+    summary_columns!(),
+    ", g.archive FROM game g WHERE g.feed_seq > ? ORDER BY g.feed_seq LIMIT ?"
+);
+
 /// Largest page [`Reader::season_rows`] returns.
 pub const MAX_SEASON_PAGE: u32 = 5000;
 
@@ -194,6 +201,16 @@ fn change(row: &SqliteRow, at: usize) -> Result<RatingChange, StoreError> {
     })
 }
 
+/// A row of [`SELECT_GAME`] or [`SELECT_FEED_GAMES`]: the summary columns, then the archive.
+fn archived(row: &SqliteRow) -> Result<ArchivedGame, StoreError> {
+    let (moves, clk_cs) = decode_archive(row.try_get::<&[u8], _>(22)?)?;
+    Ok(ArchivedGame {
+        summary: summary(row)?,
+        moves,
+        clk_cs,
+    })
+}
+
 fn summary(row: &SqliteRow) -> Result<GameSummary, StoreError> {
     let get = |i: usize, what: &'static str| -> Result<u64, StoreError> {
         from_i64(row.try_get(i)?, what)
@@ -313,12 +330,7 @@ impl Reader {
         else {
             return Ok(None);
         };
-        let (moves, clk_cs) = decode_archive(row.try_get::<&[u8], _>(22)?)?;
-        Ok(Some(ArchivedGame {
-            summary: summary(&row)?,
-            moves,
-            clk_cs,
-        }))
+        archived(&row).map(Some)
     }
 
     /// The result of an archived game: status, outcome, plies and each side's last clock; `None`
@@ -389,6 +401,23 @@ impl Reader {
             .await?
             .iter()
             .map(summary)
+            .collect()
+    }
+
+    /// [`Reader::feed`] with each game's moves and clocks, read from the same row in the same
+    /// query.
+    pub async fn feed_games(
+        &self,
+        after_seq: u64,
+        limit: u32,
+    ) -> Result<Vec<ArchivedGame>, StoreError> {
+        sqlx::query(SELECT_FEED_GAMES)
+            .bind(to_i64(after_seq, "feed seq")?)
+            .bind(i64::from(limit.min(MAX_PAGE)))
+            .fetch_all(&self.pool)
+            .await?
+            .iter()
+            .map(archived)
             .collect()
     }
 

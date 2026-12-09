@@ -500,6 +500,24 @@ The wait is the writer tick plus one commit: the same commit releases the `end` 
 the players, so a client that waits for `end` sees no extra delay. Not measured: the gap under a
 backlog on the VPS (`journal_age`, normally under 250 ms before shedding starts), which bounds it.
 
+## The feed page with moves (`/api/v1/feed?moves=1`, 2026-12-09)
+
+`cargo test -p arena-store --release --test throughput feed_page -- --ignored --nocapture`, on an
+Apple M2 Pro (10 cores, 16 GB, macOS 27.2.1), local SSD. The store holds 2,000 archived games of
+80 plies each; one round reads a full page of 200 games with `Reader::feed_games` (summary
+columns plus the archive, decoded) and the same page with `Reader::feed` (summaries only), at
+cursors spread over the feed; 20 rounds, mean per page, three runs.
+
+| Run | `moves=1` page | Summary page |
+|---|---|---|
+| 1 | 0.76 ms | 0.65 ms |
+| 2 | 0.81 ms | 0.74 ms |
+| 3 | 0.60 ms | 0.54 ms |
+
+The moves add about 0.1 ms to a page that holds one read slot either way, against 200 separate
+`games/{id}` reads (200 slots) for the same data. Not measured: the JSON encoding of the page in
+the handler and the VPS figure (a warm page cache is assumed in both columns).
+
 ## To measure on the VPS (not measured; nothing here is a claim)
 
 Record each with the command, box, date and numbers.

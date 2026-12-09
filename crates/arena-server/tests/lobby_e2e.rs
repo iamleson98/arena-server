@@ -466,6 +466,14 @@ async fn seekers_are_paired_play_to_mate_and_the_result_is_served_by_the_api() {
     assert_eq!(feed["games"][0]["id"], gid.as_str());
     let seq = feed["next_seq"].as_u64().unwrap();
     assert_eq!(feed["games"][0]["seq"], seq);
+    let (status, full) = get(admin, "/api/v1/feed?after_seq=0&limit=10&moves=1").await;
+    assert_eq!(status, 200, "{full}");
+    assert_eq!(full["next_seq"], seq);
+    assert_eq!(
+        full["games"][0], game,
+        "moves=1 items are the games/{{id}} shape"
+    );
+    assert!(feed["games"][0].get("moves").is_none() && feed["games"][0].get("clk").is_none());
     let (_, empty) = get(admin, &format!("/api/v1/feed?after_seq={seq}")).await;
     assert_eq!(
         (
@@ -510,10 +518,17 @@ async fn seekers_are_paired_play_to_mate_and_the_result_is_served_by_the_api() {
         "/api/v1/users/1001/rating/chess960",
         "/api/v1/feed?after_seq=-1",
         "/api/v1/feed?after_seq=1&after_seq=2",
+        "/api/v1/feed?moves=0",
+        "/api/v1/feed?moves=true",
+        "/api/v1/feed?moves=1&moves=1",
+        "/api/v1/feed?moves=",
     ] {
         let (status, body) = get(admin, path).await;
         assert_eq!(status, 400, "{path}: {body}");
         assert!(body["code"].is_string() && body["message"].is_string());
+        if path.contains("moves") {
+            assert_eq!(body["code"], "bad-query", "{path}");
+        }
     }
 
     // The key is required, and only the exact key works.

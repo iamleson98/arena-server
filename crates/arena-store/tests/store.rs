@@ -486,6 +486,56 @@ async fn the_feed_pages_by_commit_order_and_never_misses_a_game() {
 }
 
 #[tokio::test]
+async fn the_feed_with_moves_is_the_archived_game_of_every_item() {
+    let (_dir, _cfg, mut store) = open().await;
+    let mut games: Vec<_> = (1..=5)
+        .map(|id| {
+            ended(
+                id * 10,
+                id,
+                id + 100,
+                Outcome::White,
+                1_800_000_000_000 + id,
+            )
+        })
+        .collect();
+    games[2].moves.truncate(3);
+    games[2].clk_cs.truncate(3);
+    store.writer.write_batch(&[], &games).await.unwrap();
+
+    let full = store.reader.feed_games(0, 10).await.unwrap();
+    assert_eq!(full.len(), 5);
+    let summaries = store.reader.feed(0, 10).await.unwrap();
+    for (item, summary) in full.iter().zip(&summaries) {
+        assert_eq!(&item.summary, summary);
+        let stored = store
+            .reader
+            .game(item.summary.header.game_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(item, &stored);
+    }
+    assert_eq!(full[2].moves.len(), 3);
+
+    // The same cursor and limit as the summary feed.
+    let page = store
+        .reader
+        .feed_games(full[1].summary.feed_seq, 2)
+        .await
+        .unwrap();
+    assert_eq!(page, full[2..4]);
+    assert!(
+        store
+            .reader
+            .feed_games(full[4].summary.feed_seq, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn a_rolled_back_batch_does_not_burn_feed_numbers() {
     let (_dir, cfg, mut store) = open().await;
     let mut p = probe(&cfg).await;
