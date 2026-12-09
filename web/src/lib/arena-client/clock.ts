@@ -39,6 +39,16 @@ export class ServerClock {
 /** A clock snapshot: centiseconds exact at `ts` (server ms); `run` counts down from `ts`. */
 export type ClockSnapshot = { w: number; b: number; run: Side | null; ts: number | null };
 
+/**
+ * The stopped clocks of a finished game after `ply` plies: both start at `init`, and `clk[i]` is
+ * the mover's clock after ply `i + 1` (white moves the odd plies), all centiseconds.
+ */
+export function clockAfterPly(init: number, clk: readonly number[], ply: number): ClockSnapshot {
+	const clock: ClockSnapshot = { w: init, b: init, run: null, ts: null };
+	for (let i = 0; i < ply && i < clk.length; i++) clock[i % 2 === 0 ? 'w' : 'b'] = clk[i]!;
+	return clock;
+}
+
 /** Remaining ms of `side` at server time `now` (null: not synced yet, the snapshot as is). */
 export function remainingMs(clock: ClockSnapshot, side: Side, now: number | null): number {
 	const base = clock[side] * 10;

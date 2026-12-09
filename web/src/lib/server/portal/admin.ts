@@ -1,7 +1,8 @@
 import { and, desc, eq } from 'drizzle-orm';
+import { ARENA_FEED_JOB, FEED_HEAD_KEY, FEED_SEQ_KEY } from '../arena/types.ts';
 import { nameKey } from '../auth/names.ts';
 import type { Db } from '../db/connection.ts';
-import { auditLog, season } from '../db/schema.ts';
+import { auditLog, feedReject, season } from '../db/schema.ts';
 import { GENESIS_HASH, auditHash } from '../standings/audit.ts';
 import {
 	finalistStats,
@@ -13,6 +14,7 @@ import { getSeasonOverview, listSeasons } from '../seasons/service.ts';
 import { seasonConfig } from '../standings/loader.ts';
 import { getSyncHealth, type SyncHealth } from '../sync/health.ts';
 import { yieldToLoop } from '../sync/mirror.ts';
+import { getState } from '../sync/state.ts';
 import { pageOf, pagingOf } from './common.ts';
 import type {
 	AdminAuditModel,
@@ -23,7 +25,6 @@ import type {
 	AdminParticipantsModel,
 	AdminSyncDashboardModel,
 	AdminSyncSummary,
-	AdminTournamentsModel,
 	AuditRowView,
 	AuditVerdict,
 	FinalistRow
@@ -108,7 +109,10 @@ export function adminDashboard(db: Db, now: number = Date.now()): AdminDashboard
 	};
 }
 
-/** Per-job health, the last runs of every job and a check that finished tournaments look authoritative. */
+/** Feed rejects listed on the sync page. */
+export const FEED_REJECTS_SHOWN = 20;
+
+/** Per-job health, the last runs of every job and the arena feed's cursor and rejects. */
 export function adminSyncDashboard(db: Db, now: number = Date.now()): AdminSyncDashboardModel {
 	const health = getSyncHealth({ db, now });
 	const runs = db.$client.prepare(
@@ -122,41 +126,25 @@ export function adminSyncDashboard(db: Db, now: number = Date.now()): AdminSyncD
 				{ error: string | null }[]
 		).map((r) => ({ ...r, error: trim(r.error) }))
 	) as AdminSyncDashboardModel['recentRuns'];
-	const rows = db.$client
-		.prepare(
-			`SELECT t.id, t.name,
-			   (SELECT count(*) FROM tournament_result r WHERE r.tournament_id = t.id) AS resultRows,
-			   (SELECT count(*) FROM tournament_result r WHERE r.tournament_id = t.id AND r.final = 1) AS finalRows,
-			   (SELECT max(fetched_at) FROM lichess_snapshot s WHERE s.kind = 'tournament_final' AND s.ref_id = t.id) AS lastFinalSyncAt
-			 FROM tournament t JOIN season se ON se.id = t.season_id
-			 WHERE t.status = 'finished' AND se.status != 'final'
-			 ORDER BY t.starts_at, t.id`
-		)
-		.all() as {
-		id: string;
-		name: string;
-		resultRows: number;
-		finalRows: number;
-		lastFinalSyncAt: number | null;
-	}[];
+	const rejects = db
+		.select()
+		.from(feedReject)
+		.orderBy(desc(feedReject.id))
+		.limit(FEED_REJECTS_SHOWN)
+		.all()
+		.map((r) => ({ ...r, reason: trim(r.reason) ?? '' }));
+	const seq = getState(db, FEED_SEQ_KEY);
 	return {
 		serverNow: now,
 		health,
 		recentRuns,
-		reconciliation: rows.map((r) => ({
-			tournamentId: r.id,
-			name: r.name,
-			resultRows: r.resultRows,
-			finalRows: r.finalRows,
-			lastFinalSyncAt: r.lastFinalSyncAt,
-			issues: [
-				...(r.resultRows === 0 ? (['no_results'] as const) : []),
-				...(r.resultRows > 0 && r.finalRows < r.resultRows
-					? (['results_not_final'] as const)
-					: []),
-				...(r.lastFinalSyncAt === null ? (['no_final_sync'] as const) : [])
-			]
-		}))
+		feed: {
+			seq: seq === undefined ? null : Number(seq),
+			head: getState(db, FEED_HEAD_KEY) ?? null,
+			job: health.jobs.find((j) => j.name === ARENA_FEED_JOB) ?? null,
+			rejectCount: count(db, 'SELECT count(*) AS n FROM feed_reject'),
+			rejects
+		}
 	};
 }
 
@@ -217,60 +205,6 @@ export function adminParticipants(
 		})),
 		paging: pagingOf(window, total),
 		counts
-	};
-}
-
-/** Mirror rows of a season's tournaments with their result and final-sync state. */
-export function adminTournaments(
-	db: Db,
-	seasonId: string,
-	now: number = Date.now()
-): AdminTournamentsModel {
-	const rows = db.$client
-		.prepare(
-			`SELECT t.*,
-			   (SELECT count(*) FROM tournament_result r WHERE r.tournament_id = t.id) AS resultRows,
-			   (SELECT count(*) FROM tournament_result r WHERE r.tournament_id = t.id AND r.final = 1) AS finalRows,
-			   (SELECT max(fetched_at) FROM lichess_snapshot s WHERE s.kind = 'tournament_final' AND s.ref_id = t.id) AS lastFinalSyncAt
-			 FROM tournament t WHERE t.season_id = ? ORDER BY t.starts_at, t.id`
-		)
-		.all(seasonId) as (Record<string, unknown> & {
-		id: string;
-		lichess_id: string;
-		kind: string;
-		name: string;
-		clock: string;
-		perf: string | null;
-		status: string;
-		starts_at: number;
-		finished_at: number | null;
-		created_by_portal: number;
-		bracket_cap: number | null;
-		field_size: number | null;
-		resultRows: number;
-		finalRows: number;
-		lastFinalSyncAt: number | null;
-	})[];
-	return {
-		serverNow: now,
-		seasonId,
-		tournaments: rows.map((r) => ({
-			id: r.id,
-			lichessId: r.lichess_id,
-			name: r.name,
-			kind: r.kind as 'arena' | 'swiss',
-			clock: r.clock,
-			perf: r.perf,
-			status: r.status,
-			startsAt: r.starts_at,
-			finishedAt: r.finished_at,
-			createdByPortal: r.created_by_portal === 1,
-			bracketCap: r.bracket_cap,
-			fieldSize: r.field_size,
-			resultRows: r.resultRows,
-			finalRows: r.finalRows,
-			lastFinalSyncAt: r.lastFinalSyncAt
-		}))
 	};
 }
 

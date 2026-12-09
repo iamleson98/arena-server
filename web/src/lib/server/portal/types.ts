@@ -1,3 +1,4 @@
+import type { PerfName } from '../arena/types.ts';
 import type { FinalistStats, SessionOverlap, CommonOpponents } from '../season/index.ts';
 import type { SeasonOverview } from '../seasons/service.ts';
 import type { PublicSponsors } from '../sponsors/service.ts';
@@ -94,12 +95,6 @@ export interface PodiumPreview {
 
 export type TournamentPhase = 'upcoming' | 'running' | 'finished' | 'cancelled';
 
-export interface ConditionView {
-	/** `team_member`, `allow_list`, `min_account_age_days`, `min_rated_games`, `min_rating`, `max_rating`, `titled_only`. */
-	key: string;
-	value: number | null;
-}
-
 export interface TournamentCard {
 	/** Our id (route key) and Lichess's. */
 	id: string;
@@ -192,51 +187,6 @@ export interface StandingsModel {
 	data: DataAge;
 }
 
-// ---- tournaments ----
-
-export interface TournamentListModel {
-	serverNow: number;
-	season: SeasonSummary | null;
-	items: TournamentCard[];
-	paging: Paging;
-	/** Perfs present in the season, for the filter chips. */
-	perfs: string[];
-	counts: Record<TournamentPhase, number>;
-	data: DataAge;
-}
-
-export interface TournamentResultRow extends PlayerRef {
-	/** Lichess's rank, never re-sorted. */
-	rank: number;
-	score: number;
-	performance: number | null;
-	rating: number | null;
-	gamesPlayed: number | null;
-	played: boolean;
-	/** This row is the authoritative final result. */
-	final: boolean;
-	/** Season points earned here (exact numerator over `pointsDen`); null when not (yet) scored. */
-	pointsNum: number | null;
-	points: number | null;
-	/** Counted toward the player's season total; null when not scored. */
-	counted: boolean | null;
-	/** Why it did not count (`beyond_best_n`, `weekly_cap`, `not_active`...); null when it did or is unscored. */
-	notCountedReason: string | null;
-}
-
-export interface TournamentModel {
-	serverNow: number;
-	tournament: TournamentCard & { conditions: ConditionView[] };
-	pointsDen: number | null;
-	/** Every mirrored row is final: otherwise the results are provisional (live). */
-	final: boolean;
-	results: TournamentResultRow[];
-	paging: Paging;
-	/** Newest mirror write of these results. */
-	resultsFetchedAt: number | null;
-	data: DataAge;
-}
-
 // ---- player ----
 
 export interface PlayerResult {
@@ -262,7 +212,7 @@ export interface TrophyView {
 	awardedAt: number;
 }
 
-export interface PlayerModel extends PlayerRef {
+export interface PlayerSeasonModel extends PlayerRef {
 	serverNow: number;
 	joinedAt: number | null;
 	season: {
@@ -279,6 +229,108 @@ export interface PlayerModel extends PlayerRef {
 	} | null;
 	trophies: TrophyView[];
 	data: DataAge;
+}
+
+// ---- arena mirror: games, profiles, leaderboards ----
+
+/** Arena's perf names; also the leaderboard route key. */
+export type PerfSlug = PerfName;
+
+/** How fresh a mirror is, from its sync job's health (stale at three times its cadence). */
+export interface MirrorHealth {
+	stale: boolean;
+	/** `now - last success`; null before the first success. */
+	lagMs: number | null;
+}
+
+/** One side of a mirrored game: the portal name (null once erased) and arena's rating change. */
+export interface ReplaySide {
+	name: string | null;
+	/** Display rating before the game, and `after - before`; null unless the rating was applied. */
+	rating: number | null;
+	delta: number | null;
+}
+
+/** A finished game from the mirror, as the replay page shows it. */
+export interface ReplayModel {
+	id: string;
+	/** UCI, one per ply. */
+	moves: string[];
+	/** Centiseconds; `clk[i]` is the mover's clock after ply `i + 1`. */
+	clk: number[];
+	init: number;
+	inc: number;
+	rated: boolean;
+	perf: PerfSlug | null;
+	status: string;
+	result: string;
+	startMs: number;
+	endMs: number;
+	white: ReplaySide;
+	black: ReplaySide;
+}
+
+export interface PlayerRatingView {
+	perf: PerfSlug;
+	rating: number;
+	rd: number;
+	provisional: boolean;
+	games: number;
+	lastMs: number;
+}
+
+/** A perf's rating after each rated game, oldest first (at most `HISTORY_POINTS`). */
+export interface RatingHistory {
+	perf: PerfSlug;
+	points: { endMs: number; rating: number }[];
+}
+
+export interface PlayerGameView {
+	id: string;
+	endMs: number;
+	color: 'w' | 'b';
+	/** The opponent's portal name; null once erased. */
+	opponent: string | null;
+	perf: PerfSlug | null;
+	rated: boolean;
+	init: number;
+	inc: number;
+	status: string;
+	/** From this player's side. */
+	outcome: 'win' | 'loss' | 'draw' | 'none';
+	ratingAfter: number | null;
+	delta: number | null;
+}
+
+/** The public profile: arena ratings, history, the game list (keyset pages) and trophies. */
+export interface PlayerModel extends PlayerRef {
+	serverNow: number;
+	ratings: PlayerRatingView[];
+	history: RatingHistory[];
+	games: PlayerGameView[];
+	/** The `before` cursor of the next page (`<end_ms>.<id>`); null on the last page. */
+	nextBefore: string | null;
+	/** The page shows games older than a cursor (not the first page). */
+	paged: boolean;
+	trophies: TrophyView[];
+	mirror: MirrorHealth;
+}
+
+export interface LeaderboardRow extends PlayerRef {
+	rank: number;
+	rating: number;
+	rd: number;
+	games: number;
+	lastMs: number;
+}
+
+export interface LeaderboardModel {
+	serverNow: number;
+	perf: PerfSlug;
+	rows: LeaderboardRow[];
+	/** Arena's `updated_ms` and filters; null before the first mirror of this perf. */
+	meta: { updatedMs: number; minGames: number; maxRd: number; activeDays: number } | null;
+	mirror: MirrorHealth;
 }
 
 // ---- rules and champions ----
@@ -371,30 +423,6 @@ export interface AdminParticipantsModel {
 	counts: Record<string, number>;
 }
 
-export interface AdminTournamentRow {
-	id: string;
-	lichessId: string;
-	name: string;
-	kind: 'arena' | 'swiss';
-	clock: string;
-	perf: string | null;
-	status: string;
-	startsAt: number;
-	finishedAt: number | null;
-	createdByPortal: boolean;
-	bracketCap: number | null;
-	fieldSize: number | null;
-	resultRows: number;
-	finalRows: number;
-	lastFinalSyncAt: number | null;
-}
-
-export interface AdminTournamentsModel {
-	serverNow: number;
-	seasonId: string;
-	tournaments: AdminTournamentRow[];
-}
-
 export interface AdminAuditModel {
 	serverNow: number;
 	rows: AuditRowView[];
@@ -439,15 +467,24 @@ export interface AdminSyncDashboardModel {
 		pausedMs: number;
 		error: string | null;
 	}[];
-	/** Per finished season tournament: do the mirrored results look authoritative? */
-	reconciliation: {
-		tournamentId: string;
-		name: string;
-		resultRows: number;
-		finalRows: number;
-		lastFinalSyncAt: number | null;
-		issues: ('no_results' | 'results_not_final' | 'no_final_sync')[];
-	}[];
+	/** The arena feed mirror: cursor, lag behind the last success and the rejected items. */
+	feed: {
+		/** The last `seq` mirrored; null before the first page. */
+		seq: number | null;
+		/** The id of the game at the cursor (the fence against a rewound arena). */
+		head: string | null;
+		/** Health of the `arena_feed` job; null while this process never registered it. */
+		job: SyncHealth['jobs'][number] | null;
+		rejectCount: number;
+		/** The newest rejects, reason trimmed. */
+		rejects: {
+			id: number;
+			seq: number | null;
+			gameId: string | null;
+			reason: string;
+			at: number;
+		}[];
+	};
 }
 
 export interface FinalistRow extends AdminPlayerRef {

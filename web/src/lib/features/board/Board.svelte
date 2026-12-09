@@ -265,10 +265,10 @@
 							></span>
 						{/if}
 						{#if coordinates && c === 0}
-							<span class="coord rank" aria-hidden="true">{sq[1]}</span>
+							<span class="coord rank" data-coord={sq[1]} aria-hidden="true"></span>
 						{/if}
 						{#if coordinates && r === 7}
-							<span class="coord file" aria-hidden="true">{sq[0]}</span>
+							<span class="coord file" data-coord={sq[0]} aria-hidden="true"></span>
 						{/if}
 					</button>
 				{/each}
@@ -443,6 +443,10 @@
 		line-height: 1;
 		pointer-events: none;
 		color: var(--sq-dark);
+	}
+	/* drawn by CSS: the square's name already says it, so its text stays out of the label */
+	.coord::before {
+		content: attr(data-coord);
 	}
 	.sq.dark .coord {
 		color: var(--sq-light);

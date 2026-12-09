@@ -31,6 +31,21 @@ import { adminSecretKey } from '../src/lib/server/auth/stepup/config.ts';
 import { base32Encode } from '../src/lib/server/auth/stepup/base32.ts';
 import { recomputeSeason, refreshLive } from '../src/lib/server/standings/recompute.ts';
 import { addFinalSnapshot, addResults, shuffled } from '../tests/standings/world.ts';
+import {
+	OPENINGS,
+	addLeaderboard,
+	addMirrorGame,
+	addRating
+} from '../tests/portal/mirror-world.ts';
+import {
+	ARENA_FEED_JOB,
+	ARENA_LEADERBOARD_JOB,
+	ARENA_RATINGS_JOB,
+	FEED_HEAD_KEY,
+	FEED_SEQ_KEY,
+	leaderboardMetaKey,
+	type PerfCode
+} from '../src/lib/server/arena/types.ts';
 import { nameKey } from '../src/lib/schemas/profile.ts';
 
 // Deterministic demo database for the public pages, screenshots and Playwright. Everything is
@@ -280,7 +295,13 @@ addResults(db, running, order(field(0.6)), { final: false, fetchedAt: NOW - 30_0
 );
 
 // ---- sync health: static demo jobs that never turn stale on their own ----
-for (const name of ['standings_recompute', 'live_projection']) {
+for (const name of [
+	'standings_recompute',
+	'live_projection',
+	ARENA_FEED_JOB,
+	ARENA_RATINGS_JOB,
+	ARENA_LEADERBOARD_JOB
+]) {
 	db.insert(syncJob)
 		.values({ name, cadenceMs: DAY, nextRunAt: NOW + DAY, enabled: true })
 		.run();
@@ -288,6 +309,82 @@ for (const name of ['standings_recompute', 'live_projection']) {
 		.values({ key: `last_success:${name}`, value: String(NOW - 45_000), updatedAt: NOW })
 		.run();
 }
+
+// ---- arena mirror: games, ratings, leaderboards (as the sync jobs would have copied them) ----
+// `DemoG001` is the demo player's newest game; they have more than a page of games.
+const RESULTS = ['1-0', '0-1', '1/2-1/2'] as const;
+const DEMO_GAMES = 90;
+const elo = new Map(players.map((p) => [p.id, p.rating - 600]));
+const gamesOf = new Map<number, number>();
+let lastGameId = '';
+for (let n = 1; n <= DEMO_GAMES; n++) {
+	// the demo player is in every third game, the rest pair neighbours of the table
+	const a = n % 3 === 0 ? PLAYER_ID : players[(n * 7) % players.length]!.id;
+	let b = players[(n * 11 + 3) % players.length]!.id;
+	if (b === a) b = players[(n * 11 + 4) % players.length]!.id;
+	const [white, black] = n % 2 === 0 ? [a, b] : [b, a];
+	const opening = OPENINGS[n % OPENINGS.length]!;
+	const mated = opening === OPENINGS[3];
+	const result = mated ? '0-1' : RESULTS[between(0, 2)]!;
+	const score = result === '1-0' ? 1 : result === '0-1' ? 0 : 0.5;
+	const delta = Math.round((score - 0.5) * 16);
+	const rated = n % 10 !== 0;
+	const perf: PerfCode = n % 5 === 0 ? 2 : 3;
+	const before = { w: elo.get(white)!, b: elo.get(black)! };
+	const id = `DemoG${String(DEMO_GAMES + 1 - n).padStart(3, '0')}`;
+	addMirrorGame(db, {
+		id,
+		seq: n,
+		white,
+		black,
+		perf,
+		rated,
+		init: perf === 2 ? 6_000 : 18_000,
+		inc: perf === 2 ? 0 : 200,
+		endMs: NOW - (DEMO_GAMES + 1 - n) * 3 * HOUR,
+		status: mated ? 'mate' : result === '1/2-1/2' ? 'draw' : 'resign',
+		result,
+		moves: opening,
+		rating: rated ? { w: [before.w, delta], b: [before.b, -delta] } : undefined
+	});
+	if (rated) {
+		elo.set(white, before.w + delta);
+		elo.set(black, before.b - delta);
+		for (const user of [white, black]) gamesOf.set(user, (gamesOf.get(user) ?? 0) + 1);
+	}
+	lastGameId = id;
+}
+for (const [userId, games] of gamesOf) {
+	addRating(db, userId, 3, elo.get(userId)!, games, NOW - HOUR);
+}
+const board = [...gamesOf.keys()]
+	.sort((x, y) => elo.get(y)! - elo.get(x)!)
+	.slice(0, 20)
+	.map((userId) => ({
+		userId,
+		rating: elo.get(userId)!,
+		games: gamesOf.get(userId)!,
+		lastMs: NOW - HOUR
+	}));
+addLeaderboard(db, 3, board);
+for (const perf of [2, 3] as const) {
+	db.insert(syncState)
+		.values({
+			key: leaderboardMetaKey(perf),
+			value: JSON.stringify({
+				updatedMs: NOW - 40_000,
+				minGames: 1,
+				maxRd: 110,
+				activeDays: 30
+			}),
+			updatedAt: NOW
+		})
+		.run();
+}
+db.insert(syncState)
+	.values({ key: FEED_SEQ_KEY, value: String(DEMO_GAMES), updatedAt: NOW })
+	.run();
+db.insert(syncState).values({ key: FEED_HEAD_KEY, value: lastGameId, updatedAt: NOW }).run();
 
 // ---- standings ----
 const official = recomputeSeason(db, CURR, NOW - 25 * MINUTE);

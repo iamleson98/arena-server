@@ -11,7 +11,6 @@
 		pageHref
 	} from '#lib/features/admin/seasons/common.js';
 	import { useI18n } from '#lib/i18n/index.js';
-	import { SuiButton } from '#lib/sui/button/index.js';
 	import type { PageData } from './$types';
 
 	let { data }: { data: PageData } = $props();
@@ -42,13 +41,6 @@
 		>
 			{t('adminseason.nav.participants')}
 		</a>
-		<SuiButton
-			variant="outline"
-			size="sm"
-			href={pageHref('/admin/tournaments', { season: data.season.id }, locale)}
-		>
-			{t('adminseason.nav.tournaments')}
-		</SuiButton>
 		<!-- evidence: a full page load (a client navigation could not ask for the step-up), no prefetch -->
 		<a
 			class="border-border text-text hover:bg-surface-2 inline-flex min-h-9 items-center rounded-full border px-4 text-sm"

@@ -9,7 +9,7 @@ export const baseVi = {
 	'nav.play': 'Chơi',
 	'nav.watch': 'Xem',
 	'nav.standings': 'Xếp hạng',
-	'nav.tournaments': 'Giải đấu',
+	'nav.leaderboard': 'Bảng hệ số',
 	'nav.me': 'Tôi',
 	'nav.rules': 'Luật thi',
 	'nav.sponsors': 'Nhà tài trợ',
@@ -29,7 +29,6 @@ export const baseVi = {
 	'page.home.description':
 		'Mùa giải cờ vua trực tuyến: đồng hồ đếm ngược, bảng xếp hạng và giải đấu.',
 	'page.standings.title': 'Bảng xếp hạng',
-	'page.tournaments.title': 'Giải đấu',
 	'page.me.title': 'Tôi',
 	'page.rules.title': 'Luật thi',
 	'page.sponsors.title': 'Nhà tài trợ',

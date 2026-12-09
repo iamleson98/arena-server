@@ -26,7 +26,6 @@ export const ADMIN_NAV: AdminNavGroup[] = [
 		items: [
 			item('/admin/seasons', 'admin.nav.seasons'),
 			item('/admin/participants', 'admin.nav.participants', true),
-			item('/admin/tournaments', 'admin.nav.tournaments'),
 			item('/admin/appeals', 'admin.nav.appeals', true),
 			item('/admin/flags', 'admin.nav.flags', true),
 			item('/admin/review', 'admin.nav.review', true)

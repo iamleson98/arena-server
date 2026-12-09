@@ -11,7 +11,6 @@ export const adminseasonEn = {
 	'adminseason.form.problem': 'Not sent, please check:',
 	'adminseason.time.local': '{time} on your device',
 	'adminseason.nav.participants': 'Participants',
-	'adminseason.nav.tournaments': 'Tournaments',
 	'adminseason.nav.review': 'Review',
 	'adminseason.span.s': '{value} s',
 	'adminseason.span.m': '{value} min',
@@ -208,8 +207,6 @@ export const adminseasonEn = {
 	'adminseason.f.closingCapHours': 'Cut-off for the last tournament (hours after the end)',
 	'adminseason.f.closingCapHours.hint':
 		'A tournament must finish within this many hours after the season ends; one still running is not counted.',
-	'adminseason.tournaments.arena': 'Arena',
-	'adminseason.tournaments.swiss': 'Swiss',
 	'adminseason.invites.title': 'Invitations',
 	'adminseason.invites.intro':
 		'An invitation is a /join/<code> link. The code is shown exactly once, right after creating it; only its hash is stored, so it cannot be shown again.',
@@ -283,14 +280,6 @@ export const adminseasonEn = {
 	'adminseason.notice.removed': 'Removed from the season. The team exit is queued.',
 	'adminseason.notice.disqualified': 'Disqualified and the standings recomputed.',
 	'adminseason.notice.reinstated': 'Reinstated and the standings recomputed.',
-	'adminseason.tournaments.title': 'Tournaments',
-	'adminseason.tournaments.intro':
-		'The season’s tournaments as the mirror holds them, with how many result rows are final.',
-	'adminseason.tournaments.col.name': 'Tournament',
-	'adminseason.tournaments.col.starts': 'Starts',
-	'adminseason.tournaments.col.status': 'Status',
-	'adminseason.tournaments.col.results': 'Final / total results',
-	'adminseason.tournaments.empty': 'The season has no tournaments yet.',
 	'adminseason.appeals.title': 'Appeals',
 	'adminseason.appeals.intro':
 		'Appeals during review. A decision needs a reply and is audited. Accepting changes nothing by itself: a follow-up is proposed and you confirm it separately.',

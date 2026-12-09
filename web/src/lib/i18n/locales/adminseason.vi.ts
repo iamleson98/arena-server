@@ -11,7 +11,6 @@ export const adminseasonVi = {
 	'adminseason.form.problem': 'Chưa gửi được, hãy xem lại:',
 	'adminseason.time.local': '{time} theo giờ máy bạn',
 	'adminseason.nav.participants': 'Người chơi',
-	'adminseason.nav.tournaments': 'Giải đấu',
 	'adminseason.nav.review': 'Thẩm định',
 	'adminseason.span.s': '{value} giây',
 	'adminseason.span.m': '{value} phút',
@@ -204,8 +203,6 @@ export const adminseasonVi = {
 	'adminseason.f.closingCapHours': 'Hạn chót giải cuối (giờ sau khi mùa kết thúc)',
 	'adminseason.f.closingCapHours.hint':
 		'Giải phải kết thúc trong chừng này giờ sau lúc mùa kết thúc; giải nào chưa xong sẽ không được tính.',
-	'adminseason.tournaments.arena': 'Arena',
-	'adminseason.tournaments.swiss': 'Swiss',
 	'adminseason.invites.title': 'Lời mời',
 	'adminseason.invites.intro':
 		'Một lời mời là liên kết /join/<mã>. Mã chỉ hiện đúng một lần ngay sau khi tạo, hệ thống chỉ lưu bản băm nên không xem lại được.',
@@ -280,14 +277,6 @@ export const adminseasonVi = {
 		'Đã gỡ khỏi mùa giải. Việc đưa khỏi đội Lichess đã được xếp hàng.',
 	'adminseason.notice.disqualified': 'Đã loại và tính lại xếp hạng.',
 	'adminseason.notice.reinstated': 'Đã cho quay lại và tính lại xếp hạng.',
-	'adminseason.tournaments.title': 'Giải đấu',
-	'adminseason.tournaments.intro':
-		'Các giải của mùa giải như bản sao đang giữ, cùng số dòng kết quả đã chốt.',
-	'adminseason.tournaments.col.name': 'Giải',
-	'adminseason.tournaments.col.starts': 'Bắt đầu',
-	'adminseason.tournaments.col.status': 'Trạng thái',
-	'adminseason.tournaments.col.results': 'Kết quả chốt / tổng',
-	'adminseason.tournaments.empty': 'Mùa giải chưa có giải đấu nào.',
 	'adminseason.appeals.title': 'Khiếu nại',
 	'adminseason.appeals.intro':
 		'Khiếu nại trong giai đoạn thẩm định. Quyết định có lý do được ghi nhật ký. Chấp nhận không tự thay đổi gì: bước tiếp theo được đề xuất và bạn xác nhận riêng.',

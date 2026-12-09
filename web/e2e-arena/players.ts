@@ -2,6 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { test, type BrowserContext } from '@playwright/test';
 import { ARENA_E2E_DB } from '../playwright.arena.config.ts';
+import { nameKey, normaliseName } from '../src/lib/server/auth/names.ts';
 
 const DAY = 86_400_000;
 
@@ -27,7 +28,7 @@ export function createPlayer(id: number, name: string): Player {
 				 VALUES (?, ?, ?, '2000-01-01',
 				   (SELECT version FROM rules_version WHERE effective_at <= ?
 				    ORDER BY effective_at DESC LIMIT 1), ?, ?)`
-			).run(id, name, name.toLowerCase(), now, now, now);
+			).run(id, name, nameKey(normaliseName(name)), now, now, now);
 			db.prepare(
 				`INSERT INTO identity (provider, subject, user_id, email, email_verified_at, created_at)
 				 VALUES ('password', ?, ?, ?, ?, ?)`

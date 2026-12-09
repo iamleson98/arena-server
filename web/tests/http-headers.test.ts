@@ -207,6 +207,47 @@ describe('applyCacheRules', () => {
 		});
 	});
 
+	describe('game pages pick their own lifetime', () => {
+		it('keeps the day of a mirrored replay and its PGN', () => {
+			const day = 'public, s-maxage=86400';
+			const replay = run('/en/game/AbCd1234', {
+				headers: new Headers({ 'content-type': 'text/html', 'cache-control': day })
+			});
+			expect(replay.get('cache-control')).toBe(day);
+			const pgn = run('/game/AbCd1234/pgn', {
+				headers: new Headers({
+					'content-type': 'application/x-chess-pgn',
+					'cache-control': day,
+					'set-cookie': 'a=b'
+				})
+			});
+			expect(pgn.get('cache-control')).toBe(day);
+			expect(pgn.get('cache-tag')).toBe('game:AbCd1234');
+			expect(pgn.has('set-cookie')).toBe(false);
+		});
+
+		it('caches a game still on arena for 5 s, its page data too', () => {
+			expect(run('/game/AbCd1234').get('cache-control')).toBe('public, s-maxage=5');
+			const data = new Headers({
+				'content-type': 'application/json',
+				'cache-control': 'private, no-store'
+			});
+			expect(
+				run('/game/AbCd1234', { headers: data, dataRequest: true }).get('cache-control')
+			).toBe('public, s-maxage=5');
+		});
+
+		it('never shares a game page that read a session', () => {
+			const day = new Headers({
+				'content-type': 'text/html',
+				'cache-control': 'public, s-maxage=86400'
+			});
+			expect(
+				run('/game/AbCd1234', { headers: day, hasSession: true }).get('cache-control')
+			).toBe('no-store');
+		});
+	});
+
 	describe('cache tags', () => {
 		it('tags public pages, their data and the public API by what they show', () => {
 			expect(run('/').get('cache-tag')).toBe('season,standings,sponsors');
@@ -214,14 +255,13 @@ describe('applyCacheRules', () => {
 			expect(
 				run('/standings', { dataRequest: true }, 'application/json').get('cache-tag')
 			).toBe('season,standings');
-			expect(run('/players/L%C3%AA_An').get('cache-tag')).toBe(
-				'season,standings,player:le_an'
-			);
+			expect(run('/players/L%C3%AA_An').get('cache-tag')).toBe('season,player:le_an');
 			expect(
-				run('/en/tournaments/hv01', { dataRequest: true }, 'application/json').get(
+				run('/en/leaderboard/blitz', { dataRequest: true }, 'application/json').get(
 					'cache-tag'
 				)
-			).toBe('season,standings,tournament:hv01');
+			).toBe('season,leaderboard');
+			expect(run('/game/AbCd1234').get('cache-tag')).toBe('season,game:AbCd1234');
 			expect(run('/rules').get('cache-tag')).toBe('season');
 			const live = new Headers({
 				'content-type': 'application/json',

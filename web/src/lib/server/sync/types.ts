@@ -21,6 +21,8 @@ export interface JobResult {
 	skipped?: boolean;
 	/** Stopped early (yielded); work resumes next run. Recorded, but not as a success. */
 	partial?: boolean;
+	/** Time the run spent paused by arena's `429` (`sync_run.paused_ms`). */
+	pausedMs?: number;
 	/** Overrides `start + cadence` for the next run. */
 	nextRunAt?: number;
 }

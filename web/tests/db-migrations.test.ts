@@ -14,13 +14,19 @@ const EXPECTED_TABLES = [
 	'appeal',
 	'audit_log',
 	'evidence_snapshot',
+	'feed_reject',
 	'flag_report',
+	'game',
+	'game_side',
 	'identity',
+	'leaderboard_entry',
 	'lichess_snapshot',
 	'oauth_state',
 	'outbox',
 	'password_credential',
+	'player_rating',
 	'podium_watch',
+	'rating_dirty',
 	'rules_version',
 	'season',
 	'season_invite',
@@ -122,6 +128,75 @@ describe('audit_log triggers', () => {
 		insert(GENESIS, 'h1');
 		expect(() => insert(GENESIS, 'h2')).toThrow(/prev_hash/);
 		insert('h1', 'h2');
+	});
+});
+
+describe('arena mirror', () => {
+	const insertGame = (id: string, seq: number, state: string, before: string) =>
+		run(
+			`INSERT INTO game (id, seq, white_id, black_id, init_cs, inc_cs, rated, perf, src,
+			   start_ms, end_ms, status, result, plies, rating_state, w_before, b_before,
+			   moves, clk, mirrored_at)
+			 VALUES ('${id}', ${seq}, 1, 2, 18000, 0, 1, 3, 0, 1, 2, 'resign', '1-0', 0,
+			   '${state}', ${before}, ${before}, '', '[]', 3)`
+		);
+	const insertSide = (user: number, game: string, color: string) =>
+		run(
+			`INSERT INTO game_side (user_id, game_id, color, opponent_id, perf, rated, end_ms, listed)
+			 VALUES (${user}, '${game}', '${color}', 9, 3, 1, 2, 1)`
+		);
+
+	it('keys the per-player tables without a rowid', () => {
+		const withoutRowid = database.$client
+			.prepare(
+				`SELECT name FROM sqlite_master WHERE type = 'table' AND sql LIKE '%WITHOUT ROWID'`
+			)
+			.all()
+			.map((row) => (row as { name: string }).name)
+			.sort();
+		expect(withoutRowid).toEqual([
+			'game_side',
+			'leaderboard_entry',
+			'player_rating',
+			'rating_dirty'
+		]);
+	});
+
+	it('requires both rating snapshots exactly when the rating was applied', () => {
+		insertGame('aaaaaaaa', 1, 'applied', '1500');
+		insertGame('bbbbbbbb', 2, 'unrated', 'NULL');
+		expect(() => insertGame('cccccccc', 3, 'applied', 'NULL')).toThrow(/CHECK/);
+		expect(() => insertGame('dddddddd', 4, 'failed', '1500')).toThrow(/CHECK/);
+		expect(() => insertGame('eeeeeeee', 5, 'pending', 'NULL')).toThrow(/CHECK/);
+		expect(() => insertGame('ffffffff', 1, 'unrated', 'NULL')).toThrow(/UNIQUE/);
+	});
+
+	it('accepts only known statuses and results, and 0/1 flags', () => {
+		const insert = (status: string, result: string, rated: string) =>
+			run(
+				`INSERT INTO game (id, seq, white_id, black_id, init_cs, inc_cs, rated, perf, src,
+				   start_ms, end_ms, status, result, plies, rating_state, moves, clk, mirrored_at)
+				 VALUES ('aaaaaaaa', 1, 1, 2, 18000, 0, ${rated}, 3, 0, 1, 2, '${status}',
+				   '${result}', 0, 'unrated', '', '[]', 3)`
+			);
+		expect(() => insert('exploded', '1-0', '1')).toThrow(/CHECK/);
+		expect(() => insert('resign', '2-0', '1')).toThrow(/CHECK/);
+		expect(() => insert('resign', '1-0', '2')).toThrow(/CHECK/);
+		insert('noStart', '*', '0');
+		expect(() =>
+			run(
+				`INSERT INTO game_side (user_id, game_id, color, opponent_id, perf, rated, end_ms, listed)
+				 VALUES (1, 'aaaaaaaa', 'w', 2, 3, 1, 2, 7)`
+			)
+		).toThrow(/CHECK/);
+	});
+
+	it('ties a side to a mirrored game and a known color', () => {
+		expect(() => insertSide(1, 'aaaaaaaa', 'w')).toThrow(/FOREIGN KEY/);
+		insertGame('aaaaaaaa', 1, 'unrated', 'NULL');
+		insertSide(1, 'aaaaaaaa', 'w');
+		expect(() => insertSide(2, 'aaaaaaaa', 'x')).toThrow(/CHECK/);
+		expect(() => insertSide(1, 'aaaaaaaa', 'b')).toThrow(/UNIQUE/);
 	});
 });
 

@@ -11,7 +11,7 @@
 	import FormatChips from './FormatChips.svelte';
 
 	let { card, serverNow }: { card: TournamentCard; serverNow: number } = $props();
-	const { t, locale, localized } = useI18n();
+	const { t, locale } = useI18n();
 	const status = useSeasonStatus();
 	let mounted = $state(false);
 	onMount(() => {
@@ -33,9 +33,7 @@
 		{running ? t('site.next.running') : t('site.next.startsIn')}
 	</p>
 	<h3 class="text-text mt-1 text-lg leading-6 font-bold">
-		<a href={localized(`/tournaments/${card.id}`)} class="hover:text-primary rounded-md"
-			>{card.name}</a
-		>
+		{card.name}
 	</h3>
 	<div class="my-2.5"><FormatChips {card} /></div>
 	<p

@@ -6,6 +6,7 @@ import { actions as announcementActions } from '../../src/routes/admin/announcem
 import { actions as auditActions } from '../../src/routes/admin/audit/+page.server.ts';
 import { actions as rulesActions } from '../../src/routes/admin/rules/+page.server.ts';
 import { actions as sponsorActions } from '../../src/routes/admin/sponsors/+page.server.ts';
+import { actions as syncActions } from '../../src/routes/admin/sync/+page.server.ts';
 import { actions as newSponsorActions } from '../../src/routes/admin/sponsors/new/+page.server.ts';
 import { actions as editSponsorActions } from '../../src/routes/admin/sponsors/[id]/+page.server.ts';
 import { png } from '../sponsors/images.ts';
@@ -148,6 +149,21 @@ const cases: Case[] = [
 			return { id: 'ann00001' };
 		},
 		audit: 'announcement.end'
+	},
+	{
+		name: 'sync?/runNow',
+		route: '/admin/sync',
+		query: '?/runNow',
+		run: syncActions.runNow as never,
+		form: () => {
+			db()
+				.$client.prepare(
+					'insert into sync_job (name, cadence_ms, next_run_at, enabled) values (?,?,?,1)'
+				)
+				.run('arena_feed', 5000, Date.now() + 60_000);
+			return { job: 'arena_feed' };
+		},
+		audit: 'sync.run_now'
 	},
 	{
 		name: 'audit?/verify',

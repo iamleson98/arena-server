@@ -59,6 +59,16 @@ describe('scheduler', () => {
 		await s.stop();
 	});
 
+	it('records the time a run spent paused by rate limiting', async () => {
+		const s = scheduler([job('a', async () => ({ items: 1, failedItems: 2, pausedMs: 1500 }))]);
+		s.start();
+		await tick(s);
+		expect(runs('a')).toMatchObject([
+			{ status: 'ok', items: 1, failedItems: 2, pausedMs: 1500 }
+		]);
+		await s.stop();
+	});
+
 	it('fires a deadline once when the clock jumps far past it', async () => {
 		const run = vi.fn(async (): Promise<JobResult> => ({ items: 1 }));
 		const s = scheduler([job('a', run)]);

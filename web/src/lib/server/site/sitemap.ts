@@ -1,7 +1,8 @@
+import { PERF_NAMES } from '../arena/types.ts';
 import type { Db } from '../db/connection.ts';
 import { LOCALES, localePath } from '../../i18n/locales.ts';
 
-const STATIC_PATHS = ['/', '/standings', '/tournaments', '/sponsors', '/rules'] as const;
+const STATIC_PATHS = ['/', '/standings', '/sponsors', '/rules'] as const;
 
 const escapeXml = (text: string): string =>
 	text
@@ -10,25 +11,20 @@ const escapeXml = (text: string): string =>
 		.replaceAll('>', '&gt;')
 		.replaceAll('"', '&quot;');
 
-/** Every public path (without a language prefix): the fixed pages, tournaments and player profiles. */
+/** Every public path (without a language prefix): the fixed pages, leaderboards and player profiles. */
 export function publicPaths(db: Db): string[] {
-	const tournaments = db.$client
-		.prepare(
-			`SELECT t.id FROM tournament t
-			 JOIN season s ON s.id = t.season_id
-			 WHERE t.status IN ('created', 'started', 'finished') ORDER BY t.starts_at DESC LIMIT 2000`
-		)
-		.all() as { id: string }[];
 	const players = db.$client
 		.prepare(
-			`SELECT DISTINCT u.display_name AS name FROM season_participant p
-			 JOIN user u ON u.id = p.user_id WHERE p.status = 'active'
-			 ORDER BY p.user_id LIMIT 5000`
+			`SELECT u.display_name AS name FROM user u
+			 WHERE u.disabled = 0
+			   AND (EXISTS (SELECT 1 FROM game_side s WHERE s.user_id = u.id AND s.listed = 1)
+			     OR EXISTS (SELECT 1 FROM trophy t WHERE t.user_id = u.id AND t.revoked_at IS NULL))
+			 ORDER BY u.id LIMIT 5000`
 		)
 		.all() as { name: string }[];
 	return [
 		...STATIC_PATHS,
-		...tournaments.map((t) => `/tournaments/${t.id}`),
+		...PERF_NAMES.map((perf) => `/leaderboard/${perf}`),
 		...players.map((p) => `/players/${encodeURIComponent(p.name)}`)
 	];
 }

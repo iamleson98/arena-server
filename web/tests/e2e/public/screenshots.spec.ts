@@ -8,9 +8,8 @@ const PAGES = [
 	['home', '/'],
 	['standings', '/standings'],
 	['standings-live', '/standings?tab=live'],
-	['tournaments', '/tournaments'],
-	['tournament', '/tournaments/hv000009'],
-	['tournament-finished', '/tournaments/hv000001'],
+	['leaderboard', '/leaderboard/blitz'],
+	['replay', '/game/DemoG001'],
 	['player', '/players/demo_player'],
 	['sponsors', '/sponsors'],
 	['home-en', '/en']

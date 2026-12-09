@@ -4,7 +4,8 @@ import { defineConfig, devices } from '@playwright/test';
 
 // Play end to end against the REAL arena-server binary (scripts/arena-dev.ts, fresh database)
 // and the portal's dev server (it proxies `/__arena` to arena's TLS port; `POST /api/play/ticket`
-// signs tickets with the key arena-dev.ts registers in arena's keyring). The specs sign players in
+// signs tickets with the key arena-dev.ts registers in arena's keyring; the sync engine mirrors
+// arena's archive over `/api/v1` with the API key arena-dev.ts writes). The specs sign players in
 // with sessions they write to the portal database. Without the binary the tests skip and say how
 // to build it.
 const PORT = 4183;
@@ -52,7 +53,9 @@ export default defineConfig({
 					timeout: 60_000
 				},
 				{
-					command: `node scripts/migrate.ts && vite dev --port ${PORT} --strictPort --host 127.0.0.1`,
+					// a fresh portal database next to the fresh arena: a mirror of an earlier run's arena
+					// would meet a restarted feed, and its fence would rightly stop the sync
+					command: `rm -f ${ARENA_E2E_DB} ${ARENA_E2E_DB}-wal ${ARENA_E2E_DB}-shm && node scripts/migrate.ts && vite dev --port ${PORT} --strictPort --host 127.0.0.1`,
 					env: {
 						HOST: '127.0.0.1',
 						ORIGIN: `http://127.0.0.1:${PORT}`,
@@ -62,7 +65,12 @@ export default defineConfig({
 						ARENA_DEV_PROXY: `https://127.0.0.1:${ARENA_PORT}`,
 						ARENA_TICKET_KID: 'portal-dev',
 						ARENA_TICKET_KEY_FILE: `${ARENA_DIR}/ticket-ed25519.pem`,
-						DEVICE_HASH_KEY_FILE: `${ARENA_DIR}/device-hash.key`
+						DEVICE_HASH_KEY_FILE: `${ARENA_DIR}/device-hash.key`,
+						// the sync jobs mirror arena's feed, ratings and leaderboards over /api/v1
+						ARENA_API_URL: `http://127.0.0.1:${ARENA_PORT + 1}`,
+						ARENA_API_KEY_FILE: `${ARENA_DIR}/api.key`,
+						SYNC_ENABLED: 'true',
+						SYNC_LOCK_PATH: './data/e2e-arena-sync.lock.db'
 					},
 					url: `http://127.0.0.1:${PORT}/healthz`,
 					reuseExistingServer: !process.env.CI,

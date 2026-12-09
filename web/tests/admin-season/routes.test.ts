@@ -12,7 +12,6 @@ const EXPECTED: Record<string, 'open' | 'evidence'> = {
 	'/admin/seasons/new': 'open',
 	'/admin/seasons/[id]': 'open',
 	'/admin/participants': 'evidence',
-	'/admin/tournaments': 'open',
 	'/admin/review': 'open',
 	'/admin/review/[seasonId]': 'evidence',
 	'/admin/appeals': 'evidence',

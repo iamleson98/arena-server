@@ -1,8 +1,9 @@
 // Runs a local arena-server for the play UI (development and the arena e2e). It writes a dev
 // configuration next to its keys in `data/arena-dev/` (an Ed25519 ticket key whose public half is
 // in the arena keyring under the kid `portal-dev`, the portal's device hash key, a self-signed
-// certificate, a resume key), allows the portal origins and starts the `arena` binary, built from
-// the Rust workspace at the repository root, in the foreground.
+// certificate, a resume key, the REST API key), allows the portal origins and starts the `arena`
+// binary, built from the Rust workspace at the repository root, in the foreground. The REST API
+// (`/api/v1`, for the sync jobs) is on the admin port; `--memory` has no store and so no API.
 //
 //   node scripts/arena-dev.ts [--build] [--fresh] [--memory] [--port 4190]
 //                             [--origin http://localhost:3003] [--dir data/arena-dev]
@@ -14,7 +15,9 @@
 //   ORIGIN=http://localhost:3003 AUTH_INSECURE_DEV_COOKIES=true PUBLIC_ARENA_URL=/__arena \
 //   ARENA_DEV_PROXY=https://127.0.0.1:4190 ARENA_TICKET_KID=portal-dev \
 //   ARENA_TICKET_KEY_FILE=data/arena-dev/ticket-ed25519.pem \
-//   DEVICE_HASH_KEY_FILE=data/arena-dev/device-hash.key bun run dev
+//   DEVICE_HASH_KEY_FILE=data/arena-dev/device-hash.key \
+//   ARENA_API_URL=http://127.0.0.1:4191 ARENA_API_KEY_FILE=data/arena-dev/api.key \
+//   SYNC_ENABLED=true bun run dev
 //
 // and sign in with two accounts whose email is verified, in two browser profiles (or a private
 // window): `bun run seed:demo` makes `demo_player@demo.test` (password `demo-password-2026`),
@@ -91,6 +94,11 @@ if (!existsSync(deviceFile)) writeSecret(deviceFile, randomBytes(32).toString('h
 const resumeFile = path.join(dir, 'resume.key');
 if (!existsSync(resumeFile)) writeSecret(resumeFile, randomBytes(32).toString('hex'));
 
+// The REST API's bearer key: arena reads it from `api.key_file`, the portal from
+// `ARENA_API_KEY_FILE`; neither prints it.
+const apiKeyFile = path.join(dir, 'api.key');
+if (!existsSync(apiKeyFile)) writeSecret(apiKeyFile, randomBytes(32).toString('hex'));
+
 const cert = path.join(dir, 'tls/cert.pem');
 const certKey = path.join(dir, 'tls/key.pem');
 if (!existsSync(cert) || !existsSync(certKey)) {
@@ -151,6 +159,9 @@ same_network_rated = false
 [pub]
 max_http_conns = 256
 
+[api]
+key_file = ${toml(apiKeyFile)}
+
 [store]
 path = ${toml(path.join(dir, 'data/arena.db'))}
 
@@ -166,6 +177,12 @@ console.log(
 	`  PUBLIC_ARENA_URL=/__arena ARENA_DEV_PROXY=https://127.0.0.1:${wsPort} ` +
 		`ARENA_TICKET_KID=${KID} ARENA_TICKET_KEY_FILE=${keyFile} DEVICE_HASH_KEY_FILE=${deviceFile}`
 );
+if (values.memory) console.log('  (--memory: no store, so no REST API and no sync)');
+else {
+	console.log(
+		`  ARENA_API_URL=http://127.0.0.1:${wsPort + 1} ARENA_API_KEY_FILE=${apiKeyFile} SYNC_ENABLED=true`
+	);
+}
 
 const args = ['--config', configFile];
 if (values.memory) args.push('--dev-memory-journal');

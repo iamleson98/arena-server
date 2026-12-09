@@ -76,6 +76,8 @@ describe('sitemap and robots', () => {
 		try {
 			const paths = publicPaths(t.db);
 			expect(paths).toContain('/standings');
+			expect(paths).toContain('/leaderboard/blitz');
+			expect(paths.some((p) => p.startsWith('/tournaments'))).toBe(false);
 			const xml = sitemapXml('https://x.test', ['/standings']);
 			expect(xml).toContain('<loc>https://x.test/standings</loc>');
 			expect(xml).toContain('<loc>https://x.test/en/standings</loc>');

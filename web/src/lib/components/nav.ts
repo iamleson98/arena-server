@@ -11,7 +11,7 @@ export const NAV_ITEMS: readonly NavItem[] = [
 	{ path: '/play', label: 'nav.play', tab: true, bar: true },
 	{ path: '/watch', label: 'nav.watch', tab: true, bar: true },
 	{ path: '/standings', label: 'nav.standings', tab: true, bar: true },
-	{ path: '/tournaments', label: 'nav.tournaments', tab: false, bar: true },
+	{ path: '/leaderboard', label: 'nav.leaderboard', tab: false, bar: true },
 	{ path: '/me', label: 'nav.me', tab: true, bar: false },
 	{ path: '/rules', label: 'nav.rules', tab: false, bar: true },
 	{ path: '/sponsors', label: 'nav.sponsors', tab: false, bar: true }

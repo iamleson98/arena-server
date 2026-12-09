@@ -19,7 +19,7 @@
 				<a
 					href={item.href}
 					aria-current={on ? 'page' : undefined}
-					data-sveltekit-noscroll
+					data-sveltekit-reset="false"
 					class="inline-flex min-h-11 items-center gap-1.5 rounded-[0.6875rem] px-3.5 text-sm font-semibold whitespace-nowrap transition-colors {on
 						? 'bg-surface text-text shadow-[0_1px_6px_rgb(0_0_0/0.25)]'
 						: 'text-text-muted hover:text-text'}"

@@ -6,5 +6,6 @@ export { LockHeldError, SyncLock } from './lock.ts';
 export { syncRuntimeStatus, type SyncRuntimeStatus } from './status.ts';
 export { OutboxRunner, enqueueOutbox, type OutboxHandler, type OutboxMessage } from './outbox.ts';
 export { createSyncRuntime, startSync, stopSync, type SyncRuntime } from './runtime.ts';
+export { feedFenceBroken, reanchorFeed, ReanchorError, type ReanchorResult } from './reanchor.ts';
 export { Scheduler } from './scheduler.ts';
 export type { JobContext, JobDefinition, JobResult, SyncConfig } from './types.ts';

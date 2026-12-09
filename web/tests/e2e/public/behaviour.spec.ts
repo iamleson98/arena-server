@@ -61,30 +61,78 @@ test('the live standings poll shows a changed score without a reload', async ({ 
 		.not.toBe(before === null ? '' : before);
 });
 
-test('a stale mirror shows the banner and says how old the data is', async ({ page, request }) => {
+test('a stale mirror shows the banner and says how old the data is', async ({ page }) => {
+	const key = 'last_success:arena_leaderboard';
+	const fresh = withDb(
+		(db) =>
+			(db.prepare('SELECT value FROM sync_state WHERE key = ?').get(key) as { value: string })
+				.value
+	);
 	withDb((db) =>
 		db
-			.prepare("UPDATE sync_state SET value = ? WHERE key = 'last_success:tournament_live'")
-			.run(String(Date.now() - 3 * 86_400_000 - 600_000))
+			.prepare('UPDATE sync_state SET value = ? WHERE key = ?')
+			.run(String(Date.now() - 3 * 86_400_000 - 600_000), key)
 	);
-	// the status endpoint memoises sync health for 2 s: wait until it reports the lag
-	await expect
-		.poll(
-			async () =>
-				(
-					(await (await request.get('/api/season/status')).json()) as {
-						sync: { stale: boolean };
-					}
-				).sync.stale
-		)
-		.toBe(true);
-	await gotoHydrated(page, '/standings');
-	await expect(page.getByTestId('stale-banner')).toHaveAttribute('data-open', 'true');
-	withDb((db) =>
-		db
-			.prepare("UPDATE sync_state SET value = ? WHERE key = 'last_success:tournament_live'")
-			.run(String(Date.now() - 45_000))
+	try {
+		await gotoHydrated(page, '/leaderboard/blitz');
+		await expect(page.getByTestId('mirror-stale')).toContainText('3 ngày trước');
+		await expect(page.getByTestId('data-age')).toContainText('Dữ liệu cũ');
+	} finally {
+		withDb((db) => db.prepare('UPDATE sync_state SET value = ? WHERE key = ?').run(fresh, key));
+	}
+	await gotoHydrated(page, '/leaderboard/blitz');
+	await expect(page.getByTestId('mirror-stale')).toHaveCount(0);
+});
+
+test('the leaderboard switches perf through the address and shows the empty rule', async ({
+	page
+}) => {
+	await gotoHydrated(page, '/leaderboard');
+	await expect(page).toHaveURL(/\/leaderboard\/blitz$/);
+	await expect(page.getByTestId('leaderboard-row')).toHaveCount(20);
+	await page.getByRole('link', { name: 'Cờ siêu chớp', exact: true }).click();
+	await expect(page).toHaveURL(/\/leaderboard\/bullet$/);
+	await expect(page.getByText('Chưa có ai đủ điều kiện')).toBeVisible();
+	expect((await page.goto('/leaderboard/chess960'))?.status()).toBe(404);
+});
+
+test('a profile pages its games by cursor and links each one to its replay', async ({ page }) => {
+	await gotoHydrated(page, '/players/demo_player');
+	await expect(page.getByTestId('game-row')).toHaveCount(20);
+	await expect(page.getByTestId('rating-chart')).toBeVisible();
+	await page.getByTestId('older-games').click();
+	await expect(page).toHaveURL(/before=\d+\.DemoG\d{3}/);
+	await expect(page.getByTestId('game-row').first()).toBeVisible();
+	await page.getByTestId('game-row').first().click();
+	await expect(page).toHaveURL(/\/game\/DemoG\d{3}$/);
+	await expect(page.getByTestId('replay')).toBeVisible();
+});
+
+test('a mirrored game replays with steps, clocks and a PGN, and opens no socket', async ({
+	page
+}) => {
+	const arena: string[] = [];
+	page.on('websocket', (ws) => arena.push(ws.url()));
+	await gotoHydrated(page, '/game/DemoG001');
+	await expect(page.getByTestId('replay-result')).toBeVisible();
+	const replay = page.getByTestId('replay');
+	// DemoG001 is a Sicilian: the SAN comes from the mirrored UCI
+	await expect(replay.getByRole('button', { name: 'c5', exact: true })).toBeVisible();
+	await page.getByRole('button', { name: 'Nước đầu' }).click();
+	const clock = replay.locator('[data-side="w"]');
+	const start = await clock.textContent();
+	await page.keyboard.press('ArrowRight');
+	await page.keyboard.press('ArrowRight');
+	await expect(clock).not.toHaveText(start ?? '');
+	await expect(replay.getByRole('button', { name: 'c5', exact: true })).toHaveAttribute(
+		'aria-current',
+		'true'
 	);
+	const pgn = await page.request.get('/game/DemoG001/pgn');
+	expect(pgn.headers()['content-type']).toContain('application/x-chess-pgn');
+	expect(pgn.headers()['cache-control']).toBe('public, s-maxage=86400');
+	expect(await pgn.text()).toContain('[%clk');
+	expect(arena).toEqual([]);
 });
 
 test('a signed-in player sees their own row highlighted and their avatar', async ({
@@ -131,33 +179,12 @@ test('tabs and pagination keep their state in the address', async ({ page }) => 
 	await expect(page.getByText('Trang 2 / 2')).toBeVisible();
 });
 
-test('tournament tabs list running, upcoming and finished events', async ({ page }) => {
-	await gotoHydrated(page, '/tournaments');
-	// something runs, so the running tab is the default
-	await expect(page.getByTestId('tournament-card')).toHaveCount(1);
-	await page.getByRole('link', { name: /Sắp diễn ra/ }).click();
-	await expect(page.getByTestId('tournament-card')).toHaveCount(3);
-	await page.getByRole('link', { name: /Đã kết thúc/ }).click();
-	await expect(page.getByTestId('tournament-card').first()).toBeVisible();
-});
-
-test('the tournament page links to the tournament and shows points earned', async ({ page }) => {
-	await gotoHydrated(page, '/tournaments/hv000001');
-	await expect(page.getByRole('link', { name: /Xem giải đấu/ })).toHaveAttribute(
-		'href',
-		'https://lichess.org/tournament/hv000001'
-	);
-	await expect(page.getByTestId('results-table').locator('caption')).toHaveCount(1);
-	await expect(page.getByTestId('conditions')).toContainText('14 ngày');
-	await gotoHydrated(page, '/tournaments/hv000009');
-	await expect(page.getByRole('link', { name: /Chơi ngay/ })).toBeVisible();
-});
-
 test('the language switch keeps the page and the English copy is complete', async ({ page }) => {
-	await gotoHydrated(page, '/en/tournaments');
-	await expect(page.getByRole('heading', { level: 1, name: 'Tournaments' })).toBeVisible();
+	await gotoHydrated(page, '/en/leaderboard/blitz');
+	await expect(page.getByRole('heading', { level: 1, name: 'Blitz leaderboard' })).toBeVisible();
 	await gotoHydrated(page, '/en/players/demo_player');
-	await expect(page.getByText('Tournament results')).toBeVisible();
+	await expect(page.getByText('Rating history')).toBeVisible();
+	await expect(page.getByText('Recent games')).toBeVisible();
 });
 
 test('reduced motion turns the entrance animations off', async ({ page }) => {
@@ -188,9 +215,9 @@ test('navigating runs a view transition in Chromium and keeps the bars named', a
 	});
 	await page
 		.getByRole('navigation', { name: 'Điều hướng chính' })
-		.getByRole('link', { name: 'Giải đấu' })
+		.getByRole('link', { name: 'Bảng hệ số' })
 		.click();
-	await expect(page).toHaveURL(/\/tournaments/);
+	await expect(page).toHaveURL(/\/leaderboard\/blitz$/);
 	expect(await page.evaluate(() => (window as unknown as { __vt: number }).__vt)).toBeGreaterThan(
 		0
 	);

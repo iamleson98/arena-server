@@ -47,11 +47,15 @@ describe('sync runtime', () => {
 				.map((j) => j.name)
 				.sort()
 		).toEqual([
+			'arena_feed',
+			'arena_leaderboard',
+			'arena_ratings',
 			'db_optimize',
 			'live_projection',
 			'season_clock',
 			'sponsor_stats_flush',
-			'standings_recompute'
+			'standings_recompute',
+			'sync_run_prune'
 		]);
 		expect(() => SyncLock.acquire(config.lockPath)).toThrow(LockHeldError);
 		await runtime.stop();

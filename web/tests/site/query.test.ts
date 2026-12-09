@@ -5,10 +5,6 @@ import {
 	rowFor,
 	standingsSearch
 } from '../../src/lib/features/standings/query.ts';
-import {
-	parseTournamentsQuery,
-	tournamentsSearch
-} from '../../src/lib/features/tournaments/query.ts';
 import type { StandingsRow } from '../../src/lib/server/portal/types.ts';
 
 const q = (text: string) => new URLSearchParams(text);
@@ -80,28 +76,5 @@ describe('live tab', () => {
 			provisional: true
 		});
 		expect(rowFor(row('a', 4, 1), 'overall', 10).rank).toBe(4);
-	});
-});
-
-describe('tournaments query', () => {
-	it('uses the default tab when the address names none', () => {
-		expect(parseTournamentsQuery(q(''), 'running').tab).toBe('running');
-		expect(parseTournamentsQuery(q('tab=finished'), 'running').tab).toBe('finished');
-		expect(parseTournamentsQuery(q('tab=weird'), 'upcoming').tab).toBe('upcoming');
-	});
-
-	it('accepts only known kinds and safe perf names', () => {
-		const parsed = parseTournamentsQuery(q('perf=blitz&kind=swiss&page=2'));
-		expect(parsed).toMatchObject({ perf: 'blitz', kind: 'swiss', page: 2 });
-		const bad = parseTournamentsQuery(q("perf=blitz';--&kind=other"));
-		expect(bad.perf).toBeNull();
-		expect(bad.kind).toBeNull();
-	});
-
-	it('writes the tab only when it differs from the default', () => {
-		expect(tournamentsSearch({ tab: 'running' }, 'running')).toBe('');
-		expect(tournamentsSearch({ tab: 'upcoming', perf: 'blitz' }, 'running')).toBe(
-			'?tab=upcoming&perf=blitz'
-		);
 	});
 });

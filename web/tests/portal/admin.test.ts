@@ -1,10 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { ARENA_FEED_JOB, FEED_HEAD_KEY, FEED_SEQ_KEY } from '../../src/lib/server/arena/types.ts';
 import {
 	appeal,
+	feedReject,
 	flagReport,
 	session,
 	syncJob,
 	syncRun,
+	syncState,
 	tournamentGame
 } from '../../src/lib/server/db/schema.ts';
 import {
@@ -14,7 +17,6 @@ import {
 	adminFlagReports,
 	adminParticipants,
 	adminSyncDashboard,
-	adminTournaments,
 	verifyAuditChain,
 	verifyAuditChunk
 } from '../../src/lib/server/portal/index.ts';
@@ -23,8 +25,8 @@ import { audit } from '../../src/lib/server/standings/audit.ts';
 import { enqueueOutbox } from '../../src/lib/server/sync/outbox.ts';
 import { lastSuccessKey } from '../../src/lib/server/sync/health.ts';
 import { setJson } from '../../src/lib/server/sync/state.ts';
-import { addFinalSnapshot, addTournament, tempDb, type TestDb } from '../standings/world.ts';
-import { DAY, NOW, SEASON_ID, T0, expectJsonSafe, liveWorld } from './helpers.ts';
+import { tempDb, type TestDb } from '../standings/world.ts';
+import { NOW, SEASON_ID, expectJsonSafe, liveWorld } from './helpers.ts';
 
 let t: TestDb;
 beforeEach(() => {
@@ -150,26 +152,6 @@ describe('adminParticipants', () => {
 	});
 });
 
-describe('adminTournaments', () => {
-	it('lists the mirrored tournaments with their result and final-sync counts', () => {
-		liveWorld(t, 5);
-		addTournament(t.db, 'made', { startsAt: NOW + DAY, status: 'created' });
-		const model = adminTournaments(t.db, SEASON_ID, NOW);
-		expectJsonSafe(model);
-		expect(model.tournaments.find((x) => x.id === 'made')).toMatchObject({
-			status: 'created',
-			resultRows: 0,
-			finalRows: 0
-		});
-		expect(model.tournaments.find((x) => x.id === 't1')).toMatchObject({
-			resultRows: 5,
-			finalRows: 5,
-			createdByPortal: true
-		});
-		expect(model.tournaments.find((x) => x.id === 't1')?.lastFinalSyncAt).toBeGreaterThan(0);
-	});
-});
-
 describe('audit', () => {
 	it('pages newest first with a hasMore flag and filters by actor and action', () => {
 		writeAudit(7);
@@ -258,15 +240,7 @@ describe('adminFlagReports', () => {
 });
 
 describe('adminSyncDashboard', () => {
-	it('adds the last runs per job and flags tournaments that do not look authoritative', () => {
-		liveWorld(t, 5);
-		addTournament(t.db, 'bare', { startsAt: T0 + 60 * DAY });
-		addTournament(t.db, 'half', { startsAt: T0 + 61 * DAY });
-		t.db.$client
-			.prepare(
-				"INSERT INTO tournament_result (tournament_id, user_id, lichess_rank, fetched_at, final) VALUES ('half',1,1,0,0)"
-			)
-			.run();
+	it('adds the last runs per job and the arena feed cursor with its newest rejects', () => {
 		t.db.insert(syncJob).values({ name: 'j', cadenceMs: 1000, nextRunAt: NOW }).run();
 		for (let i = 0; i < 8; i++) {
 			t.db
@@ -284,17 +258,35 @@ describe('adminSyncDashboard', () => {
 		expectJsonSafe(model);
 		expect(model.recentRuns.map((r) => r.id)).toEqual(['r7', 'r6', 'r5', 'r4', 'r3']);
 		expect(model.recentRuns[0]!.error).toHaveLength(300);
-		const issues = Object.fromEntries(
-			model.reconciliation.map((r) => [r.tournamentId, r.issues])
+		expect(model.feed).toEqual({
+			seq: null,
+			head: null,
+			job: null,
+			rejectCount: 0,
+			rejects: []
+		});
+		t.db.insert(syncState).values({ key: FEED_SEQ_KEY, value: '42', updatedAt: NOW }).run();
+		t.db
+			.insert(syncState)
+			.values({ key: FEED_HEAD_KEY, value: 'AbCd1234', updatedAt: NOW })
+			.run();
+		t.db
+			.insert(syncJob)
+			.values({ name: ARENA_FEED_JOB, cadenceMs: 5000, nextRunAt: NOW })
+			.run();
+		for (let i = 0; i < 25; i++) {
+			t.db
+				.insert(feedReject)
+				.values({ seq: i, gameId: null, reason: 'r'.repeat(400), at: NOW + i })
+				.run();
+		}
+		const feed = adminSyncDashboard(t.db, NOW).feed;
+		expect(feed).toMatchObject({ seq: 42, head: 'AbCd1234', rejectCount: 25 });
+		expect(feed.job?.name).toBe(ARENA_FEED_JOB);
+		expect(feed.rejects.map((r) => r.seq)).toEqual(
+			Array.from({ length: 20 }, (_, i) => 24 - i)
 		);
-		expect(issues.t1).toEqual([]);
-		expect(issues.bare).toEqual(['no_results', 'no_final_sync']);
-		expect(issues.half).toEqual(['results_not_final', 'no_final_sync']);
-		addFinalSnapshot(t.db, 'half', NOW);
-		expect(
-			adminSyncDashboard(t.db, NOW).reconciliation.find((r) => r.tournamentId === 'half')
-				?.issues
-		).toEqual(['results_not_final']);
+		expect(feed.rejects[0]!.reason).toHaveLength(300);
 	});
 });
 

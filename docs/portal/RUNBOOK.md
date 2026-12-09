@@ -259,6 +259,34 @@ For each: **what you see, what to do, what to tell people**. Write down times; t
 
 **DB corruption.** _See_: `SQLITE_CORRUPT` or `database disk image is malformed` in the journal, `/healthz` 503, `PRAGMA integrity_check` not ok. _Do_: `sudo systemctl stop chess-arena`; keep the corrupt files (`cp -a /var/lib/chess-arena /root/corrupt-<date>`); find the newest snapshot that passes (`restore.sh --dry-run` checks it); restore (section 7), `arena migrate`, `arena audit verify --anchor ...`, start. Work lost since the snapshot is at most an hour; sync backfills the mirror. Find the cause (disk errors in `dmesg`, a full disk, a process writing the file as another user) before you go on.
 
+**Arena restored: re-anchor the feed.**
+
+_See_:
+
+- `arena_feed` fails on every run with `feed fence mismatch at seq N`.
+- The feed lag grows on `/admin/sync`; the stale banner appears on the game, profile and leaderboard pages.
+- Arena was restored from a backup, or its store was replaced, so its feed `seq` went back and new games reuse the seqs the portal already mirrored.
+
+The fence stops the feed on purpose. Without it, games after the restore point would be skipped, or new games would collide with old ones.
+
+_Do_:
+
+1. Confirm the restore with whoever ran it: arena's journal shows the restore, and `GET /api/v1/feed` on arena's admin port shows a lower `next_seq`.
+2. On `/admin/sync`, run **Re-anchor the feed** (shown only while the fence has stopped the feed; TOTP step-up, then a confirm). This calls `reanchorFeed` in `server/sync/reanchor.ts`.
+3. It binary-searches the mirror for the last game arena still serves, at about log2(mirrored games) requests: about 20 for a million games.
+4. Then, in one transaction, it:
+    - drops the mirrored games after that game, with their `game_side` rows;
+    - marks those players' ratings for a refresh;
+    - moves the cursor and head back;
+    - writes an audit row (`arena.feed_reanchor`, with `from`, `to` and the number of games dropped).
+5. The next feed run resumes there and takes the new games at the reused seqs. `arena_ratings` and `arena_leaderboard` follow within a minute.
+6. Game pages of the dropped games may still be cached at the edge for up to a day (`game:<id>` tags). Purge them from the Cloudflare dashboard, or wait.
+7. If arena's archive is not a clean prefix of the mirror (it skips games in the middle), the search still lands on a game arena serves, but games after it may be re-read. Check `/admin/sync` for new rejects afterwards.
+
+The games lost in the restore are lost on arena too. Their results no longer count anywhere, and the season standings mirror follows arena.
+
+_Tell players_: "Games played between <time of the backup> and <time of the restore> were lost in a server restore and do not count."
+
 **Accidental double finalise.** Finalising is a compare-and-set on the season status; a second attempt (second tab, double click, a colleague) gets the refusal `already_final` as an HTTP **409** and changes nothing; no second set of trophies is created. If it looks like it happened twice, `/admin/audit` shows one `season.finalise` row only. To change a result after final use disqualify/revoke/re-award (section above), never another finalise.
 
 **Service will not start after a release or an env change.** `journalctl -u chess-arena -n 50`: an error `refusing to start: ...` lists every failed production check (HOST not loopback, ADDRESS_HEADER, ORIGIN shape, missing `ADMIN_SECRET_KEY`, missing `ACCESS_AUD`...). Fix `/etc/chess-arena/env`, `sudo systemctl restart chess-arena`. After 10 failed starts in 5 minutes systemd stops retrying: `sudo systemctl reset-failed chess-arena` first. If Cloudflare Access is down and admins are locked out, the **only** sanctioned escape is `ADMIN_ACCESS_GATE_OFF_UNTIL=<ISO time, at most 24 h ahead>` (logged at every start and audited at boot); remove it as soon as Access works.

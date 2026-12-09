@@ -2,8 +2,16 @@ export * from './types.ts';
 export { getSeasonBanner } from './season.ts';
 export { getHome, HOME_CHAMPION_SEASONS, HOME_NEXT_TOURNAMENTS, HOME_TOP_ROWS } from './home.ts';
 export { getStandings, type StandingsQuery } from './standings.ts';
-export { getTournament, getTournamentList, type TournamentListQuery } from './tournaments.ts';
-export { getPlayer } from './player.ts';
+export { getGamePgn, getMirroredGame } from './game.ts';
+export { getLeaderboard } from './leaderboard.ts';
+export {
+	HISTORY_POINTS,
+	PLAYER_GAMES_PAGE,
+	getPlayer,
+	parseCursor,
+	type PlayerLookup
+} from './player.ts';
+export { getPlayerSeason } from './player-season.ts';
 export { getChampions, getRules } from './rules.ts';
 export {
 	AUDIT_VERIFY_CHUNK,
@@ -13,7 +21,6 @@ export {
 	adminFlagReports,
 	adminParticipants,
 	adminSyncDashboard,
-	adminTournaments,
 	verifyAuditChain,
 	verifyAuditChunk,
 	type AdminAuditQuery,

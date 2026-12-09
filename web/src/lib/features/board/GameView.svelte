@@ -6,6 +6,7 @@
 	import { untrack } from 'svelte';
 	import {
 		arenaEndpoints,
+		clockAfterPly,
 		fetchArchivedGame,
 		formatControl,
 		GameStore,
@@ -18,7 +19,6 @@
 		toPgn,
 		type ArchivedGame,
 		type ArenaSocket,
-		type ClockSnapshot,
 		type GameCommand,
 		type GameState,
 		type Side,
@@ -175,15 +175,9 @@
 	const bottom = $derived<Side>(orientation);
 	const opponent = $derived<Side | null>(game.me === null ? null : game.me === 'w' ? 'b' : 'w');
 
-	/** Clocks after a ply of the archive: `clk[i]` is the mover's clock after ply i. */
-	function archiveClock(game: ArchivedGame, ply: number): ClockSnapshot {
-		const clock: ClockSnapshot = { w: game.init, b: game.init, run: null, ts: null };
-		for (let i = 0; i < ply && i < game.clk.length; i++) {
-			clock[i % 2 === 0 ? 'w' : 'b'] = game.clk[i]!;
-		}
-		return clock;
-	}
-	const clock = $derived(archived ? archiveClock(archived, shownPly) : game.clock);
+	const clock = $derived(
+		archived ? clockAfterPly(archived.init, archived.clk, shownPly) : game.clock
+	);
 
 	const players = $derived(
 		archived

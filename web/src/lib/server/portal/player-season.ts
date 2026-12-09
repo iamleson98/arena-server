@@ -13,14 +13,18 @@ import { currentSeason } from '../standings/api.ts';
 import { seasonConfig } from '../standings/loader.ts';
 import { NAME_MAX_CHARS, nameKey, normaliseName } from '../auth/names.ts';
 import { dataAge } from './common.ts';
-import type { PlayerModel, PlayerResult, TrophyView } from './types.ts';
+import type { PlayerResult, PlayerSeasonModel, TrophyView } from './types.ts';
 
 /**
- * The public profile of a player by display name (case-insensitive). Only active
- * participants and trophy holders have one; everyone else (pending, removed, disqualified, unknown)
- * gets null, so a profile never reveals an exclusion or a reason.
+ * A player's season standing, tournament results and trophies, by display name
+ * (case-insensitive), for their own `/me` page until the standings mirror replaces the Lichess
+ * tournaments. Only active participants and trophy holders have one; everyone else gets null.
  */
-export function getPlayer(db: Db, name: string, now: number = Date.now()): PlayerModel | null {
+export function getPlayerSeason(
+	db: Db,
+	name: string,
+	now: number = Date.now()
+): PlayerSeasonModel | null {
 	const wanted = normaliseName(name);
 	if (wanted === '' || [...wanted].length > NAME_MAX_CHARS) return null;
 	const found = db
@@ -54,7 +58,7 @@ export function getPlayer(db: Db, name: string, now: number = Date.now()): Playe
 
 	const current = currentSeason(db);
 	const shown = memberships.find((m) => m.season.id === current?.id) ?? memberships[0];
-	let seasonBlock: PlayerModel['season'] = null;
+	let seasonBlock: PlayerSeasonModel['season'] = null;
 	if (shown) {
 		const standing = db
 			.select()

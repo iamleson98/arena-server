@@ -1,9 +1,9 @@
-import { and, eq, sql } from 'drizzle-orm';
+import { and, asc, eq, sql } from 'drizzle-orm';
 import type { Db } from '../db/connection.ts';
 import type { SeasonRow } from '../standings/loader.ts';
 import { seasonParticipant, tournament } from '../db/schema.ts';
 import { listPublic } from '../sponsors/service.ts';
-import { dataAge, phaseOf, pickSeason } from './common.ts';
+import { cardOf, dataAge, phaseOf, pickSeason, resultCount } from './common.ts';
 import { memo } from './memo.ts';
 import {
 	championSeasons,
@@ -13,11 +13,25 @@ import {
 	seasonVersion,
 	topRanked
 } from './ranking.ts';
-import { nextTournaments } from './tournaments.ts';
-import type { HomeCounts, HomeModel } from './types.ts';
+import type { HomeCounts, HomeModel, TournamentCard } from './types.ts';
 
 export const HOME_TOP_ROWS = 10;
 export const HOME_NEXT_TOURNAMENTS = 6;
+
+/** Running tournaments first, then upcoming (soonest first); at most `limit`. */
+function nextTournaments(db: Db, seasonId: string, limit: number): TournamentCard[] {
+	const rows = (status: string) =>
+		db
+			.select({ t: tournament, players: resultCount })
+			.from(tournament)
+			.where(and(eq(tournament.seasonId, seasonId), eq(tournament.status, status)))
+			.orderBy(asc(tournament.startsAt), asc(tournament.id))
+			.limit(limit)
+			.all();
+	return [...rows('started'), ...rows('created')]
+		.slice(0, limit)
+		.map(({ t, players }) => cardOf(t, players));
+}
 export const HOME_CHAMPION_SEASONS = 5;
 
 /** How long one home model serves every request: the origin builds it at most once a second. */

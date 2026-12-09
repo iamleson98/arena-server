@@ -1,7 +1,7 @@
 # One hourly snapshot (VACUUM INTO, integrity-checked), the sponsor-logo mirror and retention.
 # Triggered by chess-arena-backup.timer; run by hand with `systemctl start chess-arena-backup`.
 # Reads the same env file as the portal for DATABASE_PATH, MEDIA_DIR, BACKUP_* and RCLONE_*;
-# ORGANIZER_TOKEN_KEY and ADMIN_SECRET_KEY are in that file but this script never reads them, and
+# ADMIN_SECRET_KEY is in that file but this script never reads it, and
 # nothing here copies the file next to a snapshot.
 [Unit]
 Description=Chess Arena database backup

@@ -12,14 +12,12 @@ import {
 	remove
 } from '../../src/lib/features/admin/participants/actions.server.ts';
 import { participantsLoad } from '../../src/lib/features/admin/participants/load.server.ts';
-import { tournamentsLoad } from '../../src/lib/features/admin/tournaments/load.server.ts';
 import { db } from '../../src/lib/server/db/index.ts';
 import {
 	appeal,
 	flagReport,
 	season,
 	seasonParticipant,
-	tournament,
 	user
 } from '../../src/lib/server/db/schema.ts';
 import {
@@ -258,39 +256,6 @@ describe('participants of a season frozen for review', () => {
 		addPlayer(ALICE, 'removed');
 		expect(await call(reinstate, { userId: String(ALICE), reason: 'mistake' })).toMatchObject({
 			kind: 'success'
-		});
-	});
-});
-
-describe('tournaments', () => {
-	it('lists the tournaments of the season as the mirror holds them', () => {
-		db()
-			.insert(tournament)
-			.values({
-				id: 't1',
-				lichessId: 't1',
-				kind: 'arena',
-				seasonId: SEASON,
-				name: 'Blitz Arena 18/11',
-				clock: '5+0',
-				startsAt: NOW + 2 * DAY,
-				status: 'created',
-				createdByPortal: true
-			})
-			.run();
-		const view = tournamentsLoad(loadEvent('/admin/tournaments'));
-		expect(view.season).toMatchObject({ id: SEASON });
-		expect(view.model?.tournaments).toHaveLength(1);
-		expect(view.model?.tournaments[0]).toMatchObject({
-			name: 'Blitz Arena 18/11',
-			createdByPortal: true,
-			resultRows: 0
-		});
-		db().delete(tournament).run();
-		db().delete(season).run();
-		expect(tournamentsLoad(loadEvent('/admin/tournaments'))).toMatchObject({
-			season: null,
-			model: null
 		});
 	});
 });

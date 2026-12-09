@@ -92,7 +92,6 @@ describe('the rail', () => {
 		for (const area of [
 			'seasons',
 			'participants',
-			'tournaments',
 			'appeals',
 			'flags',
 			'review',

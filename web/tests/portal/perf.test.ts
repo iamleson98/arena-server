@@ -13,15 +13,12 @@ import {
 	adminFlagReports,
 	adminParticipants,
 	adminSyncDashboard,
-	adminTournaments,
 	getChampions,
 	getHome,
-	getPlayer,
+	getPlayerSeason,
 	getRules,
 	getSeasonBanner,
 	getStandings,
-	getTournament,
-	getTournamentList,
 	verifyAuditChunk
 } from '../../src/lib/server/portal/index.ts';
 import { audit } from '../../src/lib/server/standings/audit.ts';
@@ -140,12 +137,7 @@ describe('portal read models on 600 players x 16 tournaments', () => {
 		['getHome', () => getHome(t.db, NOW)],
 		['getStandings page of 50', () => getStandings(t.db, { pageSize: 50 }, NOW)],
 		['getStandings search', () => getStandings(t.db, { q: 'u1' }, NOW)],
-		['getTournamentList finished', () => getTournamentList(t.db, { status: 'finished' }, NOW)],
-		[
-			'getTournament 100 of 600 results',
-			() => getTournament(t.db, 't7', { pageSize: 100 }, NOW)
-		],
-		['getPlayer', () => getPlayer(t.db, 'u01', NOW)],
+		['getPlayerSeason', () => getPlayerSeason(t.db, 'u01', NOW)],
 		['getRules', () => getRules(t.db, undefined, NOW)],
 		['getChampions', () => getChampions(t.db, NOW)],
 		['adminDashboard', () => adminDashboard(t.db, NOW)],
@@ -153,7 +145,6 @@ describe('portal read models on 600 players x 16 tournaments', () => {
 			'adminParticipants page of 50',
 			() => adminParticipants(t.db, { seasonId: SEASON_ID }, NOW)
 		],
-		['adminTournaments', () => adminTournaments(t.db, SEASON_ID, NOW)],
 		['adminAudit page of 50', () => adminAudit(t.db, { actor: 'admin', page: 40 }, NOW)],
 		['verifyAuditChunk 500 rows', () => verifyAuditChunk(t.db)],
 		['adminFlagReports', () => adminFlagReports(t.db, { status: 'open' }, NOW)],

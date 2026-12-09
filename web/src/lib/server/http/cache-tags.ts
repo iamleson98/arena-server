@@ -7,12 +7,13 @@ import { nameKey, normaliseName } from '../auth/names.ts';
 export const SEASON_TAG = 'season';
 export const STANDINGS_TAG = 'standings';
 export const SPONSORS_TAG = 'sponsors';
+export const LEADERBOARD_TAG = 'leaderboard';
 
 /** The tag of a player's profile, from their `user.name_key`. */
 export const playerTag = (key: string): string => `player:${encodeURIComponent(key)}`;
 
-/** The tag of a tournament's page. */
-export const tournamentTag = (id: string): string => `tournament:${encodeURIComponent(id)}`;
+/** The tag of a mirrored game's replay page and its PGN. */
+export const gameTag = (id: string): string => `game:${encodeURIComponent(id)}`;
 
 const LANG_PREFIX = /^\/en(?=\/|$)/;
 
@@ -45,16 +46,14 @@ export function cacheTagsFor(pathname: string): string[] {
 	if (player) {
 		const name = segment(player[1]);
 		const key = name === null ? '' : nameKey(normaliseName(name));
-		return key === ''
-			? [SEASON_TAG, STANDINGS_TAG]
-			: [SEASON_TAG, STANDINGS_TAG, playerTag(key)];
+		return key === '' ? [SEASON_TAG] : [SEASON_TAG, playerTag(key)];
 	}
-	const tournament = /^\/tournaments\/([^/]+)$/.exec(path);
-	if (tournament) {
-		const id = segment(tournament[1]);
-		return id === null
-			? [SEASON_TAG, STANDINGS_TAG]
-			: [SEASON_TAG, STANDINGS_TAG, tournamentTag(id)];
+	const game = /^\/game\/([^/]+)(\/pgn)?$/.exec(path);
+	if (game) {
+		const id = segment(game[1]);
+		const tags = id === null ? [] : [gameTag(id)];
+		return game[2] ? tags : [SEASON_TAG, ...tags];
 	}
+	if (/^\/leaderboard(\/[^/]+)?$/.test(path)) return [SEASON_TAG, LEADERBOARD_TAG];
 	return [SEASON_TAG];
 }

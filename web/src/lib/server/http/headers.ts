@@ -10,6 +10,8 @@ const STATE_CHANGING = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
 export const PUBLIC_CACHE_CONTROL = 'public, s-maxage=30, stale-while-revalidate=120';
 export const NO_STORE = 'no-store';
+/** A mirrored game never changes: the edge keeps its replay page and PGN for a day. */
+export const REPLAY_CACHE_CONTROL = 'public, s-maxage=86400';
 
 /** Headers every response carries. */
 export const SECURITY_HEADERS: Readonly<Record<string, string>> = {
@@ -49,6 +51,21 @@ export function isPrivatePath(pathname: string): boolean {
  */
 const PUBLIC_API_PATHS = new Set(['/api/live/standings', '/api/sponsors']);
 
+/**
+ * Responses whose handler picks its own shared-cache lifetime: a `public` header it sets is kept,
+ * anything else gets the fallback. A mirrored game never changes (its replay and PGN set a day);
+ * a game still on arena renders the live page, cached briefly until the feed mirrors it.
+ */
+const CACHE_OVERRIDES: readonly { pattern: RegExp; fallback: string }[] = [
+	{
+		pattern: /^(?:\/en)?\/game\/[0-9A-Za-z]{8}(?:\/pgn)?\/?$/,
+		fallback: 'public, s-maxage=5'
+	}
+];
+
+const cacheOverrideFor = (pathname: string): string | null =>
+	CACHE_OVERRIDES.find((o) => o.pattern.test(pathname))?.fallback ?? null;
+
 export type CacheInput = {
 	method: string;
 	pathname: string;
@@ -82,6 +99,14 @@ export function applyCacheRules(input: CacheInput): void {
 	}
 	if (publicApi) {
 		headers.delete('Set-Cookie');
+		headers.set('Cache-Tag', cacheTagsFor(pathname).join(','));
+		return;
+	}
+	const fallback = cacheOverrideFor(pathname);
+	if (fallback !== null) {
+		const own = headers.get('cache-control') ?? '';
+		headers.delete('Set-Cookie');
+		headers.set('Cache-Control', own.startsWith('public') ? own : fallback);
 		headers.set('Cache-Tag', cacheTagsFor(pathname).join(','));
 		return;
 	}

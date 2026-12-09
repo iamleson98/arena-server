@@ -1,11 +1,13 @@
 import { eq, inArray, max, sql } from 'drizzle-orm';
 import type { Db } from '../db/connection.ts';
-import { season, seasonLive, seasonStanding, tournament, user } from '../db/schema.ts';
+import { season, seasonLive, seasonStanding, syncJob, tournament, user } from '../db/schema.ts';
 import { currentSeason, syncSummary } from '../standings/api.ts';
+import { isStale, lastSuccessKey } from '../sync/health.ts';
+import { getJson } from '../sync/state.ts';
 import type { SeasonRow } from '../standings/loader.ts';
 import type {
-	ConditionView,
 	DataAge,
+	MirrorHealth,
 	Paging,
 	AdminPlayerRef,
 	PlayerRef,
@@ -125,14 +127,6 @@ export function phaseOf(status: string): TournamentPhase {
 	}
 }
 
-/** Statuses of a phase, for filtering. */
-export const STATUSES_OF: Record<TournamentPhase, readonly string[]> = {
-	upcoming: ['created'],
-	running: ['started'],
-	finished: ['finished'],
-	cancelled: ['cancelled', 'terminated']
-};
-
 export const lichessUrlOf = (kind: string, lichessId: string): string =>
 	`https://lichess.org/${kind === 'swiss' ? 'swiss' : 'tournament'}/${lichessId}`;
 
@@ -161,28 +155,22 @@ export function cardOf(row: TournamentRow, playersCount: number): TournamentCard
 	};
 }
 
+/**
+ * The freshness of the mirror one sync job writes. A job this process never registered (sync
+ * disabled, no arena configured) or one an admin turned off raises no banner, as in `dataAge`.
+ */
+export function mirrorHealth(db: Db, job: string, now: number): MirrorHealth {
+	const row = db
+		.select({ cadenceMs: syncJob.cadenceMs, enabled: syncJob.enabled })
+		.from(syncJob)
+		.where(eq(syncJob.name, job))
+		.get();
+	const lastSuccess = getJson<number>(db, lastSuccessKey(job)) ?? null;
+	return {
+		stale: row !== undefined && row.enabled && isStale(lastSuccess, row.cadenceMs, now),
+		lagMs: lastSuccess === null ? null : Math.max(0, now - lastSuccess)
+	};
+}
+
 /** Correlated count of mirrored result rows, usable in a select list. */
 export const resultCount = sql<number>`(SELECT count(*) FROM tournament_result r WHERE r.tournament_id = ${tournament.id})`;
-
-const num = (value: unknown): number | null =>
-	typeof value === 'number' && Number.isFinite(value) ? value : null;
-
-/** Condition keys (not texts) of a tournament, from what discovery or the organizer stored. */
-export function conditionsOf(raw: Record<string, unknown> | null): ConditionView[] {
-	if (!raw) return [];
-	const out: ConditionView[] = [];
-	if (raw.teamMember !== undefined && raw.teamMember !== null)
-		out.push({ key: 'team_member', value: null });
-	if (raw.allowListed === true || raw.allowList !== undefined)
-		out.push({ key: 'allow_list', value: null });
-	const age = num(raw.minAccountAgeInDays);
-	if (age !== null) out.push({ key: 'min_account_age_days', value: age });
-	const games = num(raw.minRatedGames);
-	if (games !== null) out.push({ key: 'min_rated_games', value: games });
-	const min = num((raw.minRating as { rating?: unknown } | undefined)?.rating);
-	if (min !== null) out.push({ key: 'min_rating', value: min });
-	const maxRating = num((raw.maxRating as { rating?: unknown } | undefined)?.rating);
-	if (maxRating !== null) out.push({ key: 'max_rating', value: maxRating });
-	if (raw.onlyTitled === true) out.push({ key: 'titled_only', value: null });
-	return out;
-}

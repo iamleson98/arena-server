@@ -101,7 +101,7 @@ of `season/scoring.ts`, the mock Lichess e2e.
 - Locale in the path: Vietnamese at the root, English under `/en` (D-25). Anonymous HTML never
   sets a cookie; personal bits load from `/api/me`.
 - Routes (PLATFORM-PLAN §B): `/`, `/play`, `/c#<token>`, `/game/[id]`, `/watch`,
-  `/players/[id]`, `/leaderboard/[perf]`, `/standings`, `/contest`, `/final`, `/rules`,
+  `/players/[name]`, `/leaderboard/[perf]`, `/standings`, `/contest`, `/final`, `/rules`,
   `/appeal`, `/me`, `/admin/**`.
 - Board (D-38): own Svelte component with sui; `chess.js` (pinned) for legality and SAN; pieces
   from arena's viewer; pointer events; socket per PROTOCOL §5.5-5.6; clocks from the
@@ -142,7 +142,9 @@ of `season/scoring.ts`, the mock Lichess e2e.
   logs, URLs or the client bundle. Rate-limit keys are in-memory HMACs.
 - **Privacy:** display name, identities, email (password accounts and Google), results; KYC
   documents only for prize winners, encrypted, deleted after retention; privacy notice in vi and
-  en (Decree 13/2023); erasure anonymises the user and keeps results.
+  en (Decree 13/2023); erasure anonymises the user and keeps results, and in the same transaction queues a purge of
+  the `player:<key>` tag and the `game:<id>` tags of every mirrored game of that user (batches of
+  30), since replay pages and PGNs are edge-cached for a day with names in them.
 
 ## 8. Operations
 

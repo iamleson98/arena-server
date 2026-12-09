@@ -98,13 +98,7 @@
 		</Card>
 
 		<section aria-labelledby="home-up" class="lg:col-start-1">
-			<SectionHeader id="home-up" title={t('site.upcoming.title')}>
-				<a
-					href={localized('/tournaments')}
-					class="text-primary inline-flex min-h-11 items-center text-sm font-semibold whitespace-nowrap"
-					>{t('site.viewAll')} ›</a
-				>
-			</SectionHeader>
+			<SectionHeader id="home-up" title={t('site.upcoming.title')} />
 			{#if upcoming.length === 0}
 				<p class="text-text-muted py-4">{t('site.tournaments.none')}</p>
 			{:else}

@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test';
-import { collectErrors, fresh, shot, signIn } from './support.ts';
+import { collectErrors, fresh, shot, signIn, withDb } from './support.ts';
 
 // The audit, rules, announcements and sync areas in a real browser.
 test.describe.configure({ mode: 'serial' });
@@ -37,16 +37,51 @@ test('previews the rules text, and posts then ends an announcement', async ({ pa
 	expect(errors).toEqual([]);
 });
 
-test('sync: the finished tournaments can be marked for a resync', async ({ page, context }) => {
+test('sync: the feed cursor, its health and an audited run now', async ({ page, context }) => {
 	const errors = collectErrors(page);
 	await signIn(context, fresh());
 	await page.goto('/admin/sync');
-	await expect(page.getByTestId('sync-status')).toContainText('Token tổ chức');
-	// the demo season has finished tournaments
-	await page.getByTestId('resync').first().click();
-	await expect(page.getByTestId('recon-row').first()).toContainText('Đã đánh dấu');
-	await expect(page.getByTestId('sync-status')).toContainText('chạy ngay');
+	const feed = page.getByTestId('sync-feed');
+	// the demo mirror holds 90 games, the feed job checked in 45 s ago
+	await expect(feed.getByTestId('feed-seq')).toHaveText('90');
+	await expect(feed).toContainText('DemoG001');
+	await expect(feed.getByTestId('feed-rejects')).toContainText('0');
+	await feed.getByTestId('run-now-arena_feed').click();
+	await expect(feed).toContainText('nhịp tới của bộ lập lịch');
 	expect(errors).toEqual([]);
+});
+
+test('sync: a fence-stopped feed offers the re-anchor, confirmed and stepped up', async ({
+	page,
+	context
+}) => {
+	const errors = collectErrors(page);
+	const key = 'last_error:arena_feed';
+	const message = 'feed fence mismatch at seq 90: arena no longer serves the mirrored game there';
+	withDb((db) =>
+		db
+			.prepare(
+				'insert into sync_state (key, value, updated_at) values (?, ?, ?) on conflict(key) do update set value = excluded.value'
+			)
+			.run(key, JSON.stringify({ at: Date.now(), message }), Date.now())
+	);
+	try {
+		await signIn(context, fresh());
+		await page.goto('/admin/sync?lang=en');
+		const block = page.getByTestId('reanchor');
+		await expect(block).toContainText('Arena was restored');
+		await block.getByTestId('reanchor-feed').click();
+		await expect(page.getByRole('alertdialog')).toContainText('the mirror now reaches seq 90');
+		await page.getByTestId('reanchor-feed-confirm').click();
+		// this run has no arena REST API: the action reports it and changes nothing
+		await expect(page.getByRole('alertdialog')).toContainText('The re-anchor changed nothing');
+		await page.getByRole('button', { name: 'Cancel' }).click();
+		await expect(page.getByTestId('feed-seq')).toHaveText('90');
+		// the refused action's 502 is the only thing the browser logs
+		expect(errors).toEqual([expect.stringContaining('502')]);
+	} finally {
+		withDb((db) => db.prepare('delete from sync_state where key = ?').run(key));
+	}
 });
 
 // last: the earlier tests of this file leave audit rows to read

@@ -7,7 +7,7 @@ import {
 	getMyParticipation,
 	getMyAppeal
 } from '#lib/server/participation/index.js';
-import { getPlayer } from '#lib/server/portal/index.js';
+import { getPlayerSeason } from '#lib/server/portal/index.js';
 import { pickSeason, seasonSummary } from '#lib/server/portal/common.js';
 import { appealSeasonRow } from './seasons.server.js';
 import { effectiveConfig } from '#lib/server/seasons/config.js';
@@ -161,6 +161,6 @@ export function buildParticipationView(
 		inviteRequired: cfg.registration === 'invite_only',
 		...review,
 		flagged,
-		player: getPlayer(db, profile.displayName, now)
+		player: getPlayerSeason(db, profile.displayName, now)
 	};
 }

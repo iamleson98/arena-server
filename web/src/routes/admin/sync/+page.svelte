@@ -1,17 +1,20 @@
 <script lang="ts">
+	import AdminActionForm from '#lib/components/admin/AdminActionForm.svelte';
+	import ConfirmAction from '#lib/components/admin/ConfirmAction.svelte';
 	import EmptyNote from '#lib/components/admin/EmptyNote.svelte';
 	import PageHeader from '#lib/components/admin/PageHeader.svelte';
 	import Panel from '#lib/components/admin/Panel.svelte';
 	import RefreshButton from '#lib/components/admin/RefreshButton.svelte';
 	import StatusPill from '#lib/components/admin/StatusPill.svelte';
 	import { jobState } from '#lib/features/admin/dashboard/model.js';
-	import { formatIct, spanOf } from '#lib/features/admin/format.js';
+	import { actionUrl, formatIct, spanOf } from '#lib/features/admin/format.js';
 	import { useWide } from '#lib/features/admin/wide.svelte.js';
 	import { useI18n, type TranslationKey } from '#lib/i18n/index.js';
+	import { SuiButton } from '#lib/sui/button/index.js';
 	import { SuiDataTable, renderSnippet, suiColumn } from '#lib/sui/data-table/index.js';
 	import type { PageProps } from './$types';
 
-	let { data }: PageProps = $props();
+	let { data, form }: PageProps = $props();
 	const { t, locale } = useI18n();
 	const wide = useWide();
 
@@ -25,7 +28,9 @@
 	const when = (ms: number | null) =>
 		ms === null ? t('admin.sync.never') : formatIct(ms, locale);
 	const health = $derived(data.health);
+	const feed = $derived(data.feed);
 	const lastError = (job: Job) => job.lastError?.message ?? null;
+	const reanchored = $derived(form && 'reanchor' in form ? form.reanchor : null);
 
 	const columns = [
 		col.display({
@@ -66,6 +71,13 @@
 			header: t('admin.sync.col.error'),
 			enableSorting: false,
 			cell: ({ row }) => renderSnippet(errorCell, row.original)
+		}),
+		col.display({
+			id: 'run',
+			header: '',
+			enableSorting: false,
+			meta: { width: 130 },
+			cell: ({ row }) => renderSnippet(runNow, row.original)
 		})
 	];
 </script>
@@ -78,6 +90,25 @@
 {#snippet stateCell(job: Job)}
 	{@const state = jobState(job)}
 	<StatusPill tone={state.tone} testid="job-{job.name}">{t(state.label)}</StatusPill>
+{/snippet}
+{#snippet runNow(job: Job)}
+	{#if job.enabled}
+		<AdminActionForm
+			action={actionUrl('runNow', locale)}
+			successText={t('admin.sync.runNow.done', { job: job.name })}
+		>
+			{#snippet children({ busy })}
+				<input type="hidden" name="job" value={job.name} />
+				<SuiButton
+					type="submit"
+					variant="outline"
+					size="sm"
+					loading={busy}
+					data-testid="run-now-{job.name}">{t('admin.sync.runNow')}</SuiButton
+				>
+			{/snippet}
+		</AdminActionForm>
+	{/if}
 {/snippet}
 {#snippet errorCell(job: Job)}
 	{#if lastError(job)}
@@ -98,7 +129,76 @@
 			<dt class="text-text-muted">{t('admin.sync.engine')}</dt>
 			<dd>{health.sync.message}</dd>
 		</dl>
-		<p class="text-text-muted mt-3 text-xs">{t('admin.sync.noRunNow')}</p>
+	</Panel>
+
+	<Panel title={t('admin.sync.feed.title')} testid="sync-feed">
+		{#if feed.job === null}
+			<p class="text-text-muted mb-3 text-sm">{t('admin.sync.feed.unregistered')}</p>
+		{/if}
+		<dl class="grid grid-cols-[auto_1fr] items-center gap-x-6 gap-y-2 text-sm sm:max-w-xl">
+			<dt class="text-text-muted">{t('admin.sync.feed.seq')}</dt>
+			<dd class="tabular-nums" data-testid="feed-seq">
+				{feed.seq ?? t('admin.sync.feed.none')}
+			</dd>
+			<dt class="text-text-muted">{t('admin.sync.feed.head')}</dt>
+			<dd><code>{feed.head ?? t('admin.sync.feed.none')}</code></dd>
+			<dt class="text-text-muted">{t('admin.sync.feed.lag')}</dt>
+			<dd data-testid="feed-lag">
+				{feed.job?.lagMs == null ? t('admin.sync.never') : span(feed.job.lagMs)}
+			</dd>
+			{#if feed.job}
+				{@const state = jobState(feed.job)}
+				<dt class="text-text-muted">{t('admin.sync.col.state')}</dt>
+				<dd><StatusPill tone={state.tone}>{t(state.label)}</StatusPill></dd>
+			{/if}
+		</dl>
+		{#if feed.job?.lastError}
+			<p class="text-danger mt-3 text-xs break-words">{feed.job.lastError.message}</p>
+		{/if}
+		{#if reanchored}
+			<p class="text-success mt-3 text-sm" role="status" data-testid="reanchor-done">
+				{t('admin.sync.reanchor.done', reanchored)}
+			</p>
+		{/if}
+		{#if data.fenceBroken}
+			<div class="border-danger mt-4 grid gap-2 rounded-xl border p-3" data-testid="reanchor">
+				<h3 class="text-text text-sm font-semibold">{t('admin.sync.reanchor.title')}</h3>
+				<p class="text-text-muted text-sm">{t('admin.sync.reanchor.intro')}</p>
+				<div>
+					<ConfirmAction
+						action="reanchor"
+						triggerLabel={t('admin.sync.reanchor.button')}
+						title={t('admin.sync.reanchor.confirmTitle')}
+						description={t('admin.sync.reanchor.body', { seq: feed.seq ?? 0 })}
+						confirmLabel={t('admin.sync.reanchor.confirm')}
+						testid="reanchor-feed"
+					/>
+				</div>
+			</div>
+		{/if}
+		{#if feed.job}
+			<div class="mt-3">{@render runNow(feed.job)}</div>
+		{/if}
+		<h3 class="text-text mt-4 mb-2 text-sm font-semibold" data-testid="feed-rejects">
+			{t('admin.sync.feed.rejects', { n: feed.rejectCount })}
+		</h3>
+		{#if feed.rejects.length === 0}
+			<EmptyNote text={t('admin.sync.feed.noRejects')} />
+		{:else}
+			<ul class="divide-border divide-y text-sm">
+				{#each feed.rejects as reject (reject.id)}
+					<li class="grid gap-0.5 py-2" data-testid="feed-reject">
+						<span class="text-text-muted text-xs">
+							{t('admin.sync.feed.reject', {
+								seq: reject.seq ?? '-',
+								game: reject.gameId ?? '-'
+							})} · {formatIct(reject.at, locale)}
+						</span>
+						<span class="text-danger text-xs break-words">{reject.reason}</span>
+					</li>
+				{/each}
+			</ul>
+		{/if}
 	</Panel>
 
 	<Panel title={t('admin.sync.jobs.title')} testid="sync-jobs">
@@ -134,44 +234,7 @@
 						{#if lastError(job)}<p class="text-danger text-xs break-words">
 								{lastError(job)}
 							</p>{/if}
-					</li>
-				{/each}
-			</ul>
-		{/if}
-	</Panel>
-
-	<Panel title={t('admin.sync.recon.title')} testid="sync-recon">
-		<p class="text-text-muted mb-3 text-sm">{t('admin.sync.recon.hint')}</p>
-		{#if data.reconciliation.length === 0}
-			<EmptyNote text={t('admin.sync.recon.empty')} />
-		{:else}
-			<ul class="divide-border divide-y">
-				{#each data.reconciliation as row (row.tournamentId)}
-					<li
-						class="flex flex-wrap items-center justify-between gap-3 py-2.5 text-sm"
-						data-testid="recon-row"
-					>
-						<div class="min-w-0">
-							<b class="text-text block truncate">{row.name}</b>
-							<span class="text-text-muted text-xs">
-								{t('admin.sync.recon.rows', {
-									total: row.resultRows,
-									final: row.finalRows
-								})}
-								· {when(row.lastFinalSyncAt)}
-							</span>
-							{#if row.issues.length > 0}
-								<span class="mt-1 flex flex-wrap gap-1.5">
-									{#each row.issues as issue (issue)}
-										<StatusPill tone="warn"
-											>{t(
-												`admin.sync.issue.${issue}` as TranslationKey
-											)}</StatusPill
-										>
-									{/each}
-								</span>
-							{/if}
-						</div>
+						{@render runNow(job)}
 					</li>
 				{/each}
 			</ul>

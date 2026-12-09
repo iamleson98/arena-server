@@ -16,7 +16,6 @@ export const adminEn = {
 	'admin.nav.dashboard': 'Dashboard',
 	'admin.nav.seasons': 'Seasons',
 	'admin.nav.participants': 'Participants',
-	'admin.nav.tournaments': 'Tournaments',
 	'admin.nav.appeals': 'Appeals',
 	'admin.nav.flags': 'Fair-play flags',
 	'admin.nav.review': 'Review',
@@ -189,11 +188,12 @@ export const adminEn = {
 
 	// sync
 	'admin.sync.intro':
-		'The background jobs that recompute the standings and send queued work, and the state of the result mirror.',
+		'The background jobs that copy games, ratings and leaderboards from the game server, recompute the season standings and send queued work.',
 	'admin.sync.status.title': 'Status',
 	'admin.sync.engine': 'Sync engine',
-	'admin.sync.noRunNow':
-		'There is no "run now" for single jobs: the scheduler runs each on its own cadence.',
+	'admin.sync.runNow': 'Run now',
+	'admin.sync.runNow.done': "{job} will run at the scheduler's next tick.",
+	'admin.sync.runNow.refused': 'The job is off or already due.',
 	'admin.sync.never': 'Never',
 	'admin.sync.ago': '{span} ago',
 	'admin.sync.noJobs': 'No sync jobs yet.',
@@ -208,13 +208,29 @@ export const adminEn = {
 	'admin.sync.state.stale': 'Stale',
 	'admin.sync.state.failing': 'Failing',
 	'admin.sync.state.off': 'Off',
-	'admin.sync.recon.title': 'Finished tournaments',
-	'admin.sync.recon.hint': 'How many result rows of each finished tournament are final.',
-	'admin.sync.recon.empty': 'No tournament has finished yet.',
-	'admin.sync.recon.rows': '{total} rows, {final} final',
-	'admin.sync.issue.no_results': 'No results',
-	'admin.sync.issue.results_not_final': 'Results not final',
-	'admin.sync.issue.no_final_sync': 'No final sync yet',
+	'admin.sync.feed.title': 'Game feed (arena)',
+	'admin.sync.feed.seq': 'Mirrored up to (seq)',
+	'admin.sync.feed.head': 'Game at the cursor',
+	'admin.sync.feed.lag': 'Lag since the last success',
+	'admin.sync.feed.none': 'None yet',
+	'admin.sync.feed.unregistered':
+		'No process runs the feed job yet (the game server is not configured).',
+	'admin.sync.feed.rejects': 'Rejected items: {n}',
+	'admin.sync.feed.noRejects': 'No item was rejected.',
+	'admin.sync.reanchor.title': 'Arena was restored: re-anchor the feed',
+	'admin.sync.reanchor.intro':
+		'The feed stopped because arena no longer serves the game at the cursor: arena was restored from an older backup. Confirm the restore with whoever ran it, then re-anchor (RUNBOOK, "arena restored").',
+	'admin.sync.reanchor.button': 'Re-anchor the feed',
+	'admin.sync.reanchor.confirmTitle': 'Re-anchor the feed?',
+	'admin.sync.reanchor.body':
+		"The portal asks arena which mirrored games it still serves. It then drops every mirrored game after the last one arena serves (the mirror now reaches seq {seq}), with those games in the players' lists and rating histories, and fetches their ratings again. The feed resumes from there. This is audited and cannot be undone.",
+	'admin.sync.reanchor.confirm': 'Re-anchor',
+	'admin.sync.reanchor.done':
+		'Re-anchored from seq {from} to seq {to}: {dropped} games dropped, {remarked} ratings to refresh.',
+	'admin.sync.reanchor.refused':
+		'The feed is not stopped by its fence: there is nothing to re-anchor.',
+	'admin.sync.reanchor.failed': 'The re-anchor changed nothing: {error}',
+	'admin.sync.feed.reject': 'seq {seq} · game {game}',
 	'admin.sync.runs.title': 'Recent runs',
 	'admin.sync.runs.empty': 'No runs yet.',
 	'admin.sync.runs.items': '{n} items, {failed} failed',

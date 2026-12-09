@@ -68,7 +68,7 @@ and in `docs/portal/archive/`.
 `/` countdown, live games, top 10, sponsors · `/play` quick-pair tiles (the contest control
 highlighted), friend challenge, resume from `hello.g` · `/c#<token>` accept a challenge (token in
 the fragment) · `/game/[id]` one page for player, spectator and replay · `/watch` live list ·
-`/players/[id]` ratings, chart, games, trophies · `/leaderboard/[perf]`, `/standings` ·
+`/players/[name]` ratings, chart, games, trophies (a non-canonical spelling of the name gets a 301) · `/leaderboard/[perf]`, `/standings` ·
 `/contest` join, schedule in ICT, what is still missing · `/final` crosstable · `/rules`,
 `/appeal`, `/me` · report button on the game page. In-app notifications only (toasts,
 announcement banner, session countdown, optional browser Notification API).

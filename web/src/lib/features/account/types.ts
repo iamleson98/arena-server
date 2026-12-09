@@ -1,4 +1,4 @@
-import type { PlayerModel } from '#lib/server/portal/types.js';
+import type { PlayerSeasonModel } from '#lib/server/portal/types.js';
 
 // What `GET /api/me/participation` returns (JSON-safe: numbers, strings, booleans, null; UTC ms).
 
@@ -74,7 +74,7 @@ export interface ParticipationView {
 	appeal: AppealState | null;
 	flagged: boolean;
 	/** Season rank, results and trophies (the public profile model); null until they play. */
-	player: PlayerModel | null;
+	player: PlayerSeasonModel | null;
 }
 
 export type ApiFailure = { authenticated: false } | { error: string };

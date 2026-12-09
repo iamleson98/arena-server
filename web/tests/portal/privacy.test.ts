@@ -11,12 +11,10 @@ import {
 import {
 	getChampions,
 	getHome,
-	getPlayer,
+	getPlayerSeason,
 	getRules,
 	getSeasonBanner,
-	getStandings,
-	getTournament,
-	getTournamentList
+	getStandings
 } from '../../src/lib/server/portal/index.ts';
 import { recomputeSeason } from '../../src/lib/server/standings/recompute.ts';
 import { addTournament, tempDb, type TestDb } from '../standings/world.ts';
@@ -101,11 +99,7 @@ const everything = (): string =>
 		getRules(t.db, undefined, NOW),
 		getStandings(t.db, { pageSize: 100 }, NOW),
 		getStandings(t.db, { q: 'u' }, NOW),
-		getTournamentList(t.db, { status: 'all', pageSize: 100 }, NOW),
-		...['t1', 't3', 'run1', 'soon'].map((id) =>
-			getTournament(t.db, id, { pageSize: 100 }, NOW)
-		),
-		...users.map((id) => getPlayer(t.db, nameOf(id), NOW))
+		...users.map((id) => getPlayerSeason(t.db, nameOf(id), NOW))
 	]);
 
 /** Every key of every object in the JSON. */
@@ -205,7 +199,7 @@ describe('public read models never carry private data', () => {
 
 	it('gives a disqualified participant no profile and, once recomputed, no standings row', () => {
 		recomputeSeason(t.db, SEASON_ID, NOW);
-		expect(getPlayer(t.db, nameOf(users[5]!), NOW)).toBeNull();
+		expect(getPlayerSeason(t.db, nameOf(users[5]!), NOW)).toBeNull();
 		const names = getStandings(t.db, { pageSize: 100 }, NOW).rows.map((r) => r.name);
 		expect(names).not.toContain(nameOf(users[5]!));
 		expect(names).toContain(nameOf(users[4]!));

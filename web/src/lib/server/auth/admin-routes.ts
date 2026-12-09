@@ -34,7 +34,6 @@ export const ADMIN_ROUTES: Readonly<Record<string, AdminRouteKind>> = {
 	'/admin/sponsors/new': 'open',
 	'/admin/stepup-check': 'open',
 	'/admin/sync': 'open',
-	'/admin/tournaments': 'open',
 	'/admin/verify': 'open'
 };
 

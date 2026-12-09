@@ -9,6 +9,7 @@ import {
 	text,
 	uniqueIndex
 } from 'drizzle-orm/sqlite-core';
+import { ARENA_RESULTS, ARENA_STATUSES } from '../arena/types.ts';
 
 // Conventions: snake_case names (drizzle `casing`), text ids (ULID) except `user.id`, an
 // integer that is never reused (it is the arena ticket `sub`), times are UTC milliseconds in
@@ -467,6 +468,153 @@ export const syncState = sqliteTable('sync_state', {
 	key: text().primaryKey(), // cursors, creation-quota counter, last success per job
 	value: text().notNull(),
 	updatedAt: integer().notNull()
+});
+
+// ---- Arena mirror (`server/sync/jobs`: arena_feed, arena_ratings, arena_leaderboard) --------
+// Archived games, ratings and leaderboards copied from arena-server's `/api/v1`. Arena owns
+// every number here; the portal never edits them. User ids carry no foreign key: an erased
+// account keeps its results. `game_side`, `player_rating`, `rating_dirty` and
+// `leaderboard_entry` are `WITHOUT ROWID` (added by hand in migration 0012; drizzle cannot
+// express it, so a future rebuild of these tables must keep it).
+
+/** `game.rating_state`: arena's `rating.state` of the game. */
+export const GAME_RATING_STATES = ['applied', 'unrated', 'failed'] as const;
+export type GameRatingState = (typeof GAME_RATING_STATES)[number];
+export const GAME_COLORS = ['w', 'b'] as const;
+export type GameColor = (typeof GAME_COLORS)[number];
+
+/** One archived game, as arena's feed sends it (`moves=1`); written once, never changed. */
+export const game = sqliteTable(
+	'game',
+	{
+		/** Arena game id: 8 base62 characters. */
+		id: text().primaryKey(),
+		/** Position in arena's feed (`seq`). */
+		seq: integer().notNull().unique(),
+		whiteId: integer().notNull(),
+		blackId: integer().notNull(),
+		/** Initial time and increment, centiseconds. */
+		initCs: integer().notNull(),
+		incCs: integer().notNull(),
+		rated: bool('rated').notNull(),
+		/** Arena perf code (`PERFS` in `server/arena/types.ts`). */
+		perf: integer().notNull(),
+		/** The seek or challenge the game came from (0 for none). */
+		src: integer().notNull(),
+		startMs: integer().notNull(),
+		endMs: integer().notNull(),
+		/** Arena's status name (`ARENA_STATUSES` in `server/arena/types.ts`). */
+		status: text().notNull(),
+		/** `1-0`, `0-1`, `1/2-1/2` or `*`. */
+		result: text().notNull(),
+		plies: integer().notNull(),
+		ratingState: text().$type<GameRatingState>().notNull(),
+		/** Each side's display rating before the game, its RD and the change; set when applied. */
+		wBefore: integer(),
+		wRd: integer(),
+		wDelta: integer(),
+		bBefore: integer(),
+		bRd: integer(),
+		bDelta: integer(),
+		/** UCI moves separated by spaces, as arena sends them; SAN is derived at render. */
+		moves: text().notNull(),
+		/** Centiseconds; `clk[i]` is the mover's clock after ply `i + 1`. */
+		clk: json<number[]>('clk').notNull(),
+		mirroredAt: integer().notNull()
+	},
+	() => [
+		check('game_status_check', inList('status', ARENA_STATUSES)),
+		check('game_result_check', inList('result', ARENA_RESULTS)),
+		check('game_rated_check', sql`rated IN (0, 1)`),
+		check('game_rating_state_check', inList('rating_state', GAME_RATING_STATES)),
+		check(
+			'game_rating_applied_check',
+			sql`(rating_state = 'applied') = (w_before IS NOT NULL AND b_before IS NOT NULL)`
+		)
+	]
+);
+
+/** Each player's side of a game: their game list and their rating history. */
+export const gameSide = sqliteTable(
+	'game_side',
+	{
+		userId: integer().notNull(),
+		gameId: text()
+			.notNull()
+			.references(() => game.id),
+		color: text().$type<GameColor>().notNull(),
+		opponentId: integer().notNull(),
+		perf: integer().notNull(),
+		rated: bool('rated').notNull(),
+		endMs: integer().notNull(),
+		/** False for `aborted` and `noStart` games: they stay out of the player's game list. */
+		listed: bool('listed').notNull(),
+		/** `before + delta` when the rating was applied: one point of the rating history. */
+		ratingAfter: integer()
+	},
+	(t) => [
+		primaryKey({ columns: [t.userId, t.gameId] }),
+		check('game_side_color_check', inList('color', GAME_COLORS)),
+		check('game_side_rated_check', sql`rated IN (0, 1)`),
+		check('game_side_listed_check', sql`listed IN (0, 1)`),
+		index('game_side_list')
+			.on(t.userId, t.endMs, t.gameId)
+			.where(sql`listed = 1`),
+		index('game_side_hist')
+			.on(t.userId, t.perf, t.endMs)
+			.where(sql`rating_after IS NOT NULL`)
+	]
+);
+
+/** A player's current rating per perf, as arena's `/users/{u}/rating/{perf}` reports it. */
+export const playerRating = sqliteTable(
+	'player_rating',
+	{
+		userId: integer().notNull(),
+		perf: integer().notNull(),
+		rating: integer().notNull(),
+		rd: integer().notNull(),
+		provisional: bool('provisional').notNull(),
+		games: integer().notNull(),
+		lastMs: integer().notNull(),
+		syncedAt: integer().notNull()
+	},
+	(t) => [primaryKey({ columns: [t.userId, t.perf] })]
+);
+
+/** Ratings to refresh: the feed `seq` of the newest applied game seen for that user and perf. */
+export const ratingDirty = sqliteTable(
+	'rating_dirty',
+	{
+		userId: integer().notNull(),
+		perf: integer().notNull(),
+		seq: integer().notNull()
+	},
+	(t) => [primaryKey({ columns: [t.userId, t.perf] })]
+);
+
+/** Arena's leaderboard per perf, replaced whole on every refresh. */
+export const leaderboardEntry = sqliteTable(
+	'leaderboard_entry',
+	{
+		perf: integer().notNull(),
+		rank: integer().notNull(),
+		userId: integer().notNull(),
+		rating: integer().notNull(),
+		rd: integer().notNull(),
+		games: integer().notNull(),
+		lastMs: integer().notNull()
+	},
+	(t) => [primaryKey({ columns: [t.perf, t.rank] })]
+);
+
+/** Feed items that failed validation or conflicted: skipped, counted, kept for the admin. */
+export const feedReject = sqliteTable('feed_reject', {
+	id: integer().primaryKey({ autoIncrement: true }),
+	seq: integer(),
+	gameId: text(),
+	reason: text().notNull(),
+	at: integer().notNull()
 });
 
 export const outbox = sqliteTable(

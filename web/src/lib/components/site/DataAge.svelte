@@ -20,7 +20,7 @@
 	});
 </script>
 
-<p class="text-text-muted flex items-center gap-2 text-[13px] leading-5" data-testid="data-age">
+<div class="text-text-muted flex items-center gap-2 text-[13px] leading-5" data-testid="data-age">
 	{#if live && !stale}
 		<span class="s-live-badge"><span class="s-dot"></span>{t('site.live')}</span>
 	{:else if stale}
@@ -34,4 +34,4 @@
 	{:else}
 		<span>{text}</span>
 	{/if}
-</p>
+</div>

@@ -119,18 +119,6 @@ test('participants: filters, the detail drawer and an export with no more than f
 	expect(errors).toEqual([]);
 });
 
-test('tournaments: the mirror, read only', async ({ page, context }) => {
-	const errors = collectErrors(page);
-	await signIn(context, fresh());
-	await page.goto('/admin/tournaments');
-	await expect(page.getByRole('heading', { level: 1 })).toHaveText('Giải đấu');
-	await expect(page.getByTestId('tournaments-list')).toContainText('Blitz Arena');
-	await expect(page.getByTestId('tournaments-list').getByRole('button')).toHaveCount(0);
-	await shot(page, 'tournaments-1280');
-	await expectAccessible(page);
-	expect(errors).toEqual([]);
-});
-
 test('appeals and flag reports are evidence: a step-up is asked for, then a decision needs a reply', async ({
 	page,
 	context
@@ -267,7 +255,6 @@ const PAGES = [
 	['seasons', '/admin/seasons'],
 	['season', `/admin/seasons/${LIVE}`],
 	['participants', '/admin/participants'],
-	['tournaments', '/admin/tournaments'],
 	['appeals', '/admin/appeals'],
 	['flags', '/admin/flags'],
 	['review', `/admin/review/${LIVE}`],

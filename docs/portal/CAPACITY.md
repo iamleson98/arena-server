@@ -103,6 +103,78 @@ minutes. Idle buckets (refilled after 60 s) are swept when the map is full, so t
 number of players asking within a minute. Before launch, re-run it on the production host with
 `node --expose-gc scripts/perf/ticket-limiter.ts` (V8 may differ from the figure above).
 
+## Measured: arena feed backfill (`web/tests/sync/perf.test.ts`)
+
+- **Command**: `cd web && bun run test:perf -- tests/sync/perf.test.ts --silent=false` (five runs).
+  The real `arena_feed` job (client, lane, zod, chunk transactions) mirrors 10 000 archived games of
+  40 plies from seq 0. A fake arena serves them in pages of 200 with `moves=1`, in the same process.
+  The job writes each page in chunks of 50 games (`FEED_CHUNK`). Each chunk is its own transaction
+  and compare-and-set of the cursor, and the job yields to the loop between chunks. The portal
+  database is a WAL file with the production pragmas. Games are spread over 1 000 players, and every
+  game is rated, so each one writes 1 `game` row, 2 `game_side` rows and 2 `rating_dirty` upserts.
+- **Machine**: the same developer laptop as above (Apple M2 Pro, 10 cores, 16 GB, **Bun 1.4.6**),
+  2026-12-09. **Not the production runtime and not over the network**: the fake arena's
+  `JSON.stringify` of each page runs on the same event loop, so the figures are a little
+  pessimistic for the portal and say nothing about arena's own read time (`docs/CAPACITY.md`, the
+  `moves=1` page).
+- **Result** (min .. max over five consecutive runs). Each game is written in its own savepoint,
+  so a constraint failure rejects only that game:
+
+| Measure                                                         | Result                                                                              |
+| --------------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| backfill throughput                                             | **5 780 .. 5 990 games/s** (10 000 games in 1.67 .. 1.73 s, 5 job runs of 10 pages) |
+| chunk transaction (50 games), p50                               | 7.2 .. 7.4 ms                                                                       |
+| chunk transaction, p99 over 200 chunks                          | 13.0 .. 13.3 ms (max 17 ms; budget in the test: 50 ms)                              |
+| event-loop delay p99 (`http/loop-delay.ts`) during the backfill | **8.0 .. 9.4 ms** (max 12 ms)                                                       |
+
+The load average was 16 to 18 throughout, from other processes on the machine. Four runs just
+before these, during a burst of that load, were 2 to 4 times slower and failed the 50 ms budget
+(chunk p99 97 .. 225 ms). They measure the machine, not the job.
+
+History on the same machine:
+
+- One 200-game transaction per page: 25 ms p50, 36 .. 71 ms p99, event-loop p99 13 .. 53 ms.
+- 50-game chunks without per-game savepoints: 6.1 ms p50, 11 .. 18 ms p99, event-loop p99
+  8 .. 14 ms, 6 750 .. 7 000 games/s.
+- The savepoints cost about 1.2 ms per chunk (about 15 % of the throughput).
+
+The longest blocking steps are one 50-game chunk and the parse of one 200-game page. A season of
+1 million games would take about 3 minutes to backfill at this rate.
+
+A crash between two chunks leaves the cursor and the head on the last committed chunk. The next
+run's fence check passes on that head, and the feed resumes right after it
+(`tests/sync/arena-feed.test.ts`). In steady state the job reads one short page every 5 s, plus a
+fence check (a one-game feed request).
+
+Before launch, re-run this on the production host under Node. These figures do **not** cover
+arena's read time, the network, or the rating refresh that follows a backfill: `arena_ratings`
+makes one request per marked (player, perf). After a backfill of 1 000 players that is 1 000
+requests, at about 20 per second, so about 50 s.
+
+## Measured: mirror pages (`scripts/perf/mirror-loads.ts`)
+
+- **Command**: `cd web && bun scripts/perf/mirror-loads.ts` (two runs): a migrated SQLite file with
+  5 000 users and 100 000 archived games (200 000 `game_side` rows, ratings for every player), ten
+  heavy players in one game of ten (977-1 113 games each), then 2 000 calls per load on random keys:
+  `getPlayer` (`/players/[name]`: ratings, three perf histories of up to 200 points, a page of 20
+  games, trophies) and `getMirroredGame` (`/game/[id]` on a mirror hit).
+- **Machine**: the same developer laptop as above (Apple M2 Pro, **Bun 1.4.6**; Node is not installed
+  there), 2026-12-09. **Not the production runtime.**
+- **Result** (p50 / p95 / p99, ms; the second, warm run; the first run's p95 was 1.3-3.4 ms while the
+  JIT warmed up):
+
+| Load                                        | p50  | p95  | p99  |
+| ------------------------------------------- | ---- | ---- | ---- |
+| `getPlayer`, first page, random player      | 0.34 | 0.48 | 2.71 |
+| `getPlayer`, first page, heavy player       | 0.50 | 0.64 | 3.19 |
+| `getPlayer`, next keyset page, heavy player | 0.50 | 0.59 | 0.70 |
+| `getMirroredGame`, random game              | 0.07 | 0.08 | 0.11 |
+
+The game list reads `game_side_list` as a covering range scan and the histories read
+`game_side_hist` (`EXPLAIN QUERY PLAN`), so a page costs the same at any depth. Both pages are
+edge-cached (the profile 30 s, a replay a day), so the origin sees these loads at most once per page
+per TTL. Before launch, re-run it on the production host with `node scripts/perf/mirror-loads.ts`.
+
 ## Measured: Portal (web) origin (`web/scripts/load/`, k6)
 
 - **Machine**: a 10-core developer Mac (Apple M2 Pro, macOS), **Node 24.22.1** (the one bundled with

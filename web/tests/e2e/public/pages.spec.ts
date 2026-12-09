@@ -6,9 +6,8 @@ const PAGES = [
 	['home', '/'],
 	['standings', '/standings'],
 	['standings live', '/standings?tab=live'],
-	['tournaments', '/tournaments'],
-	['running tournament', '/tournaments/hv000009'],
-	['finished tournament', '/tournaments/hv000001'],
+	['leaderboard', '/leaderboard/blitz'],
+	['replay', '/game/DemoG001'],
 	['player', '/players/demo_player'],
 	['sponsors', '/sponsors'],
 	['english home', '/en']
@@ -61,13 +60,23 @@ test('no horizontal scroll at 320px', async ({ page }) => {
 	}
 });
 
-test('unknown players and tournaments are plain 404 pages', async ({ page }) => {
+test('unknown players and games are plain 404 pages, other spellings move', async ({
+	page,
+	request
+}) => {
 	const response = await page.goto('/players/nobody_here');
 	expect(response?.status()).toBe(404);
 	await expect(page.getByTestId('error-page')).toBeVisible();
-	expect((await page.goto('/tournaments/zzzzzzzz'))?.status()).toBe(404);
-	// a profile is found by its display name whatever the case
+	expect((await page.goto('/game/not-a-game'))?.status()).toBe(404);
+	expect((await request.get('/game/DemoG999/pgn')).status()).toBe(404);
+	// the visitor has no game and no trophy: no profile
+	expect((await page.goto('/players/demo_visitor'))?.status()).toBe(404);
+	// a profile is found by its display name whatever the case, then moves to the real spelling
+	const moved = await request.get('/players/DEMO_Player', { maxRedirects: 0 });
+	expect(moved.status()).toBe(301);
+	expect(moved.headers()['location']).toBe('/players/demo_player');
 	expect((await page.goto('/players/DEMO_Player'))?.status()).toBe(200);
+	await expect(page).toHaveURL(/\/players\/demo_player$/);
 });
 
 test('pages carry unique SEO metadata, JSON-LD and hreflang', async ({ page, request }) => {
@@ -79,7 +88,7 @@ test('pages carry unique SEO metadata, JSON-LD and hreflang', async ({ page, req
 		.evaluateAll((nodes) => nodes.map((n) => JSON.parse(n.textContent ?? '{}')['@type']));
 	expect(types).toEqual(expect.arrayContaining(['SportsEvent', 'BreadcrumbList']));
 	const titles = new Set<string>();
-	for (const path of ['/', '/standings', '/tournaments', '/sponsors']) {
+	for (const path of ['/', '/standings', '/leaderboard/blitz', '/sponsors']) {
 		await gotoHydrated(page, path);
 		titles.add(await page.title());
 	}

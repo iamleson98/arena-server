@@ -168,7 +168,8 @@ export class Scheduler {
 							finishedAt,
 							durationMs: finishedAt - startedAt,
 							items: result.items,
-							failedItems: result.failedItems ?? 0
+							failedItems: result.failedItems ?? 0,
+							pausedMs: result.pausedMs ?? 0
 						})
 						.where(eq(syncRun.id, runId))
 						.run();

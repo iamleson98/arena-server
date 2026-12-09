@@ -20,11 +20,30 @@ Read `docs/portal/ARCHITECTURE.md` §4 and the arena wire contract `docs/PROTOCO
    ignored; a bad item is counted and skipped, never crashes a job. Ids: users are canonical
    decimal strings `1..=2^53-1`, games 8 base62 characters; times are ms, clocks centiseconds.
    Errors are `{code, message}`; map `code` to typed errors.
-4. **Feed cursor.** `GET /api/v1/feed?after_seq=&limit=` lists archived games in commit order;
-   continue from `next_seq`. Upsert each game by id and advance `sync_state.feed_seq` **in the
-   same transaction** as the batch, so a crash replays at most one page and a replay changes
-   nothing (idempotent by `seq`). Never page by game id. Moves and clocks come from
-   `GET /api/v1/games/{id}` (or `.pgn`) and are stored once; archived games never change.
+4. **Feed cursor** (`server/sync/jobs/arena-feed.ts`).
+    - **Reading the feed:** `GET /api/v1/feed?after_seq=&limit=200&moves=1` lists archived games
+      in commit order; continue from `next_seq`. Never page by game id. With `moves=1` each item
+      carries its `moves` and `clk` (the `games/{id}` shape), so the job makes no per-game read.
+      Games are stored once (archived games never change); `GET /api/v1/games/{id}` serves only
+      an admin retry and the re-anchor.
+    - **Cursor:** `sync_state[arena_feed:seq]` is the last `seq` mirrored, and
+      `sync_state[arena_feed:head]` is the id of the game at that seq (`''` when it was unreadable).
+    - **Fence:** every run first asks for `after_seq = seq - 1, limit = 1`. It must return the head
+      game at `seq`. A mismatch means arena was restored and its seqs are being reused: the run
+      fails, keeps the cursor, and says to re-anchor.
+    - **Validation:** a page is checked whole before anything is written. Refuse it if it would
+      move the cursor back, if an item is outside `(prev, next]` or out of order, or if the item at
+      `next_seq` is missing (an unreadable last item is accepted and rejected).
+    - **Writes:** the page is written in chunks of 50 games, with a yield between chunks. Each
+      chunk is one transaction that compare-and-sets the cursor and head to its last item, and
+      writes the games, `game_side` rows, `rating_dirty` marks and `feed_reject` rows. So a crash
+      replays at most the rest of one page, and a replay changes nothing (idempotent by `seq`).
+    - **Bad items:** each game is written in a savepoint. A constraint it breaks becomes its
+      `feed_reject` row; any other error fails the chunk.
+    - **Re-anchor** (`server/sync/reanchor.ts`, RUNBOOK "arena restored"): binary-search the
+      mirror for the last game arena still serves (`games/{id}`, about log2(games) requests). Then,
+      in one audited transaction, drop the mirrored games after it, re-mark their players'
+      ratings, and compare-and-set the cursor and head back to it.
 5. **Standings mirror.** `GET /api/v1/seasons/{id}/standings` replaces the mirrored rows for that
    season in one transaction, keeping `updated_ms` and `final`; `503 warming` keeps the previous
    rows. The portal never recomputes the ladder rating (arena D-56); at freeze it stores a hash of

@@ -75,7 +75,6 @@ test('every admin area is in the rail, with a robots noindex and no-store', asyn
 	for (const label of [
 		'Mùa giải',
 		'Người chơi',
-		'Giải đấu',
 		'Khiếu nại',
 		'Báo cáo gian lận',
 		'Thẩm định',

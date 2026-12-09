@@ -15,7 +15,7 @@
 		serverNow,
 		headingLevel = 3
 	}: { card: TournamentCard; serverNow: number; headingLevel?: 2 | 3 } = $props();
-	const { t, locale, localized } = useI18n();
+	const { t, locale } = useI18n();
 	const status = useSeasonStatus();
 
 	let mounted = $state(false);
@@ -31,7 +31,6 @@
 					.join(' ')
 			: null
 	);
-	const detail = $derived(localized(`/tournaments/${card.id}`));
 </script>
 
 <article
@@ -44,7 +43,7 @@
 			this={headingLevel === 2 ? 'h2' : 'h3'}
 			class="text-text text-lg leading-6 font-bold"
 		>
-			<a href={detail} class="hover:text-primary rounded-md">{card.name}</a>
+			{card.name}
 		</svelte:element>
 		{#if card.phase === 'running'}
 			<span class="s-live-badge flex-none"><span class="s-dot"></span>{t('site.live')}</span>
@@ -65,8 +64,8 @@
 			<span>{t('site.notScored')}</span>
 		{/if}
 	</p>
-	<div class="mt-auto flex flex-wrap gap-2">
-		{#if card.phase !== 'finished' && card.phase !== 'cancelled'}
+	{#if card.phase !== 'finished' && card.phase !== 'cancelled'}
+		<div class="mt-auto flex flex-wrap gap-2">
 			<SuiButton
 				href={card.lichessUrl}
 				target="_blank"
@@ -76,10 +75,6 @@
 			>
 				{t('site.playOnLichess')}
 			</SuiButton>
-		{:else}
-			<SuiButton href={detail} variant="secondary" class="min-h-11 flex-1">
-				{t('site.viewResults')}
-			</SuiButton>
-		{/if}
-	</div>
+		</div>
+	{/if}
 </article>
